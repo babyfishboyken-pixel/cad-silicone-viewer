@@ -3,6 +3,7 @@ import type {
   BuilderTemplate,
   GasConfig,
   ProjectListItem,
+  ResponsibilityStatus,
   SaveProjectPayload,
   WorkspaceState,
 } from '../types/project';
@@ -182,71 +183,194 @@ async function gasGet<T>(config: GasConfig, params: Record<string, string>): Pro
   }
 }
 
-export async function fetchProjectList(config: GasConfig): Promise<ProjectListItem[]> {
-  const data = await gasGet<unknown>(config, { action: 'list_projects' });
-  if (Array.isArray(data)) {
-    return data as ProjectListItem[];
-  }
-  if (data && typeof data === 'object') {
-    const obj = data as Record<string, unknown>;
-    const list = obj.projects ?? obj.data ?? obj.items;
-    if (Array.isArray(list)) return list as ProjectListItem[];
-  }
-  return [];
+// =========================================================================
+// GET Endpoints (Strictly aligned with deployed GAS spec)
+// =========================================================================
+
+/**
+ * 1. GET ?action=ping&secret=...
+ * Response: { ok: true, message, time }
+ */
+export async function pingGas(
+  config: GasConfig
+): Promise<{ ok: boolean; message: string; time: string }> {
+  return gasGet<{ ok: boolean; message: string; time: string }>(config, {
+    action: 'ping',
+  });
 }
 
+/**
+ * 2. GET ?action=list&secret=...
+ * Response: { ok: true, projects: [{ project_name, updated_at, source, confirmed_total, pending_total, pending_count, standard_floors, unit_count, bath_count }] }
+ */
+export async function fetchProjectList(config: GasConfig): Promise<ProjectListItem[]> {
+  const res = await gasGet<{ ok: boolean; projects?: ProjectListItem[] }>(config, {
+    action: 'list',
+  });
+  return Array.isArray(res.projects) ? res.projects : [];
+}
+
+/**
+ * 3. GET ?action=get&project=<案場名稱>&secret=...
+ * Response: { ok: true, data: <payload> }
+ */
 export async function fetchProjectState(
   config: GasConfig,
-  projectId: string
+  projectName: string
 ): Promise<WorkspaceState> {
-  const data = await gasGet<Record<string, unknown>>(config, {
-    action: 'get_project',
-    project_id: projectId,
+  const res = await gasGet<{ ok: boolean; data?: Record<string, unknown> }>(config, {
+    action: 'get',
+    project: projectName,
   });
-  const ws = (data.workspace_state ?? data.data ?? data) as WorkspaceState;
-  if (!ws || !ws.standard_floor || !ws.schedule_dict) {
-    throw new Error('雲端案場資料格式缺少標準層或門窗字典');
+
+  const payload = res.data;
+  if (!payload || typeof payload !== 'object') {
+    throw new Error(`雲端找不到案場「${projectName}」的資料`);
   }
-  return ws;
+
+  const rawWs = (payload.workspace_state ?? payload) as Partial<WorkspaceState>;
+  if (!rawWs || !rawWs.standard_floor || !rawWs.schedule_dict) {
+    throw new Error('雲端案場資料格式缺少標準層 (standard_floor) 或門窗字典 (schedule_dict)');
+  }
+
+  const resolvedName =
+    rawWs.project_name ||
+    (typeof payload.project_name === 'string' ? payload.project_name : projectName);
+
+  return {
+    project_id: rawWs.project_id || resolvedName,
+    project_name: resolvedName,
+    updated_at:
+      rawWs.updated_at ||
+      (typeof payload.updated_at === 'string' ? payload.updated_at : new Date().toISOString()),
+    units_list:
+      Array.isArray(rawWs.units_list) && rawWs.units_list.length > 0
+        ? rawWs.units_list
+        : ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', '公設'],
+    schedule_dict: rawWs.schedule_dict,
+    standard_floor: {
+      ...rawWs.standard_floor,
+      zones: Array.isArray(rawWs.standard_floor.zones) ? rawWs.standard_floor.zones : [],
+      markers: Array.isArray(rawWs.standard_floor.markers) ? rawWs.standard_floor.markers : [],
+      bathrooms: Array.isArray(rawWs.standard_floor.bathrooms)
+        ? rawWs.standard_floor.bathrooms
+        : [],
+      walls: Array.isArray(rawWs.standard_floor.walls) ? rawWs.standard_floor.walls : [],
+    },
+    non_standard_floors: Array.isArray(rawWs.non_standard_floors)
+      ? rawWs.non_standard_floors.map((fl) => ({
+          ...fl,
+          zones: Array.isArray(fl.zones) ? fl.zones : [],
+          markers: Array.isArray(fl.markers) ? fl.markers : [],
+          bathrooms: Array.isArray(fl.bathrooms) ? fl.bathrooms : [],
+          walls: Array.isArray(fl.walls) ? fl.walls : [],
+        }))
+      : [],
+    space_base_overrides: rawWs.space_base_overrides ?? {},
+    billing_items: Array.isArray(rawWs.billing_items) ? rawWs.billing_items : [],
+  };
 }
 
+/**
+ * 4. GET ?action=get_templates&secret=...
+ * Response: { ok: true, data: { templates: [], custom_blocks: [] } }
+ */
+export async function fetchCloudTemplates(config: GasConfig): Promise<{
+  templates: BuilderTemplate[];
+  custom_blocks: BlockDefinition[];
+}> {
+  const res = await gasGet<{
+    ok: boolean;
+    data?: { templates?: BuilderTemplate[]; custom_blocks?: BlockDefinition[] };
+  }>(config, {
+    action: 'get_templates',
+  });
+  const container = res.data ?? {};
+  return {
+    templates: Array.isArray(container.templates) ? container.templates : [],
+    custom_blocks: Array.isArray(container.custom_blocks) ? container.custom_blocks : [],
+  };
+}
+
+// =========================================================================
+// POST Endpoints (Strictly aligned with deployed GAS spec)
+// =========================================================================
+
+/**
+ * 1. POST { secret, action: "save_project", payload }
+ * Response: { ok: true, message, project_name, updated_at, summary }
+ */
 export async function saveProjectToCloud(
   config: GasConfig,
   payload: SaveProjectPayload
-): Promise<{ ok?: boolean; message?: string; updated_at?: string }> {
+): Promise<{
+  ok: boolean;
+  message?: string;
+  project_name?: string;
+  updated_at?: string;
+  summary?: Record<string, unknown>;
+}> {
   return gasPost(config, {
     action: 'save_project',
     payload,
   });
 }
 
-export async function fetchCloudTemplates(config: GasConfig): Promise<{
-  templates: BuilderTemplate[];
-  custom_blocks: BlockDefinition[];
+/**
+ * 2. POST { secret, action: "update_item_status", project_name, item_id, status, remark }
+ * Response: { ok: true, updated_at, updated_item, summary }
+ */
+export async function updateItemStatusInCloud(
+  config: GasConfig,
+  params: {
+    project_name: string;
+    item_id: string;
+    status: ResponsibilityStatus;
+    remark: string;
+  }
+): Promise<{
+  ok: boolean;
+  updated_at?: string;
+  updated_item?: Record<string, unknown>;
+  summary?: Record<string, unknown>;
 }> {
-  const data = await gasGet<Record<string, unknown>>(config, {
-    action: 'get_templates',
+  return gasPost(config, {
+    action: 'update_item_status',
+    project_name: params.project_name,
+    item_id: params.item_id,
+    status: params.status,
+    remark: params.remark,
   });
-  const container = (data.data as Record<string, unknown>) ?? data;
-  const templates = Array.isArray(container.templates)
-    ? (container.templates as BuilderTemplate[])
-    : [];
-  const custom_blocks = Array.isArray(container.custom_blocks)
-    ? (container.custom_blocks as BlockDefinition[])
-    : [];
-  return { templates, custom_blocks };
 }
 
+/**
+ * 3. POST { secret, action: "save_templates", data: { templates, custom_blocks } }
+ * Response: { ok: true, updated_at, message }
+ */
 export async function saveCloudTemplates(
   config: GasConfig,
   templates: BuilderTemplate[],
   customBlocks: BlockDefinition[]
-): Promise<{ ok?: boolean; message?: string }> {
+): Promise<{ ok: boolean; updated_at?: string; message?: string }> {
   return gasPost(config, {
     action: 'save_templates',
-    payload: {
+    data: {
       templates,
       custom_blocks: customBlocks,
     },
+  });
+}
+
+/**
+ * 4. POST { secret, action: "delete_project", project_name }
+ * Response: { ok: true, message }
+ */
+export async function deleteProjectInCloud(
+  config: GasConfig,
+  projectName: string
+): Promise<{ ok: boolean; message?: string }> {
+  return gasPost(config, {
+    action: 'delete_project',
+    project_name: projectName,
   });
 }

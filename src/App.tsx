@@ -20,16 +20,19 @@ import { SettingsModal } from './components/SettingsModal';
 import {
   absorbUrlCredentials,
   clearGasConfig,
+  deleteProjectInCloud,
   fetchCloudTemplates,
   fetchProjectList,
   fetchProjectState,
   loadCachedCustomBlocks,
   loadCachedTemplates,
+  pingGas,
   saveCachedCustomBlocks,
   saveCachedTemplates,
   saveCloudTemplates,
   saveGasConfig,
   saveProjectToCloud,
+  updateItemStatusInCloud,
 } from './services/gasApi';
 import type {
   BillingItemConfig,
@@ -134,22 +137,23 @@ export function App() {
     [showToast]
   );
 
-  // Connect to GAS & load project list + first project + templates
+  // Connect to GAS (ping -> list -> get -> get_templates)
   const connectToGas = useCallback(
-    async (cfg: GasConfig, preferredProjectId?: string) => {
+    async (cfg: GasConfig, preferredProjectName?: string) => {
       setLoadingProject(true);
       try {
+        await pingGas(cfg);
         saveGasConfig(cfg);
         setGasConfig(cfg);
         const list = await fetchProjectList(cfg);
         setProjects(list);
 
         if (list.length > 0) {
-          const targetId =
-            preferredProjectId && list.some((p) => p.project_id === preferredProjectId)
-              ? preferredProjectId
-              : list[0].project_id;
-          const ws = await fetchProjectState(cfg, targetId);
+          const targetName =
+            preferredProjectName && list.some((p) => p.project_name === preferredProjectName)
+              ? preferredProjectName
+              : list[0].project_name;
+          const ws = await fetchProjectState(cfg, targetName);
           setWorkspace(ws);
           setIsDemoMode(false);
           setHasUnsavedChanges(false);
@@ -186,8 +190,8 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSelectProject = async (projectId: string) => {
-    if (projectId === '__demo__') {
+  const handleSelectProject = async (projectName: string) => {
+    if (projectName === '__demo__') {
       setWorkspace(createDemoWorkspace());
       setIsDemoMode(true);
       setHasUnsavedChanges(false);
@@ -197,7 +201,7 @@ export function App() {
     if (!gasConfig.url) return;
     setLoadingProject(true);
     try {
-      const ws = await fetchProjectState(gasConfig, projectId);
+      const ws = await fetchProjectState(gasConfig, projectName);
       setWorkspace(ws);
       setIsDemoMode(false);
       setHasUnsavedChanges(false);
@@ -216,9 +220,27 @@ export function App() {
       showToast('info', '已重設範例案場資料');
       return;
     }
-    await connectToGas(gasConfig, workspace.project_id).catch((err) =>
+    await connectToGas(gasConfig, workspace.project_name).catch((err) =>
       showToast('error', err instanceof Error ? err.message : '重整失敗')
     );
+  };
+
+  const handleDeleteCurrentProject = async () => {
+    if (isDemoMode || !gasConfig.url) return;
+    const targetName = workspace.project_name;
+    const res = await deleteProjectInCloud(gasConfig, targetName);
+    showToast('success', res.message || `已刪除雲端案場：${targetName}`);
+    const list = await fetchProjectList(gasConfig);
+    setProjects(list);
+    if (list.length > 0) {
+      const ws = await fetchProjectState(gasConfig, list[0].project_name);
+      setWorkspace(ws);
+      setHasUnsavedChanges(false);
+    } else {
+      setWorkspace(createDemoWorkspace());
+      setIsDemoMode(true);
+      setHasUnsavedChanges(false);
+    }
   };
 
   // Build exact GAS save_project payload & POST
@@ -230,10 +252,14 @@ export function App() {
         project_id: targetState.project_id,
         project_name: targetState.project_name,
         updated_at: new Date().toISOString(),
+        source: 'web',
         space_bases: freshComputed.space_bases,
         billing_items: freshComputed.billing_items,
         matrix_rows: freshComputed.matrix_rows,
-        summary: freshComputed.summary,
+        summary: {
+          ...freshComputed.summary,
+          confirmed_total: freshComputed.summary.self_total,
+        },
         workspace_state: targetState,
       };
 
@@ -251,9 +277,12 @@ export function App() {
 
       setSavingCloud(true);
       try {
-        await saveProjectToCloud(gasConfig, payload);
+        const res = await saveProjectToCloud(gasConfig, payload);
         setHasUnsavedChanges(false);
-        showToast('success', '✅ 已同步寫回 Google 試算表（含三張分頁與完整快照）');
+        showToast(
+          'success',
+          res.message || '✅ 已同步寫回 Google 試算表（含三張分頁與完整快照）'
+        );
       } catch (err) {
         showToast('error', err instanceof Error ? err.message : '儲存至雲端失敗');
       } finally {
@@ -343,6 +372,7 @@ export function App() {
     updatedItem: BillingItemConfig,
     saveCloudImmediately = false
   ) => {
+    const prevItem = workspace.billing_items.find((i) => i.id === updatedItem.id);
     const nextWorkspace: WorkspaceState = {
       ...workspace,
       updated_at: new Date().toISOString(),
@@ -352,8 +382,44 @@ export function App() {
     };
     setWorkspace(nextWorkspace);
     setHasUnsavedChanges(true);
+
     if (saveCloudImmediately) {
-      void handleSaveToCloud(nextWorkspace);
+      // Check if ONLY responsibility status / note changed and no other dirty edits exist
+      const onlyStatusOrRemarkChanged =
+        !hasUnsavedChanges &&
+        prevItem !== undefined &&
+        prevItem.name === updatedItem.name &&
+        prevItem.unit === updatedItem.unit &&
+        prevItem.unit_price === updatedItem.unit_price &&
+        prevItem.loss_factor === updatedItem.loss_factor &&
+        prevItem.formula === updatedItem.formula &&
+        prevItem.link_mode === updatedItem.link_mode &&
+        prevItem.base_multiplier === updatedItem.base_multiplier &&
+        prevItem.manual_qty === updatedItem.manual_qty &&
+        JSON.stringify(prevItem.exhaust_config) === JSON.stringify(updatedItem.exhaust_config) &&
+        JSON.stringify(prevItem.sanitary_config) === JSON.stringify(updatedItem.sanitary_config);
+
+      if (onlyStatusOrRemarkChanged && !isDemoMode && gasConfig.url) {
+        setSavingCloud(true);
+        updateItemStatusInCloud(gasConfig, {
+          project_name: nextWorkspace.project_name,
+          item_id: updatedItem.id,
+          status: updatedItem.responsibility,
+          remark: updatedItem.note,
+        })
+          .then(() => {
+            setHasUnsavedChanges(false);
+            showToast('success', `✅ 已即時更新「${updatedItem.name}」介面狀態並同步試算表`);
+          })
+          .catch((err) => {
+            showToast('error', err instanceof Error ? err.message : '更新介面狀態失敗');
+          })
+          .finally(() => {
+            setSavingCloud(false);
+          });
+      } else {
+        void handleSaveToCloud(nextWorkspace);
+      }
     }
   };
 
@@ -516,14 +582,17 @@ export function App() {
           {/* Left: Project Selector Dropdown */}
           <div className="flex items-center gap-2 min-w-0 flex-1 max-w-sm">
             <select
-              value={isDemoMode ? '__demo__' : workspace.project_id}
+              value={isDemoMode ? '__demo__' : workspace.project_name}
               onChange={(e) => void handleSelectProject(e.target.value)}
               aria-label="切換案場"
               className="w-full min-w-0 truncate rounded-xl bg-slate-900 border border-slate-700/90 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-bold text-slate-100 focus:outline-none focus:border-sky-400"
             >
               {projects.map((p) => (
-                <option key={p.project_id} value={p.project_id}>
+                <option key={p.project_name} value={p.project_name}>
                   ☁️ {p.project_name}
+                  {p.confirmed_total != null
+                    ? ` ($${Number(p.confirmed_total).toLocaleString()})`
+                    : ''}
                 </option>
               ))}
               <option value="__demo__">🧪 範例案場 — 翡翠森活 15F (Demo)</option>
@@ -763,6 +832,7 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         config={gasConfig}
         isDemoMode={isDemoMode}
+        activeProjectName={workspace.project_name}
         onSaveAndConnect={(cfg) => connectToGas(cfg)}
         onSwitchDemo={() => {
           setWorkspace(createDemoWorkspace());
@@ -777,6 +847,7 @@ export function App() {
           setIsDemoMode(true);
           showToast('info', '已清除本機 GAS 憑證並切回 Demo 模式');
         }}
+        onDeleteCurrentProject={handleDeleteCurrentProject}
       />
 
       {/* Toast Notification */}

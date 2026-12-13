@@ -312,9 +312,15 @@ export interface BuilderTemplate {
 }
 
 export interface ProjectListItem {
-  project_id: string;
   project_name: string;
   updated_at?: string;
+  source?: string;
+  confirmed_total?: number;
+  pending_total?: number;
+  pending_count?: number;
+  standard_floors?: number;
+  unit_count?: number;
+  bath_count?: number;
 }
 
 export interface GasConfig {
@@ -326,9 +332,12 @@ export interface SaveProjectPayload {
   project_id: string;
   project_name: string;
   updated_at: string;
+  source?: string;
   space_bases: ComputedSpaceBases;
   billing_items: ComputedBillingRow[];
   matrix_rows: MatrixRow[];
-  summary: ComputedSummary;
+  summary: ComputedSummary & {
+    confirmed_total?: number;
+  };
   workspace_state: WorkspaceState;
 }

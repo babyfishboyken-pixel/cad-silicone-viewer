@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   Check,
   Cloud,
   Copy,
@@ -10,6 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { pingGas } from '../services/gasApi';
 import type { GasConfig } from '../types/project';
 
 interface SettingsModalProps {
@@ -17,9 +19,11 @@ interface SettingsModalProps {
   onClose: () => void;
   config: GasConfig;
   isDemoMode: boolean;
+  activeProjectName: string;
   onSaveAndConnect: (cfg: GasConfig) => Promise<void>;
   onSwitchDemo: () => void;
   onClearConfig: () => void;
+  onDeleteCurrentProject: () => Promise<void>;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -27,13 +31,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   config,
   isDemoMode,
+  activeProjectName,
   onSaveAndConnect,
   onSwitchDemo,
   onClearConfig,
+  onDeleteCurrentProject,
 }) => {
   const [url, setUrl] = useState(config.url);
   const [secret, setSecret] = useState(config.secret);
   const [connecting, setConnecting] = useState(false);
+  const [pinging, setPinging] = useState(false);
+  const [pingSuccess, setPingSuccess] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
@@ -42,11 +51,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setUrl(config.url);
       setSecret(config.secret);
       setError(null);
+      setPingSuccess(null);
       setCopiedLink(false);
     }
   }, [open, config]);
 
   if (!open) return null;
+
+  const handlePing = async () => {
+    if (!url.trim()) {
+      setError('請先輸入 Google Apps Script Web App 網址');
+      return;
+    }
+    setPinging(true);
+    setError(null);
+    setPingSuccess(null);
+    try {
+      const res = await pingGas({ url: url.trim(), secret: secret.trim() });
+      setPingSuccess(`連線正常：${res.message || 'OK'}${res.time ? ` (${res.time})` : ''}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ping 測試失敗');
+    } finally {
+      setPinging(false);
+    }
+  };
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -56,6 +84,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
     setConnecting(true);
     setError(null);
+    setPingSuccess(null);
     try {
       await onSaveAndConnect({ url: url.trim(), secret: secret.trim() });
       onClose();
@@ -76,6 +105,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTimeout(() => setCopiedLink(false), 2500);
     } catch {
       setError('瀏覽器不支援自動複製，請手動分享設定值');
+    }
+  };
+
+  const handleDeleteProject = async () => {
+    const confirmed = window.confirm(
+      `確定要從 Google 試算表永久刪除雲端案場「${activeProjectName}」嗎？此動作無法復原。`
+    );
+    if (!confirmed) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      await onDeleteCurrentProject();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '刪除案場失敗');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -143,6 +189,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </div>
 
+          {pingSuccess && (
+            <div className="rounded-xl bg-emerald-500/15 border border-emerald-500/35 px-3.5 py-2.5 text-xs text-emerald-200">
+              ✅ {pingSuccess}
+            </div>
+          )}
+
           {error && (
             <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-300">
               {error}
@@ -161,16 +213,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                onSwitchDemo();
-                onClose();
-              }}
-              className="w-full py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold text-sm transition flex items-center justify-center gap-2 border border-slate-700"
+              onClick={() => void handlePing()}
+              disabled={pinging || !url.trim()}
+              className="w-full py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-emerald-300 font-semibold text-sm transition flex items-center justify-center gap-2 border border-slate-700"
             >
-              <PlayCircle className="w-4 h-4 text-emerald-400" />
-              載入範例案場 (Demo)
+              <Activity className={`w-4 h-4 ${pinging ? 'animate-pulse' : ''}`} />
+              {pinging ? '測試中...' : '測試連線 (Ping)'}
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              onSwitchDemo();
+              onClose();
+            }}
+            className="w-full py-2.5 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 text-slate-200 font-semibold text-xs transition flex items-center justify-center gap-2 border border-slate-800"
+          >
+            <PlayCircle className="w-4 h-4 text-emerald-400" />
+            切換至內建範例案場 (Demo)
+          </button>
+
+          {!isDemoMode && config.url && (
+            <div className="pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleDeleteProject()}
+                className="w-full py-2.5 px-4 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 text-rose-300 border border-rose-500/30 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {deleting ? '刪除中...' : `從雲端刪除目前案場「${activeProjectName}」`}
+              </button>
+            </div>
+          )}
 
           <div className="pt-2 border-t border-slate-800 flex flex-wrap gap-2 justify-between items-center">
             <button
