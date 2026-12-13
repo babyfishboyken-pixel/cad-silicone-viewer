@@ -1,0 +1,1280 @@
+import type {
+  BathroomMarker,
+  BillingItemConfig,
+  BlockLinkMode,
+  ComputedProjectResult,
+  DoorCategory,
+  FloorMarker,
+  FloorPlanData,
+  Point2D,
+  ResponsibilityStatus,
+  SanitaryMode,
+  ScheduleEntry,
+  SpaceLabel,
+  WallSegment,
+  WorkspaceState,
+  ZoneShape,
+} from '../types/project';
+import {
+  getEffectiveBathroomUnit,
+  getEffectiveMarkerSchedule,
+  getEffectiveMarkerUnit,
+  roundTo,
+} from './calcEngine';
+import { isPublicUnit } from './geometry';
+
+// =========================================================================
+// Category mapping between desktop cad-silicone-calc (English roles) & viewer (Chinese DoorCategory)
+// =========================================================================
+
+const DESKTOP_CAT_TO_VIEWER: Record<string, DoorCategory> = {
+  aluminum_window: '鋁門窗',
+  exterior_window: '鋁門窗',
+  鋁門窗: '鋁門窗',
+  three_in_one_door: '工作陽台三合一門',
+  三合一門: '工作陽台三合一門',
+  工作陽台三合一門: '工作陽台三合一門',
+  bath_door: '廁所木門',
+  廁所門: '廁所木門',
+  廁所木門: '廁所木門',
+  room_door: '房間木門',
+  房間門: '房間木門',
+  房間木門: '房間木門',
+  kitchen_door: '房間木門',
+  廚房門: '房間木門',
+  entrance_door: '玄關大門',
+  玄關門: '玄關大門',
+  玄關大門: '玄關大門',
+  fire_door_double: '防火門',
+  fire_door_single: '防火門',
+  fire_door: '防火門',
+  排煙防火門: '防火門',
+  安全梯防火門: '防火門',
+  防火門: '防火門',
+  shower_door: '其他',
+  淋浴拉門: '其他',
+  其他: '其他',
+};
+
+const VIEWER_CAT_TO_DESKTOP: Record<DoorCategory, string> = {
+  鋁門窗: 'aluminum_window',
+  工作陽台三合一門: 'three_in_one_door',
+  廁所木門: 'bath_door',
+  房間木門: 'room_door',
+  玄關大門: 'entrance_door',
+  防火門: 'fire_door_double',
+  其他: 'shower_door',
+};
+
+function mapDesktopCategory(rawCat: unknown, rawLabel?: unknown): DoorCategory {
+  if (typeof rawCat === 'string' && rawCat.trim()) {
+    const key = rawCat.trim();
+    if (DESKTOP_CAT_TO_VIEWER[key]) return DESKTOP_CAT_TO_VIEWER[key];
+    if (key.includes('鋁') || key.includes('窗')) return '鋁門窗';
+    if (key.includes('三合一')) return '工作陽台三合一門';
+    if (key.includes('廁') || key.includes('浴')) return '廁所木門';
+    if (key.includes('房') || key.includes('臥') || key.includes('廚')) return '房間木門';
+    if (key.includes('玄關') || key.includes('大門')) return '玄關大門';
+    if (key.includes('防火') || key.includes('逃生') || key.includes('安全梯')) return '防火門';
+  }
+  if (typeof rawLabel === 'string' && rawLabel.trim()) {
+    return mapDesktopCategory(rawLabel);
+  }
+  return '其他';
+}
+
+function mapResponsibility(val: unknown): ResponsibilityStatus {
+  if (val === 'self' || val === 'other' || val === 'pending') return val;
+  if (val === '本包施作') return 'self';
+  if (val === '他包收尾') return 'other';
+  if (val === '介面待確認') return 'pending';
+  return 'self';
+}
+
+function mapSanitaryModeInbound(val: unknown): SanitaryMode {
+  if (val === 'all_dry' || val === 'all_bath' || val === 'all_baths') return 'all_dry';
+  if (val === 'master_only') return 'master_only';
+  if (val === 'per_unit' || val === 'custom_by_unit') return 'per_unit';
+  if (val === 'manual' || val === 'manual_total') return 'manual';
+  return 'all_dry';
+}
+
+function mapSanitaryModeOutbound(mode: SanitaryMode): string {
+  if (mode === 'all_dry') return 'all_bath';
+  if (mode === 'master_only') return 'master_only';
+  if (mode === 'per_unit') return 'custom_by_unit';
+  return 'manual_total';
+}
+
+function mapBaseMetricToLinkMode(calcMode?: unknown, baseMetric?: unknown): BlockLinkMode {
+  if (calcMode === 'manual') return 'manual';
+  if (calcMode === 'dim_formula') return 'manual';
+  if (calcMode === 'space_base') {
+    if (baseMetric === 'baths') return 'per_bath';
+    if (baseMetric === 'kitchens') return 'per_kitchen';
+    if (baseMetric === 'floors') return 'per_floor';
+    return 'per_unit';
+  }
+  return 'manual';
+}
+
+function asObj(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : null;
+}
+
+function num(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function naturalSortUnits(units: Iterable<string>): string[] {
+  return Array.from(new Set(units))
+    .filter((u) => typeof u === 'string' && u.trim() !== '')
+    .sort((a, b) => {
+      const pubA = isPublicUnit(a) ? 1 : 0;
+      const pubB = isPublicUnit(b) ? 1 : 0;
+      if (pubA !== pubB) return pubA - pubB;
+      return a.localeCompare(b, 'zh-Hant', { numeric: true });
+    });
+}
+
+function parseWall(w: unknown): WallSegment | null {
+  if (Array.isArray(w) && w.length >= 4) {
+    return {
+      x1: num(w[0]),
+      y1: num(w[1]),
+      x2: num(w[2]),
+      y2: num(w[3]),
+      layer: 'wall',
+    };
+  }
+  const o = asObj(w);
+  if (o) {
+    const kind = o.layer ?? o.kind;
+    const layer: WallSegment['layer'] =
+      kind === 'balcony' || kind === 'core' || kind === 'partition' || kind === 'wall'
+        ? kind
+        : kind === 'outer'
+          ? 'wall'
+          : 'wall';
+    return {
+      x1: num(o.x1),
+      y1: num(o.y1),
+      x2: num(o.x2),
+      y2: num(o.y2),
+      layer,
+    };
+  }
+  return null;
+}
+
+function parsePoint(p: unknown): Point2D | null {
+  if (Array.isArray(p) && p.length >= 2) {
+    return { x: num(p[0]), y: num(p[1]) };
+  }
+  const o = asObj(p);
+  if (o && o.x !== undefined && o.y !== undefined) {
+    return { x: num(o.x), y: num(o.y) };
+  }
+  return null;
+}
+
+function parseFloor(
+  raw: Record<string, unknown>,
+  index: number,
+  standardFloorId: string,
+  isDesktopV2: boolean
+): FloorPlanData {
+  const id = String(raw.id ?? raw.frame_id ?? `floor_${index + 1}`);
+  const name = String(raw.name ?? raw.title ?? `樓層 ${index + 1}`);
+  const is_standard =
+    Boolean(raw.is_standard) ||
+    Boolean(raw.is_standard_floor) ||
+    (standardFloorId !== '' && id === standardFloorId);
+
+  const enabled =
+    raw.enabled !== undefined
+      ? Boolean(raw.enabled)
+      : raw.included !== undefined
+        ? Boolean(raw.included)
+        : raw.selected !== undefined
+          ? Boolean(raw.selected)
+          : !Boolean(raw.is_duplicate_of_standard ?? raw.is_duplicate_standard);
+
+  const multiplier = Math.max(
+    1,
+    num(raw.multiplier ?? raw.floor_count ?? raw.floors, 1)
+  );
+
+  const is_duplicate_standard = Boolean(
+    raw.is_duplicate_standard ?? raw.is_duplicate_of_standard ?? raw.is_covered_by_standard
+  );
+
+  // Walls: tuple [x1,y1,x2,y2][] or WallSegment[]
+  const rawWalls = Array.isArray(raw.walls)
+    ? raw.walls
+    : Array.isArray(raw.wall_segments)
+      ? raw.wall_segments
+      : [];
+  const walls: WallSegment[] = [];
+  for (const w of rawWalls) {
+    const parsed = parseWall(w);
+    if (parsed) walls.push(parsed);
+  }
+
+  // Spaces
+  const rawSpaces = Array.isArray(raw.spaces) ? raw.spaces : [];
+  const spaces: SpaceLabel[] = rawSpaces
+    .map((sp) => {
+      const o = asObj(sp);
+      if (!o) return null;
+      return {
+        name: String(o.name ?? o.text ?? ''),
+        x: num(o.x),
+        y: num(o.y),
+      };
+    })
+    .filter((s): s is SpaceLabel => s !== null && s.name !== '');
+
+  // Markers
+  const rawMarkers = Array.isArray(raw.markers) ? raw.markers : [];
+  const markers: FloorMarker[] = rawMarkers
+    .map((m, mIdx): FloorMarker | null => {
+      const o = asObj(m);
+      if (!o) return null;
+      const code = String(o.code ?? '').trim();
+      if (!code) return null;
+      const manualUnit =
+        typeof o.override_unit === 'string' && o.override_unit.trim()
+          ? o.override_unit.trim()
+          : typeof o.manual_unit === 'string' && o.manual_unit.trim()
+            ? o.manual_unit.trim()
+            : undefined;
+      const rawCat = typeof o.category === 'string' ? o.category : undefined;
+      const overrideCat =
+        typeof o.override_category === 'string'
+          ? mapDesktopCategory(o.override_category)
+          : undefined;
+      return {
+        id: String(o.id ?? `${id}_m_${mIdx}`),
+        code,
+        x: num(o.x),
+        y: num(o.y),
+        unit: String(o.unit ?? o.unit_name ?? '公設/梯廳'),
+        override_unit: manualUnit,
+        override_category: overrideCat,
+        override_interior_caulk:
+          o.override_interior_caulk !== undefined
+            ? Boolean(o.override_interior_caulk)
+            : o.need_interior_caulk !== undefined
+              ? Boolean(o.need_interior_caulk)
+              : undefined,
+        ignored: Boolean(o.ignored),
+        note: typeof o.note === 'string' ? o.note : undefined,
+        width_m: o.width_m !== undefined ? num(o.width_m) : undefined,
+        height_m: o.height_m !== undefined ? num(o.height_m) : undefined,
+        raw_category: rawCat,
+      };
+    })
+    .filter((m): m is FloorMarker => m !== null);
+
+  // Bathrooms ('bathrooms' OR desktop 'baths' OR 'bath_clusters')
+  const rawBaths = Array.isArray(raw.bathrooms)
+    ? raw.bathrooms
+    : Array.isArray(raw.baths)
+      ? raw.baths
+      : Array.isArray(raw.bath_clusters)
+        ? raw.bath_clusters
+        : [];
+  const bathrooms: BathroomMarker[] = rawBaths
+    .map((b, bIdx): BathroomMarker | null => {
+      const o = asObj(b);
+      if (!o) return null;
+      return {
+        id: String(o.id ?? `${id}_bath_${bIdx + 1}`),
+        label: String(o.label ?? `浴${bIdx + 1}`),
+        x: num(o.x),
+        y: num(o.y),
+        unit: String(o.unit ?? o.unit_name ?? '公設/梯廳'),
+        override_unit:
+          typeof o.override_unit === 'string' && o.override_unit.trim()
+            ? o.override_unit.trim()
+            : undefined,
+        detection_basis: String(o.detection_basis ?? o.reason ?? o.basis ?? '自動偵測浴廁空間'),
+        deleted: Boolean(o.deleted),
+      };
+    })
+    .filter((b): b is BathroomMarker => b !== null);
+
+  // Zones (points as [x,y][] OR {x,y}[])
+  const rawZones = Array.isArray(raw.zones) ? raw.zones : [];
+  const zones: ZoneShape[] = rawZones
+    .map((z, zIdx): ZoneShape | null => {
+      const o = asObj(z);
+      if (!o) return null;
+      const rawPts = Array.isArray(o.points) ? o.points : [];
+      const points = rawPts
+        .map(parsePoint)
+        .filter((p): p is Point2D => p !== null);
+      if (points.length < 3) return null;
+      return {
+        id: String(o.id ?? `${id}_zone_${zIdx}`),
+        unit: String(o.unit ?? o.unit_name ?? 'A1'),
+        type: o.type === 'rect' || points.length === 4 ? 'rect' : 'polygon',
+        points,
+      };
+    })
+    .filter((z): z is ZoneShape => z !== null);
+
+  // Bounds (use provided bounds if valid, otherwise compute tightly from geometry)
+  const rawBounds = asObj(raw.bounds);
+  let minX = rawBounds ? num(rawBounds.minX, NaN) : NaN;
+  let minY = rawBounds ? num(rawBounds.minY, NaN) : NaN;
+  let maxX = rawBounds ? num(rawBounds.maxX, NaN) : NaN;
+  let maxY = rawBounds ? num(rawBounds.maxY, NaN) : NaN;
+
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY) ||
+    maxX - minX <= 0 ||
+    maxY - minY <= 0
+  ) {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (const w of walls) {
+      xs.push(w.x1, w.x2);
+      ys.push(w.y1, w.y2);
+    }
+    for (const m of markers) {
+      xs.push(m.x);
+      ys.push(m.y);
+    }
+    for (const b of bathrooms) {
+      xs.push(b.x);
+      ys.push(b.y);
+    }
+    for (const sp of spaces) {
+      xs.push(sp.x);
+      ys.push(sp.y);
+    }
+    if (xs.length > 0 && ys.length > 0) {
+      minX = Math.min(...xs);
+      maxX = Math.max(...xs);
+      minY = Math.min(...ys);
+      maxY = Math.max(...ys);
+    } else {
+      minX = 0;
+      minY = 0;
+      maxX = 1000;
+      maxY = 620;
+    }
+  }
+
+  return {
+    id,
+    name,
+    is_standard,
+    enabled,
+    multiplier,
+    is_duplicate_standard,
+    hint:
+      typeof raw.hint === 'string'
+        ? raw.hint
+        : is_duplicate_standard
+          ? '與標準層圖面重複，預設關閉以避免重複算量'
+          : undefined,
+    y_up: raw.y_up !== undefined ? Boolean(raw.y_up) : isDesktopV2,
+    bounds: { minX, minY, maxX, maxY },
+    walls,
+    spaces,
+    markers,
+    bathrooms,
+    zones,
+  };
+}
+
+function parseScheduleDict(
+  rawSchedule: unknown,
+  allFloors: FloorPlanData[]
+): Record<string, ScheduleEntry> {
+  const dict: Record<string, ScheduleEntry> = {};
+
+  if (Array.isArray(rawSchedule)) {
+    for (const item of rawSchedule) {
+      const o = asObj(item);
+      if (!o) continue;
+      const code = String(o.code ?? '').trim();
+      if (!code) continue;
+      const cat = mapDesktopCategory(o.category, o.category_label);
+      dict[code] = {
+        code,
+        label: String(o.label ?? o.description ?? o.category_label ?? ''),
+        width: Math.max(0.05, num(o.width ?? o.width_m, 1.0)),
+        height: Math.max(0.05, num(o.height ?? o.height_m, 2.1)),
+        category: cat,
+        need_interior_caulk: Boolean(o.need_interior_caulk),
+        note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
+        raw_category: typeof o.category === 'string' ? o.category : undefined,
+      };
+    }
+  } else {
+    const obj = asObj(rawSchedule);
+    if (obj) {
+      for (const [key, val] of Object.entries(obj)) {
+        const o = asObj(val);
+        if (!o) continue;
+        const code = String(o.code ?? key).trim();
+        if (!code) continue;
+        const cat = mapDesktopCategory(o.category, o.category_label);
+        dict[code] = {
+          code,
+          label: String(o.label ?? o.description ?? o.category_label ?? ''),
+          width: Math.max(0.05, num(o.width ?? o.width_m, 1.0)),
+          height: Math.max(0.05, num(o.height ?? o.height_m, 2.1)),
+          category: cat,
+          need_interior_caulk: Boolean(o.need_interior_caulk),
+          note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
+          raw_category: typeof o.category === 'string' ? o.category : undefined,
+        };
+      }
+    }
+  }
+
+  // Synthesize missing dictionary entries from floor markers so no code is ever orphaned
+  for (const fl of allFloors) {
+    for (const m of fl.markers) {
+      if (!dict[m.code]) {
+        const cat = mapDesktopCategory(m.raw_category ?? m.override_category);
+        dict[m.code] = {
+          code: m.code,
+          label: cat,
+          width: Math.max(0.05, num(m.width_m, 1.0)),
+          height: Math.max(0.05, num(m.height_m, 2.1)),
+          category: cat,
+          need_interior_caulk: Boolean(m.override_interior_caulk),
+          raw_category: m.raw_category,
+        };
+      }
+    }
+  }
+
+  return dict;
+}
+
+function buildBillingItemsFromDesktopConfig(
+  billingConfig: Record<string, unknown>,
+  rawBillingItems: unknown
+): BillingItemConfig[] {
+  const items: BillingItemConfig[] = [];
+  const coreMeta = asObj(billingConfig.core_items_meta) ?? {};
+
+  // Map raw billing_items by id for extra labels / fallback prices
+  const rawItemById = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(rawBillingItems)) {
+    for (const bi of rawBillingItems) {
+      const o = asObj(bi);
+      if (o && typeof o.id === 'string') rawItemById.set(o.id, o);
+    }
+  }
+
+  const coreDefs: Array<{
+    id: string;
+    kind: BillingItemConfig['kind'];
+    defaultName: string;
+    viewerFormula: string;
+    defaultDesktopFormula: string;
+    defaultUnit: string;
+    defaultPrice: number;
+  }> = [
+    {
+      id: 'win_exterior',
+      kind: 'cad_alum_silicone',
+      defaultName: '鋁門窗矽膠（外牆）',
+      viewerFormula: 'alum_exterior_m',
+      defaultDesktopFormula: '(H + W) * 2',
+      defaultUnit: '米',
+      defaultPrice: 66,
+    },
+    {
+      id: 'win_peel',
+      kind: 'cad_alum_peel',
+      defaultName: '鋁窗拆紙工程',
+      viewerFormula: 'alum_cai',
+      defaultDesktopFormula: 'H * W * 10.89',
+      defaultUnit: '才',
+      defaultPrice: 3,
+    },
+    {
+      id: 'interior_wet_door_win',
+      kind: 'cad_bath_kitchen',
+      defaultName: '浴廚室內門窗矽膠',
+      viewerFormula: 'bath_kitchen_m + alum_interior_m',
+      defaultDesktopFormula: '(H * 2 + W) * 2',
+      defaultUnit: '米',
+      defaultPrice: 50,
+    },
+    {
+      id: 'entrance_door',
+      kind: 'cad_entry_door',
+      defaultName: '玄關門外框矽膠',
+      viewerFormula: 'entry_door_m',
+      defaultDesktopFormula: 'H * 2 + W',
+      defaultUnit: '米',
+      defaultPrice: 50,
+    },
+    {
+      id: 'fire_door',
+      kind: 'cad_fire_door',
+      defaultName: '防火門矽膠',
+      viewerFormula: 'fire_door_m',
+      defaultDesktopFormula: '(H * 2 + W) * 2',
+      defaultUnit: '米',
+      defaultPrice: 50,
+    },
+    {
+      id: 'wood_door_base',
+      kind: 'cad_wood_door_base',
+      defaultName: '木門框底座矽膠',
+      viewerFormula: 'wood_door_cnt',
+      defaultDesktopFormula: '1',
+      defaultUnit: '個',
+      defaultPrice: 70,
+    },
+  ];
+
+  for (const def of coreDefs) {
+    const meta = asObj(coreMeta[def.id]);
+    const rawBi = rawItemById.get(def.id);
+    items.push({
+      id: def.id,
+      name: String(rawBi?.name ?? def.defaultName),
+      category_group: 'CAD主體工程',
+      kind: def.kind,
+      unit: String(meta?.unit ?? rawBi?.unit ?? def.defaultUnit),
+      formula: def.viewerFormula,
+      desktop_formula: String(meta?.formula ?? def.defaultDesktopFormula),
+      unit_price: num(meta?.unit_price ?? rawBi?.unit_price, def.defaultPrice),
+      loss_factor: num(meta?.loss_factor ?? rawBi?.loss_factor, 1.0),
+      responsibility: mapResponsibility(
+        meta?.responsibility_status ?? rawBi?.responsibility_status
+      ),
+      note: String(meta?.interface_remark ?? rawBi?.interface_remark ?? ''),
+      enabled: true,
+    });
+  }
+
+  // Hood config
+  const hoodCfg = asObj(billingConfig.hood_config);
+  const rawHood = rawItemById.get('exhaust_hood');
+  if (hoodCfg || rawHood) {
+    const customMap: Record<string, number> = {};
+    const rawCustom = asObj(hoodCfg?.custom_by_unit);
+    if (rawCustom) {
+      for (const [k, v] of Object.entries(rawCustom)) {
+        customMap[k] = num(v, 0);
+      }
+    }
+    items.push({
+      id: 'exhaust_hood',
+      name: String(rawHood?.name ?? '外牆排煙罩（衛浴/抽油煙/強排）'),
+      category_group: '設備與衛浴',
+      kind: 'exhaust_hood',
+      unit: String(rawHood?.unit ?? '處'),
+      formula: 'total_baths + total_kitchens + total_units',
+      unit_price: num(hoodCfg?.unit_price ?? rawHood?.unit_price, 120),
+      loss_factor: num(rawHood?.loss_factor, 1.0),
+      responsibility: mapResponsibility(
+        hoodCfg?.responsibility_status ?? rawHood?.responsibility_status
+      ),
+      note: String(hoodCfg?.interface_remark ?? rawHood?.interface_remark ?? ''),
+      enabled: hoodCfg?.enabled !== undefined ? Boolean(hoodCfg.enabled) : true,
+      exhaust_config: {
+        toilet_exhaust: hoodCfg?.use_bath !== undefined ? Boolean(hoodCfg.use_bath) : true,
+        range_hood: hoodCfg?.use_kitchen !== undefined ? Boolean(hoodCfg.use_kitchen) : true,
+        water_heater: hoodCfg?.use_unit !== undefined ? Boolean(hoodCfg.use_unit) : true,
+        floor1_extra: num(hoodCfg?.extra_qty, 0),
+        per_unit_adjust: customMap,
+      },
+    });
+  }
+
+  // Toilet base config
+  const toiCfg = asObj(billingConfig.toilet_config);
+  const rawToi = rawItemById.get('toilet_base');
+  if (toiCfg || rawToi) {
+    const customMap: Record<string, number> = {};
+    const rawCustom = asObj(toiCfg?.custom_by_unit);
+    if (rawCustom) {
+      for (const [k, v] of Object.entries(rawCustom)) {
+        customMap[k] = num(v, 0);
+      }
+    }
+    items.push({
+      id: 'toilet_base',
+      name: String(rawToi?.name ?? '馬桶底座矽膠'),
+      category_group: '設備與衛浴',
+      kind: 'toilet_base',
+      unit: String(rawToi?.unit ?? '個'),
+      formula: 'total_baths',
+      unit_price: num(toiCfg?.unit_price ?? rawToi?.unit_price, 115),
+      loss_factor: num(rawToi?.loss_factor, 1.0),
+      responsibility: mapResponsibility(
+        toiCfg?.responsibility_status ?? rawToi?.responsibility_status
+      ),
+      note: String(toiCfg?.interface_remark ?? rawToi?.interface_remark ?? ''),
+      enabled: toiCfg?.enabled !== undefined ? Boolean(toiCfg.enabled) : true,
+      sanitary_config: {
+        mode: mapSanitaryModeInbound(toiCfg?.mode),
+        floor1_delta: num(toiCfg?.extra_qty, 0),
+        per_unit_counts: customMap,
+        manual_qty: num(toiCfg?.manual_qty ?? rawToi?.quantity, 0),
+      },
+    });
+  }
+
+  // Basin base config
+  const basCfg = asObj(billingConfig.basin_config);
+  const rawBas = rawItemById.get('basin_base');
+  if (basCfg || rawBas) {
+    const customMap: Record<string, number> = {};
+    const rawCustom = asObj(basCfg?.custom_by_unit);
+    if (rawCustom) {
+      for (const [k, v] of Object.entries(rawCustom)) {
+        customMap[k] = num(v, 0);
+      }
+    }
+    items.push({
+      id: 'basin_base',
+      name: String(rawBas?.name ?? '下崁臉盆矽膠'),
+      category_group: '設備與衛浴',
+      kind: 'undermount_basin',
+      unit: String(rawBas?.unit ?? '個'),
+      formula: 'total_baths',
+      unit_price: num(basCfg?.unit_price ?? rawBas?.unit_price, 90),
+      loss_factor: num(rawBas?.loss_factor, 1.0),
+      responsibility: mapResponsibility(
+        basCfg?.responsibility_status ?? rawBas?.responsibility_status
+      ),
+      note: String(basCfg?.interface_remark ?? rawBas?.interface_remark ?? ''),
+      enabled: basCfg?.enabled !== undefined ? Boolean(basCfg.enabled) : true,
+      sanitary_config: {
+        mode: mapSanitaryModeInbound(basCfg?.mode),
+        floor1_delta: num(basCfg?.extra_qty, 0),
+        per_unit_counts: customMap,
+        manual_qty: num(basCfg?.manual_qty ?? rawBas?.quantity, 0),
+      },
+    });
+  }
+
+  // Active modular blocks
+  const activeBlocks = Array.isArray(billingConfig.active_blocks)
+    ? billingConfig.active_blocks
+    : [];
+  for (const blk of activeBlocks) {
+    const o = asObj(blk);
+    if (!o) continue;
+    const id = String(o.id ?? `blk_${Date.now()}`);
+    const rawBi = rawItemById.get(id);
+    const linkMode = mapBaseMetricToLinkMode(o.calc_mode, o.base_metric);
+    const mult = num(o.per_unit_factor, 1);
+    const manualQty =
+      linkMode === 'manual' ? num(rawBi?.quantity ?? o.manual_qty, 1) : num(o.manual_qty, 0);
+
+    items.push({
+      id,
+      name: String(o.name ?? rawBi?.name ?? '自訂工項積木'),
+      category_group: '工項積木',
+      kind: 'block',
+      unit: String(o.unit ?? rawBi?.unit ?? '式'),
+      formula:
+        typeof o.formula === 'string' && o.formula.trim()
+          ? o.formula
+          : String(manualQty),
+      unit_price: num(o.unit_price ?? rawBi?.unit_price, 0),
+      loss_factor: num(o.loss_factor ?? rawBi?.loss_factor, 1.0),
+      responsibility: mapResponsibility(
+        o.responsibility_status ?? rawBi?.responsibility_status
+      ),
+      note: String(o.interface_remark ?? rawBi?.interface_remark ?? ''),
+      enabled: true,
+      link_mode: linkMode,
+      base_multiplier: mult,
+      manual_qty: manualQty,
+      desktop_library_id: typeof o.library_id === 'string' ? o.library_id : undefined,
+      desktop_spec: typeof o.spec === 'string' ? o.spec : undefined,
+      desktop_calc_mode: typeof o.calc_mode === 'string' ? o.calc_mode : undefined,
+      desktop_extra_qty: num(o.extra_qty, 0),
+      desktop_dim_rows: Array.isArray(o.dim_rows)
+        ? (o.dim_rows as BillingItemConfig['desktop_dim_rows'])
+        : undefined,
+    });
+  }
+
+  return items;
+}
+
+function buildFallbackBillingItemsFromRaw(rawBillingItems: unknown): BillingItemConfig[] {
+  if (!Array.isArray(rawBillingItems) || rawBillingItems.length === 0) {
+    return buildBillingItemsFromDesktopConfig({}, []);
+  }
+
+  return rawBillingItems
+    .map((bi, idx): BillingItemConfig | null => {
+      const o = asObj(bi);
+      if (!o) return null;
+      const id = String(o.id ?? `item_${idx + 1}`);
+      const kind: BillingItemConfig['kind'] =
+        id === 'win_exterior' || id === 'bill_alum_silicone'
+          ? 'cad_alum_silicone'
+          : id === 'win_peel' || id === 'bill_alum_peel'
+            ? 'cad_alum_peel'
+            : id === 'interior_wet_door_win' || id === 'bill_bath_kitchen'
+              ? 'cad_bath_kitchen'
+              : id === 'entrance_door' || id === 'bill_entry_door'
+                ? 'cad_entry_door'
+                : id === 'fire_door' || id === 'bill_fire_door'
+                  ? 'cad_fire_door'
+                  : id === 'wood_door_base' || id === 'bill_wood_base'
+                    ? 'cad_wood_door_base'
+                    : id === 'exhaust_hood' || id === 'bill_exhaust_hood'
+                      ? 'exhaust_hood'
+                      : id === 'toilet_base' || id === 'bill_toilet_base'
+                        ? 'toilet_base'
+                        : id === 'basin_base' || id === 'bill_undermount_basin'
+                          ? 'undermount_basin'
+                          : 'block';
+
+      const defaultFormula =
+        kind === 'cad_alum_silicone'
+          ? 'alum_exterior_m'
+          : kind === 'cad_alum_peel'
+            ? 'alum_cai'
+            : kind === 'cad_bath_kitchen'
+              ? 'bath_kitchen_m + alum_interior_m'
+              : kind === 'cad_entry_door'
+                ? 'entry_door_m'
+                : kind === 'cad_fire_door'
+                  ? 'fire_door_m'
+                  : kind === 'cad_wood_door_base'
+                    ? 'wood_door_cnt'
+                    : String(num(o.quantity, 0));
+
+      return {
+        id,
+        name: String(o.name ?? `工項 ${idx + 1}`),
+        category_group:
+          kind.startsWith('cad_')
+            ? 'CAD主體工程'
+            : kind === 'block'
+              ? '工項積木'
+              : '設備與衛浴',
+        kind,
+        unit: String(o.unit ?? '式'),
+        formula: typeof o.formula === 'string' && o.formula.trim() ? o.formula : defaultFormula,
+        unit_price: num(o.unit_price, 0),
+        loss_factor: num(o.loss_factor, 1.0),
+        responsibility: mapResponsibility(o.responsibility ?? o.responsibility_status),
+        note: String(o.note ?? o.interface_remark ?? ''),
+        enabled: o.enabled !== undefined ? Boolean(o.enabled) : true,
+        link_mode: kind === 'block' ? 'manual' : undefined,
+        manual_qty: kind === 'block' ? num(o.quantity ?? o.manual_qty, 0) : undefined,
+        ...(kind === 'exhaust_hood'
+          ? {
+              exhaust_config: {
+                toilet_exhaust: true,
+                range_hood: true,
+                water_heater: true,
+                floor1_extra: 0,
+                per_unit_adjust: {},
+              },
+            }
+          : {}),
+        ...(kind === 'toilet_base' || kind === 'undermount_basin'
+          ? {
+              sanitary_config: {
+                mode: 'all_dry' as SanitaryMode,
+                floor1_delta: 0,
+                per_unit_counts: {},
+                manual_qty: num(o.quantity, 0),
+              },
+            }
+          : {}),
+      };
+    })
+    .filter((i): i is BillingItemConfig => i !== null);
+}
+
+/**
+ * Inbound Adapter:
+ * Converts GAS `data` payload (either Desktop v2.0 `GasSyncPayload` or Viewer legacy `WorkspaceState`)
+ * into a fully normalized `WorkspaceState`.
+ */
+export function adaptCloudPayloadToWorkspace(
+  rawData: unknown,
+  fallbackProjectName: string
+): WorkspaceState {
+  const payload = asObj(rawData);
+  if (!payload) {
+    throw new Error(
+      `雲端回傳案場資料不是有效的 JSON 物件（實際型別：${typeof rawData}）`
+    );
+  }
+
+  const topKeys = Object.keys(payload);
+  const ws = asObj(payload.workspace_state) ?? payload;
+  const wsKeys = Object.keys(ws);
+
+  const isDesktopV2 =
+    ws.schema_version === '2.0' ||
+    Array.isArray(ws.floors) ||
+    Array.isArray(ws.schedule_dict) ||
+    Boolean(ws.billing_config);
+
+  // 1. Parse floors (supports Desktop `ws.floors[]` AND Viewer `ws.standard_floor` + `ws.non_standard_floors[]`)
+  let standardFloor: FloorPlanData | null = null;
+  let nonStandardFloors: FloorPlanData[] = [];
+  const rawStdFloorId = String(ws.standard_floor_id ?? '');
+
+  if (Array.isArray(ws.floors) && ws.floors.length > 0) {
+    const parsedFloors = ws.floors
+      .map((f, idx) => {
+        const fo = asObj(f);
+        return fo ? parseFloor(fo, idx, rawStdFloorId, isDesktopV2) : null;
+      })
+      .filter((f): f is FloorPlanData => f !== null);
+
+    if (parsedFloors.length > 0) {
+      let stdIdx = -1;
+      if (rawStdFloorId) {
+        stdIdx = parsedFloors.findIndex((f) => f.id === rawStdFloorId);
+      }
+      if (stdIdx < 0) {
+        stdIdx = parsedFloors.findIndex((f) => f.is_standard);
+      }
+      if (stdIdx < 0) {
+        stdIdx = parsedFloors.findIndex((f) => f.enabled);
+      }
+      if (stdIdx < 0) stdIdx = 0;
+
+      standardFloor = {
+        ...parsedFloors[stdIdx],
+        is_standard: true,
+        multiplier: Math.max(
+          1,
+          num(ws.standard_floors_count ?? parsedFloors[stdIdx].multiplier, 1)
+        ),
+      };
+      nonStandardFloors = parsedFloors
+        .filter((_, idx) => idx !== stdIdx)
+        .map((f) => ({ ...f, is_standard: false }));
+    }
+  } else if (asObj(ws.standard_floor)) {
+    standardFloor = parseFloor(asObj(ws.standard_floor)!, 0, '', false);
+    standardFloor.is_standard = true;
+    const rawNonStd = Array.isArray(ws.non_standard_floors) ? ws.non_standard_floors : [];
+    nonStandardFloors = rawNonStd
+      .map((f, idx) => {
+        const fo = asObj(f);
+        return fo ? parseFloor(fo, idx + 1, '', false) : null;
+      })
+      .filter((f): f is FloorPlanData => f !== null);
+  }
+
+  // If payload has NO floors AND NO schedule_dict AND NO billing items -> genuinely malformed
+  const hasSchedule =
+    (Array.isArray(ws.schedule_dict) && ws.schedule_dict.length > 0) ||
+    (asObj(ws.schedule_dict) !== null && Object.keys(asObj(ws.schedule_dict)!).length > 0);
+  const hasBilling =
+    Boolean(ws.billing_config) ||
+    (Array.isArray(ws.billing_items) && ws.billing_items.length > 0) ||
+    (Array.isArray(payload.billing_items) && payload.billing_items.length > 0);
+
+  if (!standardFloor && !hasSchedule && !hasBilling) {
+    throw new Error(
+      `雲端案場資料缺少樓層、門窗字典與報價內容。最外層 keys: [${topKeys.join(', ')}]；workspace_state keys: [${wsKeys.join(', ')}]`
+    );
+  }
+
+  // Safe empty default standard floor if schedule/billing exists without 2D floor frames
+  if (!standardFloor) {
+    const sb = asObj(payload.space_bases);
+    standardFloor = {
+      id: rawStdFloorId || 'fl_std',
+      name: '標準層',
+      is_standard: true,
+      enabled: true,
+      multiplier: Math.max(1, num(ws.standard_floors_count ?? sb?.standard_floors, 1)),
+      y_up: isDesktopV2,
+      bounds: { minX: 0, minY: 0, maxX: 1000, maxY: 620 },
+      walls: [],
+      spaces: [],
+      markers: [],
+      bathrooms: [],
+      zones: [],
+    };
+  }
+
+  const allFloors = [standardFloor, ...nonStandardFloors];
+
+  // 2. Parse schedule_dict (array or object, plus auto-synthesize from markers)
+  const schedule_dict = parseScheduleDict(ws.schedule_dict, allFloors);
+
+  // 3. Collect unified units_list
+  const unitSet = new Set<string>();
+  const rawUnitsList = Array.isArray(ws.units_list)
+    ? ws.units_list
+    : Array.isArray(asObj(payload.space_bases)?.units)
+      ? (asObj(payload.space_bases)!.units as unknown[])
+      : [];
+  for (const u of rawUnitsList) {
+    if (typeof u === 'string' && u.trim()) unitSet.add(u.trim());
+  }
+  for (const fl of allFloors) {
+    for (const m of fl.markers) {
+      if (m.unit) unitSet.add(m.unit);
+      if (m.override_unit) unitSet.add(m.override_unit);
+    }
+    for (const b of fl.bathrooms) {
+      if (b.unit) unitSet.add(b.unit);
+    }
+    for (const z of fl.zones) {
+      if (z.unit) unitSet.add(z.unit);
+    }
+  }
+  if (!Array.from(unitSet).some((u) => isPublicUnit(u))) {
+    unitSet.add('公設/梯廳');
+  }
+  const units_list = naturalSortUnits(unitSet);
+
+  // 4. Parse billing_items (from desktop billing_config, viewer ws.billing_items, or payload.billing_items)
+  let billing_items: BillingItemConfig[];
+  const billingConfig = asObj(ws.billing_config);
+  if (billingConfig) {
+    billing_items = buildBillingItemsFromDesktopConfig(billingConfig, payload.billing_items);
+  } else if (Array.isArray(ws.billing_items) && ws.billing_items.length > 0) {
+    // Check if already viewer BillingItemConfig shape
+    const first = asObj(ws.billing_items[0]);
+    if (first && typeof first.kind === 'string' && typeof first.formula === 'string') {
+      billing_items = ws.billing_items as BillingItemConfig[];
+    } else {
+      billing_items = buildFallbackBillingItemsFromRaw(ws.billing_items);
+    }
+  } else {
+    billing_items = buildFallbackBillingItemsFromRaw(payload.billing_items);
+  }
+
+  const projectName = String(
+    payload.project_name ?? ws.project_name ?? fallbackProjectName ?? '未命名案場'
+  ).trim();
+
+  return {
+    project_id: String(ws.project_id ?? payload.project_id ?? projectName),
+    project_name: projectName,
+    updated_at: String(payload.updated_at ?? ws.updated_at ?? new Date().toISOString()),
+    unit_divisor: num(ws.unit_divisor, 100),
+    include_pending_in_total: Boolean(billingConfig?.include_pending_in_total),
+    units_list,
+    schedule_dict,
+    standard_floor: standardFloor,
+    non_standard_floors: nonStandardFloors,
+    space_base_overrides: (asObj(ws.space_base_overrides) as WorkspaceState['space_base_overrides']) ?? {},
+    billing_items,
+  };
+}
+
+/**
+ * Outbound Adapter:
+ * Serializes `WorkspaceState` + `ComputedProjectResult` into the exact Desktop v2.0 `GasSyncPayload`
+ * schema expected by Google Apps Script (`action: "save_project"`) and desktop `cad-silicone-calc`.
+ */
+export function buildGasSavePayload(
+  state: WorkspaceState,
+  computed: ComputedProjectResult
+): Record<string, unknown> {
+  const { space_bases, billing_items, matrix_rows, summary } = computed;
+  const residentialUnits = state.units_list.filter((u) => !isPublicUnit(u));
+
+  // 1. Desktop-compatible space_bases
+  const gasSpaceBases = {
+    standard_floors: space_bases.standard_floors,
+    units: residentialUnits,
+    unit_count: space_bases.units_per_floor,
+    bath_count: space_bases.baths_per_floor,
+    kitchen_count: space_bases.units_per_floor,
+    bath_by_unit: { ...space_bases.unit_bath_distribution },
+    // Extra helpful totals
+    total_units: space_bases.total_units,
+    total_baths: space_bases.total_baths,
+    total_kitchens: space_bases.total_kitchens,
+  };
+
+  // 2. Desktop-compatible billing_items (human-readable sheet 1)
+  const gasBillingItems = billing_items.map((row) => ({
+    id: row.id,
+    name: row.name,
+    responsibility_status: row.responsibility,
+    quantity: row.raw_qty,
+    unit: row.unit,
+    loss_factor: row.loss_factor,
+    unit_price: row.unit_price,
+    amount: row.responsibility === 'other' ? 0 : row.amount,
+    interface_remark: row.note,
+    detail_note: row.formula,
+  }));
+
+  // 3. Desktop-compatible matrix_rows (human-readable sheet 2)
+  const groupedMatrix = new Map<
+    string,
+    {
+      floor_name: string;
+      category: string;
+      code: string;
+      description: string;
+      height_m: number;
+      width_m: number;
+      formula: string;
+      unit_size: number;
+      unit_counts: Record<string, number>;
+      per_floor_qty: number;
+      floors: number;
+      total_qty: number;
+      total_measure: number;
+    }
+  >();
+
+  for (const r of matrix_rows) {
+    const key = `${r.floor_name}||${r.category}||${r.code}||${r.width}||${r.height}`;
+    const entry = state.schedule_dict[r.code];
+    const singleMeasure =
+      r.total_qty > 0 ? roundTo(r.total_m / r.total_qty, 2) : roundTo(2 * (r.width + r.height), 2);
+    const existing = groupedMatrix.get(key);
+    if (!existing) {
+      groupedMatrix.set(key, {
+        floor_name: r.floor_name,
+        category: r.category,
+        code: r.code,
+        description: entry?.label || `${r.category} ${Math.round(r.width * 100)}*${Math.round(r.height * 100)}`,
+        height_m: r.height,
+        width_m: r.width,
+        formula: r.category === '鋁門窗' ? '(H + W) * 2' : 'H * 2 + W',
+        unit_size: singleMeasure,
+        unit_counts: { [r.unit]: r.qty_per_floor },
+        per_floor_qty: r.qty_per_floor,
+        floors: r.floor_multiplier,
+        total_qty: r.total_qty,
+        total_measure: r.total_m,
+      });
+    } else {
+      existing.unit_counts[r.unit] = (existing.unit_counts[r.unit] || 0) + r.qty_per_floor;
+      existing.per_floor_qty += r.qty_per_floor;
+      existing.total_qty += r.total_qty;
+      existing.total_measure = roundTo(existing.total_measure + r.total_m, 2);
+    }
+  }
+
+  const gasMatrixRows = Array.from(groupedMatrix.values()).map((m) => ({
+    ...m,
+    unit_breakdown_text: Object.entries(m.unit_counts)
+      .map(([u, c]) => `${u}:${c}`)
+      .join(', '),
+  }));
+
+  // 4. Desktop v2.0 workspace_state
+  const scheduleDictArray = Object.values(state.schedule_dict).map((d) => ({
+    code: d.code,
+    category: d.raw_category || VIEWER_CAT_TO_DESKTOP[d.category] || 'aluminum_window',
+    category_label: d.category,
+    description: d.label || d.category,
+    width_m: roundTo(d.width, 3),
+    height_m: roundTo(d.height, 3),
+    need_interior_caulk: Boolean(d.need_interior_caulk),
+    source_note: d.note || '',
+  }));
+
+  const serializeFloor = (fl: FloorPlanData) => ({
+    id: fl.id,
+    name: fl.name,
+    is_standard: fl.is_standard,
+    is_duplicate_of_standard: Boolean(fl.is_duplicate_standard),
+    included: fl.enabled,
+    floor_count: fl.is_standard ? space_bases.standard_floors : fl.multiplier,
+    y_up: Boolean(fl.y_up),
+    units: state.units_list,
+    bounds: fl.bounds,
+    walls: fl.walls.map((w): [number, number, number, number] => [
+      roundTo(w.x1, 1),
+      roundTo(w.y1, 1),
+      roundTo(w.x2, 1),
+      roundTo(w.y2, 1),
+    ]),
+    spaces: (fl.spaces || []).map((s) => ({
+      name: s.name,
+      x: roundTo(s.x, 1),
+      y: roundTo(s.y, 1),
+    })),
+    markers: fl.markers.map((m) => {
+      const effUnit = getEffectiveMarkerUnit(m, fl.zones);
+      const spec = getEffectiveMarkerSchedule(m, state.schedule_dict);
+      return {
+        id: m.id,
+        code: m.code,
+        category:
+          m.override_category
+            ? VIEWER_CAT_TO_DESKTOP[m.override_category]
+            : m.raw_category || VIEWER_CAT_TO_DESKTOP[spec.category] || 'aluminum_window',
+        unit: effUnit,
+        manual_unit: m.override_unit ?? null,
+        need_interior_caulk: spec.need_interior_caulk,
+        x: roundTo(m.x, 1),
+        y: roundTo(m.y, 1),
+        width_m: roundTo(spec.width, 3),
+        height_m: roundTo(spec.height, 3),
+        ignored: Boolean(m.ignored),
+      };
+    }),
+    baths: fl.bathrooms.map((b) => ({
+      id: b.id,
+      label: b.label,
+      x: roundTo(b.x, 1),
+      y: roundTo(b.y, 1),
+      unit: getEffectiveBathroomUnit(b, fl.zones),
+      reason: b.detection_basis,
+      deleted: Boolean(b.deleted),
+    })),
+    zones: fl.zones.map((z) => ({
+      id: z.id,
+      unit: z.unit,
+      points: z.points.map((p): [number, number] => [roundTo(p.x, 1), roundTo(p.y, 1)]),
+    })),
+  });
+
+  // Reconstruct billing_config in exact desktop v2.0 format
+  const findByKind = (k: BillingItemConfig['kind']) =>
+    state.billing_items.find((i) => i.kind === k);
+
+  const hoodItem = findByKind('exhaust_hood');
+  const toiletItem = findByKind('toilet_base');
+  const basinItem = findByKind('undermount_basin');
+
+  const coreKindToDesktopId: Array<[BillingItemConfig['kind'], string, string]> = [
+    ['cad_alum_silicone', 'win_exterior', '(H + W) * 2'],
+    ['cad_alum_peel', 'win_peel', 'H * W * 10.89'],
+    ['cad_bath_kitchen', 'interior_wet_door_win', '(H * 2 + W) * 2'],
+    ['cad_entry_door', 'entrance_door', 'H * 2 + W'],
+    ['cad_fire_door', 'fire_door', '(H * 2 + W) * 2'],
+    ['cad_wood_door_base', 'wood_door_base', '1'],
+  ];
+
+  const core_items_meta: Record<string, unknown> = {};
+  for (const [kind, desktopId, fallbackFormula] of coreKindToDesktopId) {
+    const it = findByKind(kind);
+    if (it) {
+      core_items_meta[desktopId] = {
+        formula: it.desktop_formula || fallbackFormula,
+        unit: it.unit,
+        loss_factor: it.loss_factor,
+        unit_price: it.unit_price,
+        responsibility_status: it.responsibility,
+        interface_remark: it.note,
+      };
+    }
+  }
+
+  const active_blocks = state.billing_items
+    .filter((i) => i.kind === 'block' && i.enabled)
+    .map((b) => ({
+      id: b.id,
+      library_id: b.desktop_library_id || b.id,
+      name: b.name,
+      spec: b.desktop_spec || '',
+      calc_mode:
+        b.desktop_calc_mode ||
+        (b.link_mode === 'manual' || !b.link_mode ? 'manual' : 'space_base'),
+      unit: b.unit,
+      loss_factor: b.loss_factor,
+      unit_price: b.unit_price,
+      responsibility_status: b.responsibility,
+      interface_remark: b.note,
+      base_metric:
+        b.link_mode === 'per_bath'
+          ? 'baths'
+          : b.link_mode === 'per_kitchen'
+            ? 'kitchens'
+            : b.link_mode === 'per_unit'
+              ? 'units'
+              : undefined,
+      per_unit_factor: b.base_multiplier ?? 1,
+      formula: b.formula,
+      extra_qty: b.desktop_extra_qty ?? 0,
+      dim_rows: b.desktop_dim_rows,
+      manual_qty: b.manual_qty ?? 0,
+    }));
+
+  const workspace_state = {
+    schema_version: '2.0',
+    unit_divisor: state.unit_divisor ?? 100,
+    schedule_dict: scheduleDictArray,
+    standard_floor_id: state.standard_floor.id,
+    standard_floors_count: space_bases.standard_floors,
+    units_list: state.units_list,
+    space_base_overrides: state.space_base_overrides,
+    floors: [
+      serializeFloor(state.standard_floor),
+      ...state.non_standard_floors.map(serializeFloor),
+    ],
+    billing_config: {
+      include_pending_in_total: Boolean(state.include_pending_in_total),
+      hood_config: {
+        enabled: Boolean(hoodItem?.enabled),
+        use_bath: hoodItem?.exhaust_config?.toilet_exhaust ?? true,
+        use_kitchen: hoodItem?.exhaust_config?.range_hood ?? true,
+        use_unit: hoodItem?.exhaust_config?.water_heater ?? true,
+        extra_qty: hoodItem?.exhaust_config?.floor1_extra ?? 0,
+        custom_by_unit: hoodItem?.exhaust_config?.per_unit_adjust ?? {},
+        unit_price: hoodItem?.unit_price ?? 120,
+        responsibility_status: hoodItem?.responsibility ?? 'self',
+        interface_remark: hoodItem?.note ?? '',
+      },
+      toilet_config: {
+        enabled: Boolean(toiletItem?.enabled ?? true),
+        mode: mapSanitaryModeOutbound(toiletItem?.sanitary_config?.mode ?? 'all_dry'),
+        extra_qty: toiletItem?.sanitary_config?.floor1_delta ?? 0,
+        manual_qty: toiletItem?.sanitary_config?.manual_qty ?? 0,
+        custom_by_unit: toiletItem?.sanitary_config?.per_unit_counts ?? {},
+        unit_price: toiletItem?.unit_price ?? 115,
+        responsibility_status: toiletItem?.responsibility ?? 'self',
+        interface_remark: toiletItem?.note ?? '',
+      },
+      basin_config: {
+        enabled: Boolean(basinItem?.enabled ?? true),
+        mode: mapSanitaryModeOutbound(basinItem?.sanitary_config?.mode ?? 'all_dry'),
+        extra_qty: basinItem?.sanitary_config?.floor1_delta ?? 0,
+        manual_qty: basinItem?.sanitary_config?.manual_qty ?? 0,
+        custom_by_unit: basinItem?.sanitary_config?.per_unit_counts ?? {},
+        unit_price: basinItem?.unit_price ?? 90,
+        responsibility_status: basinItem?.responsibility ?? 'self',
+        interface_remark: basinItem?.note ?? '',
+      },
+      core_items_meta,
+      active_blocks,
+    },
+  };
+
+  return {
+    project_name: state.project_name,
+    source: '手機雲端工作台',
+    updated_at: new Date().toISOString(),
+    summary: {
+      ...summary,
+      confirmed_total: summary.self_total,
+    },
+    space_bases: gasSpaceBases,
+    billing_items: gasBillingItems,
+    matrix_rows: gasMatrixRows,
+    workspace_state,
+  };
+}

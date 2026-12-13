@@ -31,6 +31,7 @@ import {
 } from '../types/project';
 import { evaluateBillingItem } from '../utils/calcEngine';
 import { BUILTIN_BLOCKS, createBlockBillingItem } from '../utils/demoData';
+import { isPublicUnit } from '../utils/geometry';
 
 interface BillingTabProps {
   billingItems: BillingItemConfig[];
@@ -116,7 +117,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   const [savingTpl, setSavingTpl] = useState(false);
 
   const residentialUnits = useMemo(
-    () => unitsList.filter((u) => u !== '公設' && u !== '未分戶'),
+    () => unitsList.filter((u) => !isPublicUnit(u)),
     [unitsList]
   );
 

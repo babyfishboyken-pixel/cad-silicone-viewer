@@ -14,7 +14,7 @@ import type {
   ScheduleEntry,
   WorkspaceState,
 } from '../types/project';
-import { resolveUnitFromZones } from './geometry';
+import { isPublicUnit, resolveUnitFromZones } from './geometry';
 
 const SQM_TO_CAI = 10.89; // 1 m² = 10.89 才 (台灣工程標準換算)
 
@@ -58,8 +58,8 @@ export function getEffectiveMarkerSchedule(
 } {
   const entry = scheduleDict[marker.code];
   return {
-    width: entry?.width ?? 1.0,
-    height: entry?.height ?? 2.1,
+    width: entry?.width ?? marker.width_m ?? 1.0,
+    height: entry?.height ?? marker.height_m ?? 2.1,
     category: marker.override_category ?? entry?.category ?? '其他',
     need_interior_caulk:
       marker.override_interior_caulk !== undefined
@@ -92,7 +92,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     if (bath.deleted) continue;
     bathsPerStdFloor += 1;
     const effUnit = getEffectiveBathroomUnit(bath, stdFloor.zones);
-    if (effUnit !== '公設' && effUnit !== '未分戶') {
+    if (!isPublicUnit(effUnit)) {
       residentialUnitsSet.add(effUnit);
     }
     unitBathDistribution[effUnit] = (unitBathDistribution[effUnit] ?? 0) + 1;
@@ -103,7 +103,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   for (const marker of stdFloor.markers) {
     if (marker.ignored) continue;
     const effUnit = getEffectiveMarkerUnit(marker, stdFloor.zones);
-    if (effUnit !== '公設' && effUnit !== '未分戶') {
+    if (!isPublicUnit(effUnit)) {
       residentialUnitsSet.add(effUnit);
       if (unitBathDistribution[effUnit] === undefined) {
         unitBathDistribution[effUnit] = 0;
@@ -118,7 +118,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   // Fallback if standard floor has no markers/baths yet
   if (residentialUnitsSet.size === 0) {
     for (const u of state.units_list) {
-      if (u !== '公設' && u !== '未分戶') {
+      if (!isPublicUnit(u)) {
         residentialUnitsSet.add(u);
         unitBathDistribution[u] = 0;
       }

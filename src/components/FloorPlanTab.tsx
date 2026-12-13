@@ -89,13 +89,40 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null);
   const [selectedBathId, setSelectedBathId] = useState<string | null>(null);
 
-  // Viewport transform (pan/zoom in SVG viewBox space)
+  // Viewport transform (pan/zoom in SVG viewBox space) with dynamic CAD scale + Y-up support
   const { bounds } = floor;
-  const vbWidth = Math.max(100, bounds.maxX - bounds.minX);
-  const vbHeight = Math.max(100, bounds.maxY - bounds.minY);
+  const rawSpanX = Math.max(10, bounds.maxX - bounds.minX);
+  const rawSpanY = Math.max(10, bounds.maxY - bounds.minY);
+  const padX = rawSpanX * 0.06;
+  const padY = rawSpanY * 0.06;
+  const paddedBounds = useMemo(
+    () => ({
+      minX: bounds.minX - padX,
+      minY: bounds.minY - padY,
+      maxX: bounds.maxX + padX,
+      maxY: bounds.maxY + padY,
+    }),
+    [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY, padX, padY]
+  );
+  const vbWidth = Math.max(10, paddedBounds.maxX - paddedBounds.minX);
+  const vbHeight = Math.max(10, paddedBounds.maxY - paddedBounds.minY);
+  const unitScale = Math.max(vbWidth, vbHeight) / 1000;
+  const yUp = Boolean(floor.y_up);
+  const toSvgY = (cadY: number) =>
+    yUp ? paddedBounds.maxY - (cadY - paddedBounds.minY) : cadY;
+  const toCadY = (svgY: number) =>
+    yUp ? paddedBounds.maxY - svgY + paddedBounds.minY : svgY;
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<Point2D>({ x: 0, y: 0 });
+
+  // Reset pan/zoom when switching floors or loading a new project
+  useEffect(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setPolyPoints([]);
+    setRectDraft(null);
+  }, [floor.id, bounds.minX, bounds.maxX, bounds.minY, bounds.maxY]);
 
   // Drawing states
   const [rectDraft, setRectDraft] = useState<{ start: Point2D; current: Point2D } | null>(null);
@@ -120,15 +147,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     moved: false,
   });
 
-  // Convert client pointer coordinates to CAD SVG world coordinates
+  // Convert client pointer coordinates to CAD world coordinates (respecting y_up)
   const clientToWorld = (clientX: number, clientY: number): Point2D => {
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
     const rect = svg.getBoundingClientRect();
     const curW = vbWidth / zoom;
     const curH = vbHeight / zoom;
-    const curMinX = bounds.minX + (vbWidth - curW) / 2 - pan.x;
-    const curMinY = bounds.minY + (vbHeight - curH) / 2 - pan.y;
+    const curMinX = paddedBounds.minX + (vbWidth - curW) / 2 - pan.x;
+    const curMinY = paddedBounds.minY + (vbHeight - curH) / 2 - pan.y;
 
     // Account for preserveAspectRatio="xMidYMid meet"
     const scaleX = rect.width / curW;
@@ -139,9 +166,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     const offsetX = (rect.width - renderedW) / 2;
     const offsetY = (rect.height - renderedH) / 2;
 
-    const wx = curMinX + (clientX - rect.left - offsetX) / scale;
-    const wy = curMinY + (clientY - rect.top - offsetY) / scale;
-    return { x: roundTo(wx, 1), y: roundTo(wy, 1) };
+    const svgX = curMinX + (clientX - rect.left - offsetX) / scale;
+    const svgY = curMinY + (clientY - rect.top - offsetY) / scale;
+    return { x: roundTo(svgX, 1), y: roundTo(toCadY(svgY), 1) };
   };
 
   // Current live candidate polygon for real-time highlighting
@@ -312,7 +339,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     if (gestureRef.current.type === 'rect' && rectDraft) {
       const w = Math.abs(rectDraft.current.x - rectDraft.start.x);
       const h = Math.abs(rectDraft.current.y - rectDraft.start.y);
-      if (w > 12 && h > 12) {
+      const minDrag = 12 * unitScale;
+      if (w > minDrag && h > minDrag) {
         commitZonePolygon('rect', rectToPolygon(rectDraft.start, rectDraft.current));
       }
       setRectDraft(null);
@@ -343,8 +371,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   // Compute current SVG viewBox
   const curW = vbWidth / zoom;
   const curH = vbHeight / zoom;
-  const curMinX = bounds.minX + (vbWidth - curW) / 2 - pan.x;
-  const curMinY = bounds.minY + (vbHeight - curH) / 2 - pan.y;
+  const curMinX = paddedBounds.minX + (vbWidth - curW) / 2 - pan.x;
+  const curMinY = paddedBounds.minY + (vbHeight - curH) / 2 - pan.y;
 
   // Aggregated summary cards for bottom panel
   const summaryCards = useMemo(() => {
@@ -779,20 +807,25 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             >
               {/* Subtle CAD Engineering Grid */}
               <defs>
-                <pattern id="cadGrid" width="50" height="50" patternUnits="userSpaceOnUse">
+                <pattern
+                  id="cadGrid"
+                  width={50 * unitScale}
+                  height={50 * unitScale}
+                  patternUnits="userSpaceOnUse"
+                >
                   <path
-                    d="M 50 0 L 0 0 0 50"
+                    d={`M ${50 * unitScale} 0 L 0 0 0 ${50 * unitScale}`}
                     fill="none"
                     stroke="rgba(51, 65, 85, 0.28)"
-                    strokeWidth="0.8"
+                    strokeWidth={0.8 * unitScale}
                   />
                 </pattern>
               </defs>
               <rect
-                x={bounds.minX - 500}
-                y={bounds.minY - 500}
-                width={vbWidth + 1000}
-                height={vbHeight + 1000}
+                x={paddedBounds.minX - vbWidth}
+                y={paddedBounds.minY - vbHeight}
+                width={vbWidth * 3}
+                height={vbHeight * 3}
                 fill="url(#cadGrid)"
               />
 
@@ -801,7 +834,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 floor.zones.map((z) => {
                   const col = getUnitColor(z.unit);
                   const centroid = getPolygonCentroid(z.points);
-                  const ptsStr = z.points.map((p) => `${p.x},${p.y}`).join(' ');
+                  const ptsStr = z.points.map((p) => `${p.x},${toSvgY(p.y)}`).join(' ');
                   return (
                     <g key={z.id}>
                       <polygon
@@ -810,17 +843,17 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         fillOpacity={0.09}
                         stroke={col}
                         strokeOpacity={0.5}
-                        strokeWidth={1.6 / zoom}
-                        strokeDasharray={`${6 / zoom} ${4 / zoom}`}
+                        strokeWidth={(1.6 * unitScale) / zoom}
+                        strokeDasharray={`${(6 * unitScale) / zoom} ${(4 * unitScale) / zoom}`}
                       />
                       <text
                         x={centroid.x}
-                        y={centroid.y}
+                        y={toSvgY(centroid.y)}
                         textAnchor="middle"
                         dominantBaseline="central"
                         fill={col}
                         fillOpacity={0.45}
-                        fontSize={24 / Math.sqrt(zoom)}
+                        fontSize={(24 * unitScale) / Math.sqrt(zoom)}
                         fontWeight="800"
                         className="pointer-events-none select-none"
                       >
@@ -841,32 +874,52 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         ? '#64748b'
                         : '#e2e8f0';
                 const sw =
-                  w.layer === 'wall' ? 3.2 : w.layer === 'core' ? 2.4 : 1.5;
+                  (w.layer === 'wall' ? 2.4 : w.layer === 'core' ? 2.0 : 1.3) * unitScale;
                 return (
                   <line
                     key={idx}
                     x1={w.x1}
-                    y1={w.y1}
+                    y1={toSvgY(w.y1)}
                     x2={w.x2}
-                    y2={w.y2}
+                    y2={toSvgY(w.y2)}
                     stroke={stroke}
                     strokeWidth={sw}
                     strokeLinecap="round"
-                    strokeDasharray={w.layer === 'balcony' ? '6 5' : undefined}
+                    strokeDasharray={
+                      w.layer === 'balcony' ? `${6 * unitScale} ${5 * unitScale}` : undefined
+                    }
                     className="pointer-events-none"
                   />
                 );
               })}
 
+              {/* CAD Space Labels (if provided by desktop parser) */}
+              {(floor.spaces || []).map((sp, idx) => (
+                <text
+                  key={`sp_${idx}`}
+                  x={sp.x}
+                  y={toSvgY(sp.y)}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fill="#64748b"
+                  fillOpacity={0.7}
+                  fontSize={(9.5 * unitScale) / Math.sqrt(zoom)}
+                  fontWeight="600"
+                  className="pointer-events-none select-none"
+                >
+                  {sp.name}
+                </text>
+              ))}
+
               {/* Live Draft Rectangle or Polygon */}
               {activeDraftPolygon && (
                 <polygon
-                  points={activeDraftPolygon.map((p) => `${p.x},${p.y}`).join(' ')}
+                  points={activeDraftPolygon.map((p) => `${p.x},${toSvgY(p.y)}`).join(' ')}
                   fill={getUnitColor(targetUnit)}
                   fillOpacity={0.22}
                   stroke={getUnitColor(targetUnit)}
-                  strokeWidth={2.5 / zoom}
-                  strokeDasharray={`${7 / zoom} ${4 / zoom}`}
+                  strokeWidth={(2.5 * unitScale) / zoom}
+                  strokeDasharray={`${(7 * unitScale) / zoom} ${(4 * unitScale) / zoom}`}
                   className="pointer-events-none"
                 />
               )}
@@ -876,28 +929,28 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 <g className="pointer-events-none">
                   {polyPoints.length >= 2 && (
                     <polyline
-                      points={polyPoints.map((p) => `${p.x},${p.y}`).join(' ')}
+                      points={polyPoints.map((p) => `${p.x},${toSvgY(p.y)}`).join(' ')}
                       fill="none"
                       stroke="#34d399"
-                      strokeWidth={2.5 / zoom}
+                      strokeWidth={(2.5 * unitScale) / zoom}
                     />
                   )}
                   {polyPoints.map((p, idx) => (
                     <g key={idx}>
                       <circle
                         cx={p.x}
-                        cy={p.y}
-                        r={7 / Math.sqrt(zoom)}
+                        cy={toSvgY(p.y)}
+                        r={(7 * unitScale) / Math.sqrt(zoom)}
                         fill="#10b981"
                         stroke="#022c22"
-                        strokeWidth={2 / Math.sqrt(zoom)}
+                        strokeWidth={(2 * unitScale) / Math.sqrt(zoom)}
                       />
                       <text
                         x={p.x}
-                        y={p.y - 11 / Math.sqrt(zoom)}
+                        y={toSvgY(p.y) - (11 * unitScale) / Math.sqrt(zoom)}
                         textAnchor="middle"
                         fill="#6ee7b7"
-                        fontSize={11 / Math.sqrt(zoom)}
+                        fontSize={(11 * unitScale) / Math.sqrt(zoom)}
                         fontWeight="bold"
                       >
                         {idx + 1}
@@ -913,12 +966,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 const effUnit = getEffectiveBathroomUnit(b, floor.zones);
                 const isSelected = selectedBathId === b.id;
                 const isDraftGlow = draftHighlightIds.bathIds.has(b.id);
-                const r = (isSelected || isDraftGlow ? 16 : 13) / Math.sqrt(zoom);
+                const scaleInv = unitScale / Math.sqrt(zoom);
+                const r = (isSelected || isDraftGlow ? 16 : 13) * scaleInv;
 
                 return (
                   <g
                     key={b.id}
-                    transform={`translate(${b.x}, ${b.y})`}
+                    transform={`translate(${b.x}, ${toSvgY(b.y)})`}
                     onClick={(ev) => {
                       if (toolMode !== 'browse' || gestureRef.current.moved) return;
                       ev.stopPropagation();
@@ -933,7 +987,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         fill="#22d3ee"
                         fillOpacity={0.35}
                         stroke="#67e8f9"
-                        strokeWidth={1.8 / Math.sqrt(zoom)}
+                        strokeWidth={1.8 * scaleInv}
                       />
                     )}
                     <rect
@@ -945,14 +999,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       fill={b.deleted ? '#475569' : '#0891b2'}
                       fillOpacity={b.deleted ? 0.55 : 0.92}
                       stroke={isSelected ? '#ffffff' : isDraftGlow ? '#fde047' : '#67e8f9'}
-                      strokeWidth={(isSelected || isDraftGlow ? 2.6 : 1.4) / Math.sqrt(zoom)}
+                      strokeWidth={(isSelected || isDraftGlow ? 2.6 : 1.4) * scaleInv}
                     />
                     <text
-                      y={1}
+                      y={1 * scaleInv}
                       textAnchor="middle"
                       dominantBaseline="central"
                       fill="#ecfeff"
-                      fontSize={9.5 / Math.sqrt(zoom)}
+                      fontSize={9.5 * scaleInv}
                       fontWeight="800"
                       textDecoration={b.deleted ? 'line-through' : undefined}
                     >
@@ -962,7 +1016,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       y={r * 1.25}
                       textAnchor="middle"
                       fill={getUnitColor(effUnit)}
-                      fontSize={7.5 / Math.sqrt(zoom)}
+                      fontSize={7.5 * scaleInv}
                       fontWeight="700"
                     >
                       {effUnit}
@@ -978,13 +1032,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 const isSelected = selectedMarkerId === m.id;
                 const isCodeHighlighted = highlightedCode === m.code;
                 const isDraftGlow = draftHighlightIds.markerIds.has(m.id);
-                const scaleInv = 1 / Math.sqrt(zoom);
+                const scaleInv = unitScale / Math.sqrt(zoom);
                 const r = (isSelected || isCodeHighlighted || isDraftGlow ? 13.5 : 10.5) * scaleInv;
 
                 return (
                   <g
                     key={m.id}
-                    transform={`translate(${m.x}, ${m.y})`}
+                    transform={`translate(${m.x}, ${toSvgY(m.y)})`}
                     onClick={(ev) => {
                       if (toolMode !== 'browse' || gestureRef.current.moved) return;
                       ev.stopPropagation();
@@ -1010,7 +1064,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       strokeWidth={(isSelected || isDraftGlow ? 2.8 : 2.1) * scaleInv}
                     />
                     <text
-                      y={0.5}
+                      y={0.5 * scaleInv}
                       textAnchor="middle"
                       dominantBaseline="central"
                       fill={m.ignored ? '#94a3b8' : '#f8fafc'}

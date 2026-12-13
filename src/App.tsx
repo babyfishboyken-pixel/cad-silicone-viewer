@@ -41,12 +41,12 @@ import type {
   FloorPlanData,
   GasConfig,
   ProjectListItem,
-  SaveProjectPayload,
   ScheduleEntry,
   SpaceBaseOverrides,
   WorkspaceState,
 } from './types/project';
 import { calculateProject } from './utils/calcEngine';
+import { buildGasSavePayload } from './utils/cloudAdapter';
 import {
   BUILTIN_BLOCKS,
   createBlockBillingItem,
@@ -243,25 +243,12 @@ export function App() {
     }
   };
 
-  // Build exact GAS save_project payload & POST
+  // Build exact GAS v2.0 compatible save_project payload & POST
   const handleSaveToCloud = useCallback(
     async (overrideState?: WorkspaceState) => {
       const targetState = overrideState ?? workspace;
       const freshComputed = calculateProject(targetState);
-      const payload: SaveProjectPayload = {
-        project_id: targetState.project_id,
-        project_name: targetState.project_name,
-        updated_at: new Date().toISOString(),
-        source: 'web',
-        space_bases: freshComputed.space_bases,
-        billing_items: freshComputed.billing_items,
-        matrix_rows: freshComputed.matrix_rows,
-        summary: {
-          ...freshComputed.summary,
-          confirmed_total: freshComputed.summary.self_total,
-        },
-        workspace_state: targetState,
-      };
+      const payload = buildGasSavePayload(targetState, freshComputed);
 
       // Expose last generated payload in window for quick debugging/verification
       (window as unknown as Record<string, unknown>).__LAST_SAVE_PAYLOAD__ = payload;

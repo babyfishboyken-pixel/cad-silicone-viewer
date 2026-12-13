@@ -4,9 +4,9 @@ import type {
   GasConfig,
   ProjectListItem,
   ResponsibilityStatus,
-  SaveProjectPayload,
   WorkspaceState,
 } from '../types/project';
+import { adaptCloudPayloadToWorkspace } from '../utils/cloudAdapter';
 
 const STORAGE_GAS_URL = 'cad_silicone_gas_url';
 const STORAGE_GAS_SECRET = 'cad_silicone_gas_secret';
@@ -218,57 +218,18 @@ export async function fetchProjectState(
   config: GasConfig,
   projectName: string
 ): Promise<WorkspaceState> {
-  const res = await gasGet<{ ok: boolean; data?: Record<string, unknown> }>(config, {
+  const res = await gasGet<{ ok: boolean; data?: unknown }>(config, {
     action: 'get',
     project: projectName,
   });
 
-  const payload = res.data;
-  if (!payload || typeof payload !== 'object') {
-    throw new Error(`雲端找不到案場「${projectName}」的資料`);
+  if (res.data === undefined || res.data === null) {
+    throw new Error(
+      `雲端找不到案場「${projectName}」的資料（回傳最外層 keys: [${Object.keys(res).join(', ')}]）`
+    );
   }
 
-  const rawWs = (payload.workspace_state ?? payload) as Partial<WorkspaceState>;
-  if (!rawWs || !rawWs.standard_floor || !rawWs.schedule_dict) {
-    throw new Error('雲端案場資料格式缺少標準層 (standard_floor) 或門窗字典 (schedule_dict)');
-  }
-
-  const resolvedName =
-    rawWs.project_name ||
-    (typeof payload.project_name === 'string' ? payload.project_name : projectName);
-
-  return {
-    project_id: rawWs.project_id || resolvedName,
-    project_name: resolvedName,
-    updated_at:
-      rawWs.updated_at ||
-      (typeof payload.updated_at === 'string' ? payload.updated_at : new Date().toISOString()),
-    units_list:
-      Array.isArray(rawWs.units_list) && rawWs.units_list.length > 0
-        ? rawWs.units_list
-        : ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', '公設'],
-    schedule_dict: rawWs.schedule_dict,
-    standard_floor: {
-      ...rawWs.standard_floor,
-      zones: Array.isArray(rawWs.standard_floor.zones) ? rawWs.standard_floor.zones : [],
-      markers: Array.isArray(rawWs.standard_floor.markers) ? rawWs.standard_floor.markers : [],
-      bathrooms: Array.isArray(rawWs.standard_floor.bathrooms)
-        ? rawWs.standard_floor.bathrooms
-        : [],
-      walls: Array.isArray(rawWs.standard_floor.walls) ? rawWs.standard_floor.walls : [],
-    },
-    non_standard_floors: Array.isArray(rawWs.non_standard_floors)
-      ? rawWs.non_standard_floors.map((fl) => ({
-          ...fl,
-          zones: Array.isArray(fl.zones) ? fl.zones : [],
-          markers: Array.isArray(fl.markers) ? fl.markers : [],
-          bathrooms: Array.isArray(fl.bathrooms) ? fl.bathrooms : [],
-          walls: Array.isArray(fl.walls) ? fl.walls : [],
-        }))
-      : [],
-    space_base_overrides: rawWs.space_base_overrides ?? {},
-    billing_items: Array.isArray(rawWs.billing_items) ? rawWs.billing_items : [],
-  };
+  return adaptCloudPayloadToWorkspace(res.data, projectName);
 }
 
 /**
@@ -302,7 +263,7 @@ export async function fetchCloudTemplates(config: GasConfig): Promise<{
  */
 export async function saveProjectToCloud(
   config: GasConfig,
-  payload: SaveProjectPayload
+  payload: Record<string, unknown>
 ): Promise<{
   ok: boolean;
   message?: string;

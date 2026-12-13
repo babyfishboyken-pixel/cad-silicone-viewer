@@ -25,6 +25,7 @@ export interface ScheduleEntry {
   category: DoorCategory;
   need_interior_caulk: boolean;
   note?: string;
+  raw_category?: string; // preserve desktop category code e.g. 'aluminum_window'
 }
 
 export interface Point2D {
@@ -40,17 +41,26 @@ export interface WallSegment {
   layer?: 'wall' | 'balcony' | 'core' | 'partition';
 }
 
+export interface SpaceLabel {
+  name: string;
+  x: number;
+  y: number;
+}
+
 export interface FloorMarker {
   id: string;
   code: string;
   x: number;
   y: number;
-  unit: string; // e.g. 'A1'..'A7', '公設'
+  unit: string; // e.g. 'A1'..'A7', '公設', '公設/梯廳'
   override_unit?: string;
   override_category?: DoorCategory;
   override_interior_caulk?: boolean;
   ignored?: boolean;
   note?: string;
+  width_m?: number;
+  height_m?: number;
+  raw_category?: string;
 }
 
 export interface BathroomMarker {
@@ -79,6 +89,7 @@ export interface FloorPlanData {
   multiplier: number;
   is_duplicate_standard?: boolean;
   hint?: string;
+  y_up?: boolean; // true for CAD coordinates (Y increases upward), false for SVG screen coords
   bounds: {
     minX: number;
     minY: number;
@@ -86,6 +97,7 @@ export interface FloorPlanData {
     maxY: number;
   };
   walls: WallSegment[];
+  spaces?: SpaceLabel[];
   markers: FloorMarker[];
   bathrooms: BathroomMarker[];
   zones: ZoneShape[];
@@ -158,6 +170,20 @@ export interface BillingItemConfig {
   link_mode?: BlockLinkMode;
   base_multiplier?: number;
   manual_qty?: number;
+  // Preserved desktop metadata for lossless round-trip
+  desktop_formula?: string;
+  desktop_library_id?: string;
+  desktop_spec?: string;
+  desktop_calc_mode?: string;
+  desktop_extra_qty?: number;
+  desktop_dim_rows?: Array<{
+    id: string;
+    label: string;
+    height_m: number;
+    width_m: number;
+    count: number;
+    floors: number;
+  }>;
 }
 
 export interface SpaceBaseOverrides {
@@ -172,6 +198,8 @@ export interface WorkspaceState {
   project_id: string;
   project_name: string;
   updated_at: string;
+  unit_divisor?: number;
+  include_pending_in_total?: boolean;
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;
   standard_floor: FloorPlanData;

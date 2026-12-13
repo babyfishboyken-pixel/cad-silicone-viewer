@@ -86,8 +86,21 @@ const UNIT_COLORS = [
   '#facc15', // yellow
 ];
 
+export function isPublicUnit(unit?: string | null): boolean {
+  if (!unit) return true;
+  const u = unit.trim();
+  return (
+    u === '' ||
+    u === '公設' ||
+    u === '公設/梯廳' ||
+    u === '未分戶' ||
+    u === '梯廳' ||
+    u.includes('公設')
+  );
+}
+
 export function getUnitColor(unit: string): string {
-  if (!unit || unit === '公設' || unit === '未分戶') return '#94a3b8';
+  if (isPublicUnit(unit)) return '#94a3b8';
   let hash = 0;
   for (let i = 0; i < unit.length; i++) {
     hash = (hash * 31 + unit.charCodeAt(i)) >>> 0;
