@@ -12,6 +12,7 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  Pencil,
   Pentagon,
   Plus,
   RotateCcw,
@@ -97,6 +98,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [batchUnitInput, setBatchUnitInput] = useState('');
   const [manualUnits, setManualUnits] = useState<Set<string>>(() => new Set());
   const [unitMgrFeedback, setUnitMgrFeedback] = useState<string | null>(null);
+  const [renamingUnit, setRenamingUnit] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
 
   // Add unit inline state
   const [addingUnit, setAddingUnit] = useState(false);
@@ -651,6 +654,50 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       onUpdateUnitsList(unitsList.filter((u) => u !== unitToDelete));
     }
     setUnitMgrFeedback(`已移除戶別「${unitToDelete}」`);
+  };
+
+  const handleRenameUnit = (oldName: string, rawNewName: string) => {
+    const newName = rawNewName.trim().toUpperCase();
+    setRenamingUnit(null);
+    setRenameDraft('');
+    if (!newName || newName === oldName || isPublicUnit(oldName)) return;
+
+    const nextManual = new Set(manualUnits);
+    nextManual.delete(oldName);
+    nextManual.add(newName);
+    setManualUnits(nextManual);
+
+    onUpdateFloor((prev) => ({
+      ...prev,
+      markers: prev.markers.map((m) => ({
+        ...m,
+        unit: m.unit === oldName ? newName : m.unit,
+        override_unit: m.override_unit === oldName ? newName : m.override_unit,
+      })),
+      bathrooms: prev.bathrooms.map((b) => ({
+        ...b,
+        unit: b.unit === oldName ? newName : b.unit,
+        override_unit: b.override_unit === oldName ? newName : b.override_unit,
+      })),
+      zones: prev.zones.map((z) => ({
+        ...z,
+        unit: z.unit === oldName ? newName : z.unit,
+      })),
+    }));
+
+    if (onUpdateUnitsList) {
+      const replaced = unitsList.map((u) => (u === oldName ? newName : u));
+      const deduped = Array.from(new Set(replaced));
+      if (!deduped.includes(newName)) {
+        const pubIdx = deduped.findIndex((u) => isPublicUnit(u));
+        if (pubIdx >= 0) deduped.splice(pubIdx, 0, newName);
+        else deduped.push(newName);
+      }
+      onUpdateUnitsList(deduped);
+    }
+
+    if (targetUnit === oldName) setTargetUnit(newName);
+    setUnitMgrFeedback(`已將戶別「${oldName}」重新命名為「${newName}」`);
   };
 
   const handleAddUnitSubmit = (e: React.FormEvent) => {
@@ -1635,6 +1682,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   {prioritizedUnits.map((u) => {
                     const st = unitStats[u] || { markers: 0, baths: 0 };
                     const isPub = isPublicUnit(u);
+                    const isRenaming = renamingUnit === u;
                     return (
                       <div
                         key={u}
@@ -1644,20 +1692,68 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           className="w-2 h-2 rounded-full"
                           style={{ backgroundColor: getUnitColor(u) }}
                         />
-                        <span className="font-mono font-bold text-slate-100">{u}</span>
-                        <span className="text-[10px] text-slate-500">
-                          {st.markers}門/{st.baths}浴
-                        </span>
-                        {!isPub && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSingleUnit(u)}
-                            className="p-0.5 rounded-md text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition"
-                            aria-label={`刪除戶別 ${u}`}
-                            title={`刪除 ${u}`}
+                        {isRenaming ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              handleRenameUnit(u, renameDraft);
+                            }}
+                            className="inline-flex items-center gap-1"
                           >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
+                            <input
+                              autoFocus
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              className="w-16 rounded bg-slate-900 border border-sky-400 px-1.5 py-0.5 text-xs font-mono text-white focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              className="p-0.5 rounded bg-sky-500 text-slate-950"
+                              title="確認更名"
+                            >
+                              <Check className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingUnit(null)}
+                              className="p-0.5 text-slate-400"
+                              title="取消"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </form>
+                        ) : (
+                          <>
+                            <span className="font-mono font-bold text-slate-100">{u}</span>
+                            <span className="text-[10px] text-slate-500">
+                              {st.markers}門/{st.baths}浴
+                            </span>
+                            {!isPub && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRenamingUnit(u);
+                                    setRenameDraft(u);
+                                  }}
+                                  className="p-0.5 rounded-md text-slate-500 hover:text-sky-400 hover:bg-sky-500/10 transition"
+                                  aria-label={`重新命名戶別 ${u}`}
+                                  title={`重新命名 ${u}`}
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteSingleUnit(u)}
+                                  className="p-0.5 rounded-md text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition"
+                                  aria-label={`刪除戶別 ${u}`}
+                                  title={`刪除 ${u}`}
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </>
                         )}
                       </div>
                     );

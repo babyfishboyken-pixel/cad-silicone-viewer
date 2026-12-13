@@ -1,18 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   BookOpen,
   Building2,
   Calculator,
   CheckCircle2,
   CloudOff,
   Download,
+  Lock,
   Map as MapIcon,
   RefreshCw,
   Save,
   Settings,
-  AlertCircle,
+  Upload,
 } from 'lucide-react';
 import { BillingTab } from './components/BillingTab';
+import { DwgImportModal } from './components/DwgImportModal';
 import { FloorPlanTab } from './components/FloorPlanTab';
 import { FloorsTab } from './components/FloorsTab';
 import { ScheduleTab } from './components/ScheduleTab';
@@ -34,6 +37,11 @@ import {
   saveProjectToCloud,
   updateItemStatusInCloud,
 } from './services/gasApi';
+import {
+  checkLocalEngineHealth,
+  detectMobileOrTablet,
+  type LocalEngineStatus,
+} from './services/localEngineApi';
 import type {
   BillingItemConfig,
   BlockDefinition,
@@ -46,7 +54,10 @@ import type {
   WorkspaceState,
 } from './types/project';
 import { calculateProject } from './utils/calcEngine';
-import { buildGasSavePayload } from './utils/cloudAdapter';
+import {
+  adaptCloudPayloadToWorkspace,
+  buildGasSavePayload,
+} from './utils/cloudAdapter';
 import {
   BUILTIN_BLOCKS,
   createBlockBillingItem,
@@ -81,6 +92,10 @@ export function App() {
 
   // UI states
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [dwgImportOpen, setDwgImportOpen] = useState(false);
+  const [engineStatus, setEngineStatus] = useState<LocalEngineStatus>(() =>
+    detectMobileOrTablet() ? 'mobile_locked' : 'checking'
+  );
   const [inspectFloorId, setInspectFloorId] = useState<string | null>(null);
   const [loadingProject, setLoadingProject] = useState(false);
   const [savingCloud, setSavingCloud] = useState(false);
@@ -171,7 +186,38 @@ export function App() {
     [showToast, syncTemplatesFromCloud]
   );
 
-  // Startup: absorb ?url=&secret= query params and strip address bar, then auto-connect if configured
+  // Local ODA engine heartbeat (strictly desktop-only; mobile/tablet NEVER sends 127.0.0.1 requests)
+  const probeLocalEngine = useCallback(async (showResultToast = false) => {
+    if (detectMobileOrTablet()) {
+      setEngineStatus('mobile_locked');
+      return;
+    }
+    setEngineStatus('checking');
+    const health = await checkLocalEngineHealth(1500);
+    if (!health) {
+      setEngineStatus('offline');
+      if (showResultToast) {
+        showToast(
+          'info',
+          '⚪ 未偵測到本機引擎：請確認電腦已執行 start_engine_silent.vbs，並在 Chrome 提示存取本機網路時點選「允許」'
+        );
+      }
+      return;
+    }
+    if (health.oda_ready) {
+      setEngineStatus('ready');
+      if (showResultToast) {
+        showToast('success', '🟢 本機 ODA 引擎已連線，已解鎖電腦端匯入 DWG 功能');
+      }
+    } else {
+      setEngineStatus('oda_missing');
+      if (showResultToast) {
+        showToast('error', '本機引擎已啟動，但 ODA File Converter 路徑尚未就緒');
+      }
+    }
+  }, [showToast]);
+
+  // Startup: absorb ?url=&secret=, auto-connect GAS if configured, and probe local engine on desktop only
   useEffect(() => {
     const { bound, config } = absorbUrlCredentials();
     setGasConfig(config);
@@ -187,8 +233,49 @@ export function App() {
         );
       });
     }
+    if (!detectMobileOrTablet()) {
+      void probeLocalEngine(false);
+    } else {
+      setEngineStatus('mobile_locked');
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const handleDwgImportClick = () => {
+    if (engineStatus === 'mobile_locked') {
+      showToast('info', '🔒 本機 CAD 轉檔僅限電腦端操作；請先於電腦匯入並儲存至雲端');
+      return;
+    }
+    if (engineStatus !== 'ready') {
+      showToast(
+        'info',
+        engineStatus === 'oda_missing'
+          ? '⚠️ 本機引擎已啟動但 ODA 尚未就緒，請檢查本機 ODA File Converter 設定'
+          : '🔒 請確認電腦已執行 start_engine_silent.vbs，並在 Chrome 首次提示存取本機網路時點選「允許」'
+      );
+      return;
+    }
+    setDwgImportOpen(true);
+  };
+
+  const handleDwgParsedSuccess = (payload: Record<string, unknown>, fallbackName: string) => {
+    try {
+      const ws = adaptCloudPayloadToWorkspace(payload, fallbackName);
+      setWorkspace(ws);
+      setIsDemoMode(false);
+      setHasUnsavedChanges(true);
+      setActiveTab('map');
+      showToast(
+        'success',
+        `✅ 已完成本機 DWG 解析並載入「${ws.project_name}」！微調分戶後請按「💾 儲存至雲端」交棒給手機`
+      );
+    } catch (err) {
+      showToast(
+        'error',
+        err instanceof Error ? err.message : '載入本機解析結果失敗'
+      );
+    }
+  };
 
   const handleSelectProject = async (projectName: string) => {
     if (projectName === '__demo__') {
@@ -266,6 +353,29 @@ export function App() {
       try {
         const res = await saveProjectToCloud(gasConfig, payload);
         setHasUnsavedChanges(false);
+        // Ensure newly imported local project is reflected in project dropdown
+        setProjects((prev) => {
+          const exists = prev.some((p) => p.project_name === targetState.project_name);
+          if (exists) {
+            return prev.map((p) =>
+              p.project_name === targetState.project_name
+                ? {
+                    ...p,
+                    updated_at: res.updated_at || new Date().toISOString(),
+                    confirmed_total: freshComputed.summary.self_total,
+                  }
+                : p
+            );
+          }
+          return [
+            {
+              project_name: targetState.project_name,
+              updated_at: res.updated_at || new Date().toISOString(),
+              confirmed_total: freshComputed.summary.self_total,
+            },
+            ...prev,
+          ];
+        });
         showToast(
           'success',
           res.message || '✅ 已同步寫回 Google 試算表（含三張分頁與完整快照）'
@@ -574,13 +684,19 @@ export function App() {
       <header className="sticky top-0 z-30 bg-slate-950/90 backdrop-blur-md border-b border-slate-800/90 safe-top">
         <div className="max-w-7xl mx-auto px-2.5 sm:px-4 h-14 flex items-center justify-between gap-2">
           {/* Left: Project Selector Dropdown */}
-          <div className="flex items-center gap-2 min-w-0 flex-1 max-w-sm">
+          <div className="flex items-center gap-2 min-w-0 flex-1 max-w-md">
             <select
               value={isDemoMode ? '__demo__' : workspace.project_name}
               onChange={(e) => void handleSelectProject(e.target.value)}
               aria-label="切換案場"
               className="w-full min-w-0 truncate rounded-xl bg-slate-900 border border-slate-700/90 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-bold text-slate-100 focus:outline-none focus:border-sky-400"
             >
+              {!isDemoMode &&
+                !projects.some((p) => p.project_name === workspace.project_name) && (
+                  <option value={workspace.project_name}>
+                    🆕 {workspace.project_name}（尚未存雲端）
+                  </option>
+                )}
               {projects.map((p) => (
                 <option key={p.project_name} value={p.project_name}>
                   ☁️ {p.project_name}
@@ -593,7 +709,7 @@ export function App() {
             </select>
 
             {isDemoMode && (
-              <span className="hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-bold text-amber-300">
+              <span className="hidden xl:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-bold text-amber-300">
                 <CloudOff className="w-3 h-3" />
                 Demo
               </span>
@@ -602,6 +718,30 @@ export function App() {
 
           {/* Right: Compact Action Buttons */}
           <div className="flex items-center gap-1.5 shrink-0">
+            {/* Import DWG Button (Unlocked blue on Desktop w/ ODA ready; Locked gray on Mobile or Offline) */}
+            <button
+              type="button"
+              onClick={handleDwgImportClick}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
+                engineStatus === 'ready'
+                  ? 'bg-sky-500 hover:bg-sky-400 text-slate-950 border-sky-300 shadow-md shadow-sky-950/50'
+                  : 'bg-slate-900/70 text-slate-500 border-slate-800 hover:text-slate-300'
+              }`}
+              title={
+                engineStatus === 'ready'
+                  ? '透過本機 ODA 引擎匯入 DWG / DXF 解析'
+                  : engineStatus === 'mobile_locked'
+                    ? '本機 CAD 轉檔僅限電腦端操作'
+                    : '本機引擎離線（點擊查看啟動說明）'
+              }
+            >
+              {engineStatus === 'ready' ? (
+                <Upload className="w-4 h-4" />
+              ) : (
+                <Lock className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">匯入 DWG</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleRefreshProject()}
@@ -685,6 +825,34 @@ export function App() {
             })}
 
             <div className="ml-auto flex items-center gap-3 text-xs text-slate-400">
+              {/* Desktop-only Local ODA Engine Status Capsule */}
+              {engineStatus !== 'mobile_locked' && (
+                <div className="inline-flex shrink-0 items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold bg-slate-900/90 border-slate-800">
+                  {engineStatus === 'ready' ? (
+                    <span className="text-emerald-300 flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                      🟢 本機 ODA 引擎已連線
+                    </span>
+                  ) : engineStatus === 'checking' ? (
+                    <span className="text-slate-400">偵測本機引擎中...</span>
+                  ) : (
+                    <>
+                      <span className="text-slate-400 flex items-center gap-1">
+                        ⚪ {engineStatus === 'oda_missing' ? '本機 ODA 未就緒' : '本機引擎離線'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void probeLocalEngine(true)}
+                        className="ml-0.5 px-1.5 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-sky-300 text-[10px] font-bold transition"
+                        title="重新偵測本機 ODA 引擎"
+                      >
+                        重測
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+
               <span>
                 本包未稅{' '}
                 <strong className="font-mono text-emerald-300 text-sm">
@@ -821,6 +989,13 @@ export function App() {
           </div>
         </div>
       )}
+
+      {/* Desktop DWG Import Modal */}
+      <DwgImportModal
+        open={dwgImportOpen}
+        onClose={() => setDwgImportOpen(false)}
+        onParsedSuccess={handleDwgParsedSuccess}
+      />
 
       {/* GAS Settings Modal */}
       <SettingsModal
