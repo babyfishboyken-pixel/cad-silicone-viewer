@@ -1,0 +1,19 @@
+{
+  "name": "工程矽利康雲端算量與報價工作台",
+  "short_name": "矽利康算量台",
+  "description": "跨裝置工程矽利康算量、觸控分戶、報價試算與活公式 Excel 匯出工作台",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#020617",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

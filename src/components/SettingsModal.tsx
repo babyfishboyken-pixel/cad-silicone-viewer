@@ -1,0 +1,203 @@
+import React, { useState } from 'react';
+import {
+  Check,
+  Cloud,
+  Copy,
+  KeyRound,
+  Link2,
+  PlayCircle,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { GasConfig } from '../types/project';
+
+interface SettingsModalProps {
+  open: boolean;
+  onClose: () => void;
+  config: GasConfig;
+  isDemoMode: boolean;
+  onSaveAndConnect: (cfg: GasConfig) => Promise<void>;
+  onSwitchDemo: () => void;
+  onClearConfig: () => void;
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  open,
+  onClose,
+  config,
+  isDemoMode,
+  onSaveAndConnect,
+  onSwitchDemo,
+  onClearConfig,
+}) => {
+  const [url, setUrl] = useState(config.url);
+  const [secret, setSecret] = useState(config.secret);
+  const [connecting, setConnecting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  React.useEffect(() => {
+    if (open) {
+      setUrl(config.url);
+      setSecret(config.secret);
+      setError(null);
+      setCopiedLink(false);
+    }
+  }, [open, config]);
+
+  if (!open) return null;
+
+  const handleConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!url.trim()) {
+      setError('請輸入 Google Apps Script Web App 網址');
+      return;
+    }
+    setConnecting(true);
+    setError(null);
+    try {
+      await onSaveAndConnect({ url: url.trim(), secret: secret.trim() });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '連線失敗，請檢查網址與 Secret');
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const handleCopyMagicLink = async () => {
+    if (!url.trim()) return;
+    const base = window.location.origin + window.location.pathname;
+    const magic = `${base}?url=${encodeURIComponent(url.trim())}&secret=${encodeURIComponent(secret.trim())}`;
+    try {
+      await navigator.clipboard.writeText(magic);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2500);
+    } catch {
+      setError('瀏覽器不支援自動複製，請手動分享設定值');
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4">
+      <div className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-sky-500/15 text-sky-400">
+              <Cloud className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-100">雲端連線與工作台設定</h2>
+              <p className="text-xs text-slate-400">
+                {isDemoMode ? '目前為本機 Demo 範例模式' : '已綁定 Google Apps Script 雲端試算表'}
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition"
+            aria-label="關閉設定"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <form onSubmit={handleConnect} className="p-5 space-y-4 overflow-y-auto">
+          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 p-3.5 flex gap-3 items-start">
+            <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+            <div className="text-xs text-emerald-200/90 leading-relaxed">
+              <strong>嚴格資安保護：</strong>本網頁為公開靜態前端，GAS 網址與 API Secret 僅存於您的瀏覽器{' '}
+              <code className="px-1 py-0.5 rounded bg-slate-950/70 text-emerald-300">LocalStorage</code>
+              ，絕不寫死在原始碼中。支援網址參數{' '}
+              <code className="px-1 py-0.5 rounded bg-slate-950/70 text-emerald-300">?url=...&amp;secret=...</code>{' '}
+              一鍵綁定並立即清除網址列紀錄。
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+              <Link2 className="w-3.5 h-3.5 text-sky-400" />
+              Google Apps Script 部署網址 (Web App URL)
+            </label>
+            <input
+              type="url"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="https://script.google.com/macros/s/....../exec"
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-400"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+              <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+              API Secret（驗證密鑰）
+            </label>
+            <input
+              type="password"
+              value={secret}
+              onChange={(e) => setSecret(e.target.value)}
+              placeholder="輸入您的 GAS API Secret"
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-400"
+            />
+          </div>
+
+          {error && (
+            <div className="rounded-xl bg-rose-500/15 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+            <button
+              type="submit"
+              disabled={connecting}
+              className="w-full py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 active:scale-[0.99] disabled:opacity-50 text-slate-950 font-bold text-sm transition flex items-center justify-center gap-2"
+            >
+              <Cloud className="w-4 h-4" />
+              {connecting ? '連線載入中...' : '儲存並連線雲端'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onSwitchDemo();
+                onClose();
+              }}
+              className="w-full py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 font-semibold text-sm transition flex items-center justify-center gap-2 border border-slate-700"
+            >
+              <PlayCircle className="w-4 h-4 text-emerald-400" />
+              載入範例案場 (Demo)
+            </button>
+          </div>
+
+          <div className="pt-2 border-t border-slate-800 flex flex-wrap gap-2 justify-between items-center">
+            <button
+              type="button"
+              onClick={handleCopyMagicLink}
+              disabled={!url.trim()}
+              className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg bg-slate-800/80 hover:bg-slate-800 disabled:opacity-40 text-sky-300 border border-slate-700/80 transition"
+            >
+              {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedLink ? '已複製手機一鍵綁定連結' : '複製手機一鍵綁定連結'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onClearConfig();
+                setUrl('');
+                setSecret('');
+              }}
+              className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg text-rose-400 hover:bg-rose-500/10 transition"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              清除本機憑證
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
