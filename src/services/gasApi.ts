@@ -12,6 +12,36 @@ const STORAGE_GAS_URL = 'cad_silicone_gas_url';
 const STORAGE_GAS_SECRET = 'cad_silicone_gas_secret';
 const STORAGE_LOCAL_TEMPLATES = 'cad_silicone_local_templates';
 const STORAGE_LOCAL_BLOCKS = 'cad_silicone_local_custom_blocks';
+const STORAGE_ACTIVE_QUEUE_JOB = 'cad_silicone_active_queue_job';
+
+export interface ActiveQueueJob {
+  job_id: string;
+  project_name: string;
+  status: 'pending' | 'processing' | 'done' | 'failed';
+  created_at?: string;
+  updated_at?: string;
+  message?: string;
+}
+
+export interface SaveConflictDetails {
+  code: 'CONFLICT';
+  message: string;
+  cloud_updated_at: string;
+  cloud_source: string;
+}
+
+export class SaveConflictError extends Error {
+  code = 'CONFLICT' as const;
+  cloud_updated_at: string;
+  cloud_source: string;
+
+  constructor(details: SaveConflictDetails) {
+    super(details.message || '雲端已有較新版本，請確認是否覆蓋');
+    this.name = 'SaveConflictError';
+    this.cloud_updated_at = details.cloud_updated_at || '';
+    this.cloud_source = details.cloud_source || '其他裝置';
+  }
+}
 
 export function loadGasConfig(): GasConfig {
   try {
@@ -32,6 +62,30 @@ export function saveGasConfig(cfg: GasConfig): void {
 export function clearGasConfig(): void {
   localStorage.removeItem(STORAGE_GAS_URL);
   localStorage.removeItem(STORAGE_GAS_SECRET);
+}
+
+export function loadSavedQueueJob(): ActiveQueueJob | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_ACTIVE_QUEUE_JOB);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ActiveQueueJob;
+    if (parsed && parsed.job_id) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveActiveQueueJob(job: ActiveQueueJob | null): void {
+  try {
+    if (!job) {
+      localStorage.removeItem(STORAGE_ACTIVE_QUEUE_JOB);
+    } else {
+      localStorage.setItem(STORAGE_ACTIVE_QUEUE_JOB, JSON.stringify(job));
+    }
+  } catch {
+    // ignore
+  }
 }
 
 /**
@@ -142,6 +196,14 @@ async function gasPost<T>(config: GasConfig, body: Record<string, unknown>): Pro
   try {
     const json = JSON.parse(text);
     if (json && json.ok === false) {
+      if (json.code === 'CONFLICT') {
+        throw new SaveConflictError({
+          code: 'CONFLICT',
+          message: String(json.message || '雲端已有較新版本，請確認是否覆蓋'),
+          cloud_updated_at: String(json.cloud_updated_at || ''),
+          cloud_source: String(json.cloud_source || ''),
+        });
+      }
       throw new Error(json.error || json.message || 'GAS 處理失敗');
     }
     return json as T;
@@ -184,12 +246,11 @@ async function gasGet<T>(config: GasConfig, params: Record<string, string>): Pro
 }
 
 // =========================================================================
-// GET Endpoints (Strictly aligned with deployed GAS spec)
+// GET Endpoints (Strictly aligned with gas_backend.gs)
 // =========================================================================
 
 /**
  * 1. GET ?action=ping&secret=...
- * Response: { ok: true, message, time }
  */
 export async function pingGas(
   config: GasConfig
@@ -201,7 +262,6 @@ export async function pingGas(
 
 /**
  * 2. GET ?action=list&secret=...
- * Response: { ok: true, projects: [{ project_name, updated_at, source, confirmed_total, pending_total, pending_count, standard_floors, unit_count, bath_count }] }
  */
 export async function fetchProjectList(config: GasConfig): Promise<ProjectListItem[]> {
   const res = await gasGet<{ ok: boolean; projects?: ProjectListItem[] }>(config, {
@@ -212,12 +272,12 @@ export async function fetchProjectList(config: GasConfig): Promise<ProjectListIt
 
 /**
  * 3. GET ?action=get&project=<案場名稱>&secret=...
- * Response: { ok: true, data: <payload> }
+ * Returns both normalized WorkspaceState and the raw server `updated_at` timestamp for conflict protection.
  */
 export async function fetchProjectState(
   config: GasConfig,
   projectName: string
-): Promise<WorkspaceState> {
+): Promise<{ workspace: WorkspaceState; serverUpdatedAt: string }> {
   const res = await gasGet<{ ok: boolean; data?: unknown }>(config, {
     action: 'get',
     project: projectName,
@@ -229,12 +289,17 @@ export async function fetchProjectState(
     );
   }
 
-  return adaptCloudPayloadToWorkspace(res.data, projectName);
+  const rawObj =
+    res.data && typeof res.data === 'object' ? (res.data as Record<string, unknown>) : null;
+  const serverUpdatedAt =
+    rawObj && typeof rawObj.updated_at === 'string' ? rawObj.updated_at.trim() : '';
+
+  const workspace = adaptCloudPayloadToWorkspace(res.data, projectName);
+  return { workspace, serverUpdatedAt };
 }
 
 /**
  * 4. GET ?action=get_templates&secret=...
- * Response: { ok: true, data: { templates: [], custom_blocks: [] } }
  */
 export async function fetchCloudTemplates(config: GasConfig): Promise<{
   templates: BuilderTemplate[];
@@ -253,17 +318,38 @@ export async function fetchCloudTemplates(config: GasConfig): Promise<{
   };
 }
 
+/**
+ * 5. GET ?action=get_job_status&job_id=...&secret=...
+ */
+export async function getCloudJobStatus(
+  config: GasConfig,
+  jobId: string
+): Promise<ActiveQueueJob> {
+  const res = await gasGet<{ ok: boolean; job?: ActiveQueueJob }>(config, {
+    action: 'get_job_status',
+    job_id: jobId,
+  });
+  if (!res.job) {
+    throw new Error(`查無轉檔任務狀態：${jobId}`);
+  }
+  return res.job;
+}
+
 // =========================================================================
-// POST Endpoints (Strictly aligned with deployed GAS spec)
+// POST Endpoints (Strictly aligned with gas_backend.gs)
 // =========================================================================
 
 /**
- * 1. POST { secret, action: "save_project", payload }
- * Response: { ok: true, message, project_name, updated_at, summary }
+ * 1. POST { secret, action: "save_project", payload, expected_updated_at, force_overwrite }
+ * Throws SaveConflictError when GAS responds { ok: false, code: "CONFLICT", cloud_updated_at, cloud_source }.
  */
 export async function saveProjectToCloud(
   config: GasConfig,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  options?: {
+    expected_updated_at?: string;
+    force_overwrite?: boolean;
+  }
 ): Promise<{
   ok: boolean;
   message?: string;
@@ -274,12 +360,15 @@ export async function saveProjectToCloud(
   return gasPost(config, {
     action: 'save_project',
     payload,
+    ...(options?.expected_updated_at
+      ? { expected_updated_at: options.expected_updated_at }
+      : {}),
+    ...(options?.force_overwrite ? { force_overwrite: true } : {}),
   });
 }
 
 /**
  * 2. POST { secret, action: "update_item_status", project_name, item_id, status, remark }
- * Response: { ok: true, updated_at, updated_item, summary }
  */
 export async function updateItemStatusInCloud(
   config: GasConfig,
@@ -306,7 +395,6 @@ export async function updateItemStatusInCloud(
 
 /**
  * 3. POST { secret, action: "save_templates", data: { templates, custom_blocks } }
- * Response: { ok: true, updated_at, message }
  */
 export async function saveCloudTemplates(
   config: GasConfig,
@@ -324,7 +412,6 @@ export async function saveCloudTemplates(
 
 /**
  * 4. POST { secret, action: "delete_project", project_name }
- * Response: { ok: true, message }
  */
 export async function deleteProjectInCloud(
   config: GasConfig,
@@ -333,5 +420,58 @@ export async function deleteProjectInCloud(
   return gasPost(config, {
     action: 'delete_project',
     project_name: projectName,
+  });
+}
+
+/**
+ * Helper: Read File as pure base64 string (without data:...;base64, prefix).
+ */
+export function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const idx = result.indexOf(',');
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`無法讀取檔案「${file.name}」`));
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * 5. POST { secret, action: "upload_queue_file", filename, mime_type, base64_data }
+ */
+export async function uploadQueueFile(
+  config: GasConfig,
+  file: File
+): Promise<{ ok: boolean; file_id: string; filename: string; size: number }> {
+  const base64_data = await readFileAsBase64(file);
+  return gasPost(config, {
+    action: 'upload_queue_file',
+    filename: file.name,
+    mime_type: file.type || 'application/octet-stream',
+    base64_data,
+  });
+}
+
+/**
+ * 6. POST { secret, action: "enqueue_job", project_name, unit_divisor, schedule_file_id, plan_file_ids }
+ */
+export async function enqueueCloudJob(
+  config: GasConfig,
+  params: {
+    project_name: string;
+    unit_divisor: number;
+    schedule_file_id: string;
+    plan_file_ids: string[];
+  }
+): Promise<{ ok: boolean; job_id: string; status: 'pending'; created_at: string }> {
+  return gasPost(config, {
+    action: 'enqueue_job',
+    project_name: params.project_name,
+    unit_divisor: params.unit_divisor,
+    schedule_file_id: params.schedule_file_id,
+    plan_file_ids: params.plan_file_ids,
   });
 }

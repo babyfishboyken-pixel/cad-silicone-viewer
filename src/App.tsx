@@ -1,18 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   BookOpen,
   Building2,
   Calculator,
   CheckCircle2,
   CloudOff,
+  CloudUpload,
   Download,
+  Loader2,
   Lock,
   Map as MapIcon,
   RefreshCw,
   Save,
   Settings,
   Upload,
+  X,
 } from 'lucide-react';
 import { BillingTab } from './components/BillingTab';
 import { DwgImportModal } from './components/DwgImportModal';
@@ -27,15 +31,20 @@ import {
   fetchCloudTemplates,
   fetchProjectList,
   fetchProjectState,
+  getCloudJobStatus,
   loadCachedCustomBlocks,
   loadCachedTemplates,
+  loadSavedQueueJob,
   pingGas,
+  saveActiveQueueJob,
   saveCachedCustomBlocks,
   saveCachedTemplates,
   saveCloudTemplates,
+  SaveConflictError,
   saveGasConfig,
   saveProjectToCloud,
   updateItemStatusInCloud,
+  type ActiveQueueJob,
 } from './services/gasApi';
 import {
   checkLocalEngineHealth,
@@ -81,7 +90,21 @@ export function App() {
 
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => createDemoWorkspace());
+  const [lastSyncedUpdatedAt, setLastSyncedUpdatedAt] = useState<string>('');
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+
+  // Cloud save conflict protection modal state
+  const [saveConflict, setSaveConflict] = useState<{
+    cloud_updated_at: string;
+    cloud_source: string;
+    message: string;
+    pendingState: WorkspaceState;
+  } | null>(null);
+
+  // Active cloud queue job (persisted in localStorage)
+  const [activeQueueJob, setActiveQueueJob] = useState<ActiveQueueJob | null>(() =>
+    loadSavedQueueJob()
+  );
 
   const [templates, setTemplates] = useState<BuilderTemplate[]>(
     () => loadCachedTemplates() ?? DEFAULT_TEMPLATES
@@ -168,12 +191,15 @@ export function App() {
             preferredProjectName && list.some((p) => p.project_name === preferredProjectName)
               ? preferredProjectName
               : list[0].project_name;
-          const ws = await fetchProjectState(cfg, targetName);
+          const { workspace: ws, serverUpdatedAt } = await fetchProjectState(cfg, targetName);
+          const listMeta = list.find((p) => p.project_name === targetName);
           setWorkspace(ws);
+          setLastSyncedUpdatedAt(serverUpdatedAt || listMeta?.updated_at || '');
           setIsDemoMode(false);
           setHasUnsavedChanges(false);
           showToast('success', `已載入雲端案場：${ws.project_name}`);
         } else {
+          setLastSyncedUpdatedAt('');
           setIsDemoMode(false);
           showToast('info', '雲端連線成功，但試算表尚無案場資料（顯示目前工作區）');
         }
@@ -241,27 +267,92 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Background 5-second polling for active cloud queue job
+  useEffect(() => {
+    if (
+      !activeQueueJob ||
+      !gasConfig.url ||
+      (activeQueueJob.status !== 'pending' && activeQueueJob.status !== 'processing')
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const job = await getCloudJobStatus(gasConfig, activeQueueJob.job_id);
+        if (cancelled) return;
+        setActiveQueueJob(job);
+        saveActiveQueueJob(job);
+
+        if (job.status === 'done') {
+          showToast('success', `✅ 雲端轉檔完成，正在載入案場「${job.project_name}」...`);
+          try {
+            const list = await fetchProjectList(gasConfig);
+            if (cancelled) return;
+            setProjects(list);
+            const { workspace: ws, serverUpdatedAt } = await fetchProjectState(
+              gasConfig,
+              job.project_name
+            );
+            if (cancelled) return;
+            const listMeta = list.find((p) => p.project_name === job.project_name);
+            setWorkspace(ws);
+            setLastSyncedUpdatedAt(serverUpdatedAt || listMeta?.updated_at || '');
+            setIsDemoMode(false);
+            setHasUnsavedChanges(false);
+            setActiveTab('map');
+            showToast('success', `🎉 已自動載入剛算好的新案場「${ws.project_name}」`);
+          } catch (loadErr) {
+            showToast(
+              'error',
+              `轉檔完成但載入失敗：${loadErr instanceof Error ? loadErr.message : ''}`
+            );
+          }
+        } else if (job.status === 'failed') {
+          showToast('error', `❌ 雲端轉檔失敗：${job.message || '請檢查原檔格式'}`);
+        }
+      } catch {
+        // Keep polling silently on transient mobile network hiccups
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeQueueJob, gasConfig, showToast]);
+
+  const hasCloudBound = Boolean(gasConfig.url.trim());
+  const dwgImportMode: 'local' | 'cloud_queue' =
+    engineStatus === 'ready' ? 'local' : 'cloud_queue';
+  const canOpenDwgImport = engineStatus === 'ready' || hasCloudBound;
+
   const handleDwgImportClick = () => {
-    if (engineStatus === 'mobile_locked') {
-      showToast('info', '🔒 本機 CAD 轉檔僅限電腦端操作；請先於電腦匯入並儲存至雲端');
+    if (engineStatus === 'ready') {
+      setDwgImportOpen(true);
       return;
     }
-    if (engineStatus !== 'ready') {
-      showToast(
-        'info',
-        engineStatus === 'oda_missing'
-          ? '⚠️ 本機引擎已啟動但 ODA 尚未就緒，請檢查本機 ODA File Converter 設定'
-          : '🔒 請確認電腦已執行 start_engine_silent.vbs，並在 Chrome 首次提示存取本機網路時點選「允許」'
-      );
+    if (hasCloudBound) {
+      setDwgImportOpen(true);
       return;
     }
-    setDwgImportOpen(true);
+    showToast(
+      'info',
+      engineStatus === 'mobile_locked'
+        ? '🔒 請先點右上角 ⚙️ 綁定 GAS 雲端設定，即可使用「☁️ 雲端排隊轉檔」'
+        : '🔒 請先點 ⚙️ 綁定 GAS 雲端（使用雲端排隊），或啟動本機 start_engine_silent.vbs'
+    );
   };
 
   const handleDwgParsedSuccess = (payload: Record<string, unknown>, fallbackName: string) => {
     try {
       const ws = adaptCloudPayloadToWorkspace(payload, fallbackName);
       setWorkspace(ws);
+      setLastSyncedUpdatedAt(''); // brand new local parse, no prior cloud version yet
       setIsDemoMode(false);
       setHasUnsavedChanges(true);
       setActiveTab('map');
@@ -277,9 +368,16 @@ export function App() {
     }
   };
 
+  const handleCloudJobEnqueued = (job: ActiveQueueJob) => {
+    setActiveQueueJob(job);
+    saveActiveQueueJob(job);
+    showToast('success', `☁️ 已送入雲端轉檔佇列（${job.project_name}），每 5 秒自動追蹤進度`);
+  };
+
   const handleSelectProject = async (projectName: string) => {
     if (projectName === '__demo__') {
       setWorkspace(createDemoWorkspace());
+      setLastSyncedUpdatedAt('');
       setIsDemoMode(true);
       setHasUnsavedChanges(false);
       showToast('info', '已切換至內建範例案場 (Demo Mode)');
@@ -288,8 +386,10 @@ export function App() {
     if (!gasConfig.url) return;
     setLoadingProject(true);
     try {
-      const ws = await fetchProjectState(gasConfig, projectName);
+      const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, projectName);
+      const listMeta = projects.find((p) => p.project_name === projectName);
       setWorkspace(ws);
+      setLastSyncedUpdatedAt(serverUpdatedAt || listMeta?.updated_at || '');
       setIsDemoMode(false);
       setHasUnsavedChanges(false);
       showToast('success', `已切換案場：${ws.project_name}`);
@@ -303,6 +403,7 @@ export function App() {
   const handleRefreshProject = async () => {
     if (isDemoMode || !gasConfig.url) {
       setWorkspace(createDemoWorkspace());
+      setLastSyncedUpdatedAt('');
       setHasUnsavedChanges(false);
       showToast('info', '已重設範例案場資料');
       return;
@@ -320,19 +421,24 @@ export function App() {
     const list = await fetchProjectList(gasConfig);
     setProjects(list);
     if (list.length > 0) {
-      const ws = await fetchProjectState(gasConfig, list[0].project_name);
+      const { workspace: ws, serverUpdatedAt } = await fetchProjectState(
+        gasConfig,
+        list[0].project_name
+      );
       setWorkspace(ws);
+      setLastSyncedUpdatedAt(serverUpdatedAt || list[0].updated_at || '');
       setHasUnsavedChanges(false);
     } else {
       setWorkspace(createDemoWorkspace());
+      setLastSyncedUpdatedAt('');
       setIsDemoMode(true);
       setHasUnsavedChanges(false);
     }
   };
 
-  // Build exact GAS v2.0 compatible save_project payload & POST
+  // Build exact GAS v2.0 compatible save_project payload & POST (with CONFLICT overwrite guard)
   const handleSaveToCloud = useCallback(
-    async (overrideState?: WorkspaceState) => {
+    async (overrideState?: WorkspaceState, forceOverwrite = false) => {
       const targetState = overrideState ?? workspace;
       const freshComputed = calculateProject(targetState);
       const payload = buildGasSavePayload(targetState, freshComputed);
@@ -351,7 +457,15 @@ export function App() {
 
       setSavingCloud(true);
       try {
-        const res = await saveProjectToCloud(gasConfig, payload);
+        const res = await saveProjectToCloud(gasConfig, payload, {
+          expected_updated_at: forceOverwrite ? undefined : lastSyncedUpdatedAt,
+          force_overwrite: forceOverwrite,
+        });
+        const newTs = res.updated_at || '';
+        if (newTs) {
+          setLastSyncedUpdatedAt(newTs);
+        }
+        setSaveConflict(null);
         setHasUnsavedChanges(false);
         // Ensure newly imported local project is reflected in project dropdown
         setProjects((prev) => {
@@ -361,7 +475,7 @@ export function App() {
               p.project_name === targetState.project_name
                 ? {
                     ...p,
-                    updated_at: res.updated_at || new Date().toISOString(),
+                    updated_at: newTs || new Date().toISOString(),
                     confirmed_total: freshComputed.summary.self_total,
                   }
                 : p
@@ -370,7 +484,7 @@ export function App() {
           return [
             {
               project_name: targetState.project_name,
-              updated_at: res.updated_at || new Date().toISOString(),
+              updated_at: newTs || new Date().toISOString(),
               confirmed_total: freshComputed.summary.self_total,
             },
             ...prev,
@@ -381,12 +495,21 @@ export function App() {
           res.message || '✅ 已同步寫回 Google 試算表（含三張分頁與完整快照）'
         );
       } catch (err) {
-        showToast('error', err instanceof Error ? err.message : '儲存至雲端失敗');
+        if (err instanceof SaveConflictError) {
+          setSaveConflict({
+            cloud_updated_at: err.cloud_updated_at,
+            cloud_source: err.cloud_source,
+            message: err.message,
+            pendingState: targetState,
+          });
+        } else {
+          showToast('error', err instanceof Error ? err.message : '儲存至雲端失敗');
+        }
       } finally {
         setSavingCloud(false);
       }
     },
-    [workspace, isDemoMode, gasConfig, showToast]
+    [workspace, isDemoMode, gasConfig, lastSyncedUpdatedAt, showToast]
   );
 
   const handleExportExcel = async () => {
@@ -511,7 +634,8 @@ export function App() {
           status: updatedItem.responsibility,
           remark: updatedItem.note,
         })
-          .then(() => {
+          .then((res) => {
+            if (res.updated_at) setLastSyncedUpdatedAt(res.updated_at);
             setHasUnsavedChanges(false);
             showToast('success', `✅ 已即時更新「${updatedItem.name}」介面狀態並同步試算表`);
           })
@@ -651,26 +775,26 @@ export function App() {
   const navItems: { id: ActiveTab; label: string; short: string; icon: React.ReactNode; badge?: number }[] = [
     {
       id: 'schedule',
-      label: '門窗字典',
-      short: '字典',
+      label: '鋁門窗細項',
+      short: '鋁門窗細項',
       icon: <BookOpen className="w-4 h-4 sm:w-5 sm:h-5" />,
     },
     {
       id: 'map',
-      label: '2D 平面分戶',
-      short: '平面圖',
+      label: '標準層',
+      short: '標準層',
       icon: <MapIcon className="w-4 h-4 sm:w-5 sm:h-5" />,
     },
     {
       id: 'floors',
       label: '非標準層',
-      short: '樓層',
+      short: '非標準層',
       icon: <Building2 className="w-4 h-4 sm:w-5 sm:h-5" />,
     },
     {
       id: 'billing',
       label: '請款報價台',
-      short: '請款',
+      short: '請款報價',
       icon: <Calculator className="w-4 h-4 sm:w-5 sm:h-5" />,
       badge: computed.summary.pending_count > 0 ? computed.summary.pending_count : undefined,
     },
@@ -718,29 +842,46 @@ export function App() {
 
           {/* Right: Compact Action Buttons */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Import DWG Button (Unlocked blue on Desktop w/ ODA ready; Locked gray on Mobile or Offline) */}
+            {/* Import DWG Button (Desktop Local Direct / Cloud Queue / Locked if no GAS) */}
             <button
               type="button"
               onClick={handleDwgImportClick}
+              aria-label={
+                engineStatus === 'ready'
+                  ? '匯入 DWG'
+                  : hasCloudBound
+                    ? '雲端排隊轉檔'
+                    : '匯入 DWG（未綁定雲端）'
+              }
               className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
                 engineStatus === 'ready'
                   ? 'bg-sky-500 hover:bg-sky-400 text-slate-950 border-sky-300 shadow-md shadow-sky-950/50'
-                  : 'bg-slate-900/70 text-slate-500 border-slate-800 hover:text-slate-300'
+                  : canOpenDwgImport
+                    ? 'bg-violet-500/20 hover:bg-violet-500/30 text-violet-200 border-violet-500/50'
+                    : 'bg-slate-900/70 text-slate-500 border-slate-800 hover:text-slate-300'
               }`}
               title={
                 engineStatus === 'ready'
-                  ? '透過本機 ODA 引擎匯入 DWG / DXF 解析'
-                  : engineStatus === 'mobile_locked'
-                    ? '本機 CAD 轉檔僅限電腦端操作'
-                    : '本機引擎離線（點擊查看啟動說明）'
+                  ? '透過本機 ODA 引擎極速匯入 DWG / DXF'
+                  : hasCloudBound
+                    ? '☁️ 雲端排隊轉檔（上傳後由電腦自動接單 ODA 轉檔）'
+                    : '請先於設定綁定 GAS 雲端或啟動本機引擎'
               }
             >
               {engineStatus === 'ready' ? (
                 <Upload className="w-4 h-4" />
+              ) : canOpenDwgImport ? (
+                <CloudUpload className="w-4 h-4" />
               ) : (
                 <Lock className="w-3.5 h-3.5" />
               )}
-              <span className="hidden sm:inline">匯入 DWG</span>
+              <span className="hidden sm:inline">
+                {engineStatus === 'ready'
+                  ? '匯入 DWG'
+                  : canOpenDwgImport
+                    ? '雲端排隊轉檔'
+                    : '匯入 DWG'}
+              </span>
             </button>
             <button
               type="button"
@@ -864,6 +1005,59 @@ export function App() {
         </div>
       </header>
 
+      {/* Non-Blocking Cloud Queue DWG Job Progress Banner */}
+      {activeQueueJob && (
+        <div className="bg-slate-900/95 border-b border-slate-800">
+          <div className="max-w-7xl mx-auto px-3 sm:px-4 py-2 flex items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              {activeQueueJob.status === 'pending' && (
+                <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/40 text-sky-300 font-bold">
+                  ⏳ 已排入雲端佇列，等待電腦接單
+                </span>
+              )}
+              {activeQueueJob.status === 'processing' && (
+                <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/45 text-amber-200 font-bold">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ⚙️ 電腦 ODA 轉檔中
+                </span>
+              )}
+              {activeQueueJob.status === 'done' && (
+                <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/45 text-emerald-300 font-bold">
+                  ✅ 轉檔完成
+                </span>
+              )}
+              {activeQueueJob.status === 'failed' && (
+                <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-rose-500/20 border border-rose-500/45 text-rose-300 font-bold">
+                  ❌ 轉檔失敗
+                </span>
+              )}
+
+              <span className="font-bold text-slate-100 truncate">
+                {activeQueueJob.project_name}
+              </span>
+              {activeQueueJob.message && (
+                <span className="hidden sm:inline text-slate-400 truncate">
+                  · {activeQueueJob.message}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveQueueJob(null);
+                saveActiveQueueJob(null);
+              }}
+              className="shrink-0 p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              aria-label="關閉佇列進度條"
+              title="關閉提示（不影響雲端佇列執行）"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ================================================================= */}
       {/* MAIN CONTENT VIEWPORT                                             */}
       {/* ================================================================= */}
@@ -955,7 +1149,11 @@ export function App() {
                     </span>
                   )}
                 </div>
-                <span className={`text-[11px] ${active ? 'font-extrabold' : 'font-medium'}`}>
+                <span
+                  className={`text-[10px] leading-none whitespace-nowrap ${
+                    active ? 'font-extrabold' : 'font-medium'
+                  }`}
+                >
                   {tab.short}
                 </span>
                 {active && (
@@ -990,12 +1188,100 @@ export function App() {
         </div>
       )}
 
-      {/* Desktop DWG Import Modal */}
+      {/* Desktop Local / Cloud Queue DWG Import Modal */}
       <DwgImportModal
         open={dwgImportOpen}
+        mode={dwgImportMode}
+        gasConfig={gasConfig}
         onClose={() => setDwgImportOpen(false)}
         onParsedSuccess={handleDwgParsedSuccess}
+        onJobEnqueued={handleCloudJobEnqueued}
       />
+
+      {/* Cloud Save Conflict Protection Modal */}
+      {saveConflict && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setSaveConflict(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-amber-500/60 shadow-2xl p-5 space-y-4 safe-bottom"
+          >
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-amber-500/20 text-amber-300 shrink-0">
+                <AlertTriangle className="w-6 h-6" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-extrabold text-white">
+                  ⚠️ 雲端存檔衝突保護（防覆蓋提醒）
+                </h3>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  {saveConflict.message || '雲端已有較新版本，直接存檔可能會覆蓋其他裝置剛剛的修改。'}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">雲端最後更新時間</span>
+                <span className="font-mono font-bold text-amber-300">
+                  {saveConflict.cloud_updated_at || '未知'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">雲端更新來源裝置</span>
+                <span className="font-bold text-slate-100">
+                  {saveConflict.cloud_source || '其他裝置'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between pt-1 border-t border-slate-800/80">
+                <span className="text-slate-500">本機載入基準版本</span>
+                <span className="font-mono text-slate-400">
+                  {lastSyncedUpdatedAt || '無'}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                disabled={loadingProject}
+                onClick={() => {
+                  const projectName = saveConflict.pendingState.project_name;
+                  setSaveConflict(null);
+                  void handleSelectProject(projectName);
+                }}
+                className="w-full py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
+              >
+                <RefreshCw className="w-4 h-4" />
+                🔄 放棄本地修改，載入雲端最新版
+              </button>
+
+              <button
+                type="button"
+                disabled={savingCloud}
+                onClick={() => {
+                  const stateToForce = saveConflict.pendingState;
+                  void handleSaveToCloud(stateToForce, true);
+                }}
+                className="w-full py-3 px-4 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/50 text-rose-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
+              >
+                <AlertTriangle className="w-4 h-4" />
+                ⚠️ 確認以目前畫面強制覆蓋雲端
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSaveConflict(null)}
+                className="w-full py-2 text-xs text-slate-400 hover:text-white"
+              >
+                暫時取消，返回畫面檢視
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* GAS Settings Modal */}
       <SettingsModal

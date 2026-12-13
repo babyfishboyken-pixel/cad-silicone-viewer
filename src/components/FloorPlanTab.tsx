@@ -9,12 +9,14 @@ import {
   Hand,
   Layers,
   LayoutGrid,
+  List,
   Maximize2,
   Minimize2,
   Minus,
   Pencil,
   Pentagon,
   Plus,
+  Redo2,
   RotateCcw,
   Search,
   Settings2,
@@ -109,9 +111,103 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [summarySearch, setSummarySearch] = useState('');
   const [highlightedCode, setHighlightedCode] = useState<string | null>(null);
 
-  // Selected entity for quick-edit bottom drawer
+  // Selected entity for quick-edit bottom drawer or floating zone bar
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null);
   const [selectedBathId, setSelectedBathId] = useState<string | null>(null);
+  const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
+  const [showZonesList, setShowZonesList] = useState(false);
+
+  // Multi-step Undo / Redo history stack (up to 30 steps)
+  interface FloorHistorySnapshot {
+    zones: ZoneShape[];
+    markers: FloorMarker[];
+    bathrooms: BathroomMarker[];
+  }
+  const MAX_HISTORY = 30;
+  const [undoStack, setUndoStack] = useState<FloorHistorySnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<FloorHistorySnapshot[]>([]);
+
+  const commitFloorChange = (updater: (prev: FloorPlanData) => FloorPlanData) => {
+    const snap: FloorHistorySnapshot = {
+      zones: structuredClone(floor.zones),
+      markers: structuredClone(floor.markers),
+      bathrooms: structuredClone(floor.bathrooms),
+    };
+    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), snap]);
+    setRedoStack([]);
+    onUpdateFloor(updater);
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    const prevSnap = undoStack[undoStack.length - 1];
+    const curSnap: FloorHistorySnapshot = {
+      zones: structuredClone(floor.zones),
+      markers: structuredClone(floor.markers),
+      bathrooms: structuredClone(floor.bathrooms),
+    };
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), curSnap]);
+    setSelectedZoneId(null);
+    onUpdateFloor((prev) => ({
+      ...prev,
+      zones: prevSnap.zones,
+      markers: prevSnap.markers,
+      bathrooms: prevSnap.bathrooms,
+    }));
+  };
+
+  const handleRedo = () => {
+    if (redoStack.length === 0) return;
+    const nextSnap = redoStack[redoStack.length - 1];
+    const curSnap: FloorHistorySnapshot = {
+      zones: structuredClone(floor.zones),
+      markers: structuredClone(floor.markers),
+      bathrooms: structuredClone(floor.bathrooms),
+    };
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), curSnap]);
+    setSelectedZoneId(null);
+    onUpdateFloor((prev) => ({
+      ...prev,
+      zones: nextSnap.zones,
+      markers: nextSnap.markers,
+      bathrooms: nextSnap.bathrooms,
+    }));
+  };
+
+  // Keyboard shortcuts: Ctrl+Z (Undo) / Ctrl+Y or Ctrl+Shift+Z (Redo)
+  const undoRef = useRef(handleUndo);
+  const redoRef = useRef(handleRedo);
+  undoRef.current = handleUndo;
+  redoRef.current = handleRedo;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        undoRef.current();
+      } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+        e.preventDefault();
+        redoRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Viewport transform (pan/zoom in SVG viewBox space) with dynamic CAD scale + Y-up support
   const { bounds } = floor;
@@ -140,12 +236,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<Point2D>({ x: 0, y: 0 });
 
-  // Reset pan/zoom when switching floors or loading a new project
+  // Reset pan/zoom & history when switching floors or loading a new project
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setPolyPoints([]);
     setRectDraft(null);
+    setSelectedZoneId(null);
+    setUndoStack([]);
+    setRedoStack([]);
   }, [floor.id, bounds.minX, bounds.maxX, bounds.minY, bounds.maxY]);
 
   // Drawing states
@@ -233,7 +332,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       points,
     };
 
-    onUpdateFloor((prev) => ({
+    commitFloorChange((prev) => ({
       ...prev,
       zones: [...prev.zones, newZone],
       // Clear stale manual overrides for items inside the newly drawn zone so the zone wins immediately
@@ -249,6 +348,55 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       ),
     }));
   };
+
+  const handleDeleteZone = (zoneId: string) => {
+    const targetZone = floor.zones.find((z) => z.id === zoneId);
+    if (!targetZone) return;
+    if (selectedZoneId === zoneId) setSelectedZoneId(null);
+
+    commitFloorChange((prev) => ({
+      ...prev,
+      zones: prev.zones.filter((z) => z.id !== zoneId),
+      // Restore markers & baths whose override matched the deleted zone so they revert to remaining zones or initial CAD unit
+      markers: prev.markers.map((m) =>
+        m.override_unit === targetZone.unit &&
+        isPointInPolygon({ x: m.x, y: m.y }, targetZone.points)
+          ? { ...m, override_unit: undefined }
+          : m
+      ),
+      bathrooms: prev.bathrooms.map((b) =>
+        b.override_unit === targetZone.unit &&
+        isPointInPolygon({ x: b.x, y: b.y }, targetZone.points)
+          ? { ...b, override_unit: undefined }
+          : b
+      ),
+    }));
+  };
+
+  const handleChangeZoneUnit = (zoneId: string, nextUnit: string) => {
+    const targetZone = floor.zones.find((z) => z.id === zoneId);
+    if (!targetZone || targetZone.unit === nextUnit) return;
+
+    commitFloorChange((prev) => ({
+      ...prev,
+      zones: prev.zones.map((z) => (z.id === zoneId ? { ...z, unit: nextUnit } : z)),
+      markers: prev.markers.map((m) =>
+        isPointInPolygon({ x: m.x, y: m.y }, targetZone.points)
+          ? { ...m, override_unit: undefined }
+          : m
+      ),
+      bathrooms: prev.bathrooms.map((b) =>
+        isPointInPolygon({ x: b.x, y: b.y }, targetZone.points)
+          ? { ...b, override_unit: undefined }
+          : b
+      ),
+    }));
+  };
+
+  const selectedZone = useMemo(
+    () => floor.zones.find((z) => z.id === selectedZoneId) || null,
+    [floor.zones, selectedZoneId]
+  );
 
   // Pointer handlers on SVG
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -478,14 +626,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const bathParityMatch = activeBathsCount === activeToiletDoorsCount;
 
   const updateMarker = (markerId: string, patch: Partial<FloorMarker>) => {
-    onUpdateFloor((prev) => ({
+    commitFloorChange((prev) => ({
       ...prev,
       markers: prev.markers.map((m) => (m.id === markerId ? { ...m, ...patch } : m)),
     }));
   };
 
   const updateBath = (bathId: string, patch: Partial<BathroomMarker>) => {
-    onUpdateFloor((prev) => ({
+    commitFloorChange((prev) => ({
       ...prev,
       bathrooms: prev.bathrooms.map((b) => (b.id === bathId ? { ...b, ...patch } : b)),
     }));
@@ -633,7 +781,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       prioritizedUnits.find((u) => isPublicUnit(u)) || '公設/梯廳';
 
     // Reassign any markers/bathrooms/zones referencing this removed unit so it disappears cleanly
-    onUpdateFloor((prev) => ({
+    commitFloorChange((prev) => ({
       ...prev,
       markers: prev.markers.map((m) => {
         const eff = getEffectiveMarkerUnit(m, prev.zones);
@@ -667,7 +815,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     nextManual.add(newName);
     setManualUnits(nextManual);
 
-    onUpdateFloor((prev) => ({
+    commitFloorChange((prev) => ({
       ...prev,
       markers: prev.markers.map((m) => ({
         ...m,
@@ -738,27 +886,32 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       {!fullscreen && (
         <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
-            {/* Parity Verification Light */}
-            <div
-              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold ${
-                bathParityMatch
-                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                  : 'bg-amber-500/15 border-amber-500/45 text-amber-300'
-              }`}
-            >
-              {bathParityMatch ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-              ) : (
-                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <div className="flex items-center gap-2.5 flex-wrap">
+              {floor.is_standard && (
+                <h2 className="text-base font-extrabold text-white tracking-tight">標準層</h2>
               )}
-              <span>
-                浴廁 {activeBathsCount} 間 vs. 廁所木門 {activeToiletDoorsCount} 樘
-              </span>
-              <span className="text-[11px] opacity-90">
-                {bathParityMatch
-                  ? '核對一致'
-                  : `差 ${Math.abs(activeBathsCount - activeToiletDoorsCount)}`}
-              </span>
+              {/* Parity Verification Light */}
+              <div
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold ${
+                  bathParityMatch
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-amber-500/15 border-amber-500/45 text-amber-300'
+                }`}
+              >
+                {bathParityMatch ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                )}
+                <span>
+                  浴廁 {activeBathsCount} 間 vs. 廁所木門 {activeToiletDoorsCount} 樘
+                </span>
+                <span className="text-[11px] opacity-90">
+                  {bathParityMatch
+                    ? '核對一致'
+                    : `差 ${Math.abs(activeBathsCount - activeToiletDoorsCount)}`}
+                </span>
+              </div>
             </div>
 
             {/* Standard Floor Count Stepper */}
@@ -903,6 +1056,33 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 flex-wrap">
+              {/* Multi-step Undo / Redo Buttons */}
+              <div className="inline-flex items-center rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
+                <button
+                  type="button"
+                  disabled={undoStack.length === 0}
+                  onClick={handleUndo}
+                  className="px-2.5 py-2 text-xs font-bold text-slate-200 hover:bg-slate-800 hover:text-amber-300 disabled:opacity-35 disabled:hover:bg-transparent flex items-center gap-1 transition border-r border-slate-800"
+                  title="上一步 (Ctrl+Z)"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">上一步</span>
+                  {undoStack.length > 0 && (
+                    <span className="text-[10px] font-mono text-amber-300">{undoStack.length}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={redoStack.length === 0}
+                  onClick={handleRedo}
+                  className="px-2.5 py-2 text-xs font-bold text-slate-200 hover:bg-slate-800 hover:text-sky-300 disabled:opacity-35 disabled:hover:bg-transparent flex items-center gap-1 transition"
+                  title="重做 (Ctrl+Y)"
+                >
+                  <Redo2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">重做</span>
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={() => setShowAxisLines((v) => !v)}
@@ -937,16 +1117,17 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               {floor.zones.length > 0 && (
                 <button
                   type="button"
-                  onClick={() =>
-                    onUpdateFloor((prev) => ({
-                      ...prev,
-                      zones: prev.zones.slice(0, -1),
-                    }))
-                  }
-                  className="p-2 rounded-xl bg-slate-950 border border-slate-800 text-slate-400 hover:text-amber-300 text-xs flex items-center gap-1"
-                  title="復原上一個分戶框"
+                  onClick={() => setShowZonesList((v) => !v)}
+                  className={`px-2.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1 transition ${
+                    showZonesList
+                      ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-300 hover:text-white'
+                  }`}
+                  title="展開已畫框線清單（方便重疊時刪除）"
                 >
-                  <Undo2 className="w-3.5 h-3.5" />
+                  <List className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">已畫框線</span>
+                  <span className="font-mono text-[11px] text-sky-300">({floor.zones.length})</span>
                 </button>
               )}
 
@@ -969,6 +1150,67 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Collapsible Drawn Zones List Strip (for easy selection/deletion of overlapping zones) */}
+          {showZonesList && floor.zones.length > 0 && (
+            <div className="rounded-2xl bg-slate-900/95 border border-slate-800 px-3 py-2.5 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-300">
+                  已畫分戶框線清單（共 {floor.zones.length} 個，點擊可選取高亮或直接刪除）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowZonesList(false)}
+                  className="text-slate-400 hover:text-white text-[11px]"
+                >
+                  收合
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {floor.zones.map((z, idx) => {
+                  const isSel = selectedZoneId === z.id;
+                  const col = getUnitColor(z.unit);
+                  return (
+                    <div
+                      key={z.id}
+                      className={`inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-xl border text-xs transition ${
+                        isSel
+                          ? 'bg-sky-500/20 border-sky-400 text-white shadow'
+                          : 'bg-slate-950 border-slate-800 text-slate-300'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setToolMode('browse');
+                          setShowZones(true);
+                          setSelectedZoneId(isSel ? null : z.id);
+                        }}
+                        className="inline-flex items-center gap-1.5 font-bold"
+                      >
+                        <span className="w-2 h-2 rounded-full" style={{ backgroundColor: col }} />
+                        <span>
+                          #{idx + 1} {z.unit}
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          {z.type === 'rect' ? '矩形' : '多邊形'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteZone(z.id)}
+                        className="p-1 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/15 transition"
+                        title={`刪除 ${z.unit} 分戶框`}
+                        aria-label={`刪除 ${z.unit} 分戶框`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Target Unit Picker Strip (Visible in Rect or Polygon zoning mode) */}
           {toolMode !== 'browse' && (
@@ -1105,32 +1347,57 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 width={vbWidth * 3}
                 height={vbHeight * 3}
                 fill="url(#cadGrid)"
+                onClick={() => {
+                  if (toolMode === 'browse' && !gestureRef.current.moved) {
+                    setSelectedZoneId(null);
+                  }
+                }}
               />
 
-              {/* Existing Unit Zone Shapes */}
+              {/* Existing Unit Zone Shapes (Clickable in Browse mode with generous hit area) */}
               {showZones &&
                 floor.zones.map((z) => {
                   const col = getUnitColor(z.unit);
+                  const isSel = selectedZoneId === z.id;
                   const centroid = getPolygonCentroid(z.points);
                   const ptsStr = z.points.map((p) => `${p.x},${toSvgY(p.y)}`).join(' ');
                   return (
-                    <g key={z.id}>
+                    <g
+                      key={z.id}
+                      onClick={(ev) => {
+                        if (toolMode !== 'browse' || gestureRef.current.moved) return;
+                        ev.stopPropagation();
+                        setSelectedMarkerId(null);
+                        setSelectedBathId(null);
+                        setSelectedZoneId((prev) => (prev === z.id ? null : z.id));
+                      }}
+                      className={toolMode === 'browse' ? 'cursor-pointer' : 'pointer-events-none'}
+                    >
+                      {/* Wide invisible border stroke for forgiving touch/mouse selection */}
+                      <polygon
+                        points={ptsStr}
+                        fill="transparent"
+                        stroke="transparent"
+                        strokeWidth={14}
+                        vectorEffect="non-scaling-stroke"
+                      />
                       <polygon
                         points={ptsStr}
                         fill={col}
-                        fillOpacity={0.09}
-                        stroke={col}
-                        strokeOpacity={0.5}
-                        strokeWidth={(1.6 * unitScale) / zoom}
-                        strokeDasharray={`${(6 * unitScale) / zoom} ${(4 * unitScale) / zoom}`}
+                        fillOpacity={isSel ? 0.24 : 0.09}
+                        stroke={isSel ? '#ffffff' : col}
+                        strokeOpacity={isSel ? 0.95 : 0.65}
+                        strokeWidth={isSel ? 3 : 1.5}
+                        vectorEffect="non-scaling-stroke"
+                        strokeDasharray={isSel ? undefined : '6 4'}
                       />
                       <text
                         x={centroid.x}
                         y={toSvgY(centroid.y)}
                         textAnchor="middle"
                         dominantBaseline="central"
-                        fill={col}
-                        fillOpacity={0.45}
+                        fill={isSel ? '#ffffff' : col}
+                        fillOpacity={isSel ? 0.95 : 0.5}
                         fontSize={(24 * unitScale) / Math.sqrt(zoom)}
                         fontWeight="800"
                         className="pointer-events-none select-none"
@@ -1406,12 +1673,62 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             {/* Mode Helper Badge (Top Left) */}
             <div className="absolute top-3 left-3 pointer-events-none flex items-center gap-1.5">
               <span className="px-2.5 py-1 rounded-lg bg-slate-950/85 border border-slate-800 text-[11px] font-semibold text-slate-300 backdrop-blur">
-                {toolMode === 'browse' && '🖐️ 單指平移 · 雙指縮放 · 點選標點修改'}
+                {toolMode === 'browse' && '🖐️ 單指平移 · 雙指縮放 · 點選標點或已畫框線編輯'}
                 {toolMode === 'rect' && `⬜ 拖曳框選歸入「${targetUnit}」`}
                 {toolMode === 'polygon' &&
                   `⬠ 點擊放頂點歸入「${targetUnit}」(${polyPoints.length} 點)`}
               </span>
             </div>
+
+            {/* Selected Drawn Zone Floating Action Bar */}
+            {toolMode === 'browse' && selectedZone && (
+              <div className="absolute bottom-3 left-3 right-3 flex justify-center pointer-events-none">
+                <div className="pointer-events-auto rounded-2xl bg-slate-900/95 border border-sky-400/60 shadow-2xl backdrop-blur-md px-3.5 py-2.5 flex flex-wrap items-center justify-center gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-extrabold text-white">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full"
+                      style={{ backgroundColor: getUnitColor(selectedZone.unit) }}
+                    />
+                    <span>{selectedZone.unit} 分戶框</span>
+                  </div>
+
+                  <label className="inline-flex items-center gap-1 text-xs text-slate-300 bg-slate-950 border border-slate-700 rounded-xl px-2 py-1">
+                    <Pencil className="w-3 h-3 text-sky-400" />
+                    <span className="text-[11px]">更換歸屬：</span>
+                    <select
+                      aria-label="更換分戶框歸屬戶別"
+                      value={selectedZone.unit}
+                      onChange={(e) => handleChangeZoneUnit(selectedZone.id, e.target.value)}
+                      className="bg-transparent text-xs font-bold text-sky-300 focus:outline-none"
+                    >
+                      {prioritizedUnits.map((u) => (
+                        <option key={u} value={u} className="bg-slate-900 text-white">
+                          {u}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteZone(selectedZone.id)}
+                    className="px-3 py-1.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-extrabold text-xs flex items-center gap-1 shadow transition"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    刪除此框線
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSelectedZoneId(null)}
+                    className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300"
+                    aria-label="取消選取框線"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Polygon Mode Big Action Buttons (Bottom Overlay) */}
             {toolMode === 'polygon' && (

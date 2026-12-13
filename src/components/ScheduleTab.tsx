@@ -107,10 +107,10 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           <div>
             <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
               <Ruler className="w-4 h-4 text-sky-400" />
-              門窗尺寸與規則字典
+              鋁門窗細項
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              修改寬高、工項分類或室內側開關，即時連動重算全案米數、才數與請款金額
+              修改門窗寬高、工項分類或室內側開關，即時連動重算全案米數、才數與請款金額
             </p>
           </div>
           <button
