@@ -5,8 +5,10 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  Grid2x2,
   Hand,
   Layers,
+  LayoutGrid,
   Maximize2,
   Minimize2,
   Minus,
@@ -14,7 +16,10 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Settings2,
+  Sparkles,
   Square,
+  Table2,
   Trash2,
   Undo2,
   X,
@@ -30,6 +35,7 @@ import {
   type FloorPlanData,
   type Point2D,
   type ScheduleEntry,
+  type WallSegment,
   type ZoneShape,
 } from '../types/project';
 import {
@@ -42,11 +48,16 @@ import {
   getPolygonCentroid,
   getUnitColor,
   isPointInPolygon,
+  isPublicUnit,
   rectToPolygon,
 } from '../utils/geometry';
+import { FloorMatrixTable } from './FloorMatrixTable';
 import { CATEGORY_BADGE_COLORS } from './ScheduleTab';
 
 type ToolMode = 'browse' | 'rect' | 'polygon';
+type DetailViewMode = 'matrix' | 'cards';
+
+const TAN_1_DEG = Math.tan(Math.PI / 180); // ~0.017455
 
 interface FloorPlanTabProps {
   floor: FloorPlanData;
@@ -55,6 +66,7 @@ interface FloorPlanTabProps {
   spaceBases: ComputedSpaceBases;
   onUpdateFloor: (updater: (prev: FloorPlanData) => FloorPlanData) => void;
   onAddUnit: (unitName: string) => void;
+  onUpdateUnitsList?: (nextUnits: string[]) => void;
   onChangeStdFloors?: (floors: number) => void;
   headerBadge?: string;
   onCloseModal?: () => void;
@@ -67,6 +79,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   spaceBases,
   onUpdateFloor,
   onAddUnit,
+  onUpdateUnitsList,
   onChangeStdFloors,
   headerBadge,
   onCloseModal,
@@ -75,7 +88,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [targetUnit, setTargetUnit] = useState<string>(unitsList[0] || 'A1');
   const [fullscreen, setFullscreen] = useState(false);
   const [showZones, setShowZones] = useState(true);
+  const [showAxisLines, setShowAxisLines] = useState(false);
   const [showDeletedBaths, setShowDeletedBaths] = useState(false);
+  const [detailViewMode, setDetailViewMode] = useState<DetailViewMode>('matrix');
+
+  // Unit manager modal & manually added units tracker
+  const [unitManagerOpen, setUnitManagerOpen] = useState(false);
+  const [batchUnitInput, setBatchUnitInput] = useState('');
+  const [manualUnits, setManualUnits] = useState<Set<string>>(() => new Set());
+  const [unitMgrFeedback, setUnitMgrFeedback] = useState<string | null>(null);
 
   // Add unit inline state
   const [addingUnit, setAddingUnit] = useState(false);
@@ -467,12 +488,175 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     }));
   };
 
+  // Classify walls into real architectural walls vs. long structural axis/border lines (>55% span & <1° tilt)
+  const { architecturalWalls, axisLines } = useMemo(() => {
+    const walls: WallSegment[] = [];
+    const axes: WallSegment[] = [];
+    const threshX = rawSpanX * 0.55;
+    const threshY = rawSpanY * 0.55;
+
+    for (const w of floor.walls) {
+      const dx = Math.abs(w.x2 - w.x1);
+      const dy = Math.abs(w.y2 - w.y1);
+      const len = Math.hypot(dx, dy);
+      const isAlmostHoriz = dx > 0 && dy / dx < TAN_1_DEG && len > threshX;
+      const isAlmostVert = dy > 0 && dx / dy < TAN_1_DEG && len > threshY;
+      if (isAlmostHoriz || isAlmostVert) {
+        axes.push(w);
+      } else {
+        walls.push(w);
+      }
+    }
+    return { architecturalWalls: walls, axisLines: axes };
+  }, [floor.walls, rawSpanX, rawSpanY]);
+
+  // Per-unit active marker & bathroom counts for smart prioritization & cleanup
+  const unitStats = useMemo(() => {
+    const stats: Record<string, { markers: number; baths: number }> = {};
+    for (const m of floor.markers) {
+      if (m.ignored) continue;
+      const u = getEffectiveMarkerUnit(m, floor.zones);
+      if (!stats[u]) stats[u] = { markers: 0, baths: 0 };
+      stats[u].markers += 1;
+    }
+    for (const b of floor.bathrooms) {
+      if (b.deleted) continue;
+      const u = getEffectiveBathroomUnit(b, floor.zones);
+      if (!stats[u]) stats[u] = { markers: 0, baths: 0 };
+      stats[u].baths += 1;
+    }
+    return stats;
+  }, [floor.markers, floor.bathrooms, floor.zones]);
+
+  // Prioritized units list: populated/manual residential units -> public -> remaining empty units
+  const { prioritizedUnits, activeResidentialUnits, removableEmptyUnits } = useMemo(() => {
+    const allSet = new Set<string>(unitsList);
+    for (const u of Object.keys(unitStats)) allSet.add(u);
+    for (const u of manualUnits) allSet.add(u);
+
+    const activeRes: string[] = [];
+    const pubUnits: string[] = [];
+    const emptyRes: string[] = [];
+
+    for (const u of allSet) {
+      if (isPublicUnit(u)) {
+        pubUnits.push(u);
+      } else {
+        const st = unitStats[u];
+        const hasEntities = (st?.markers ?? 0) > 0 || (st?.baths ?? 0) > 0;
+        if (hasEntities || manualUnits.has(u)) {
+          activeRes.push(u);
+        } else {
+          emptyRes.push(u);
+        }
+      }
+    }
+
+    const natSort = (a: string, b: string) =>
+      a.localeCompare(b, 'zh-Hant', { numeric: true });
+    activeRes.sort(natSort);
+    pubUnits.sort(natSort);
+    emptyRes.sort(natSort);
+
+    return {
+      prioritizedUnits: [...activeRes, ...pubUnits, ...emptyRes],
+      activeResidentialUnits: activeRes,
+      removableEmptyUnits: emptyRes,
+    };
+  }, [unitsList, unitStats, manualUnits]);
+
+  // Keep targetUnit valid and synced to first prioritized residential unit when floor/units change
+  useEffect(() => {
+    if (!prioritizedUnits.includes(targetUnit)) {
+      setTargetUnit(activeResidentialUnits[0] || prioritizedUnits[0] || 'A1');
+    }
+  }, [prioritizedUnits, activeResidentialUnits, targetUnit]);
+
+  const handleBatchAddUnits = (rawInput: string) => {
+    const tokens = rawInput
+      .split(/[,，、;\s]+/)
+      .map((t) => t.trim().toUpperCase())
+      .filter((t) => t.length > 0);
+    if (tokens.length === 0) return;
+
+    const nextManual = new Set(manualUnits);
+    const nextList = [...unitsList];
+    const added: string[] = [];
+
+    for (const token of tokens) {
+      nextManual.add(token);
+      if (!nextList.includes(token)) {
+        const pubIdx = nextList.findIndex((u) => isPublicUnit(u));
+        if (pubIdx >= 0) nextList.splice(pubIdx, 0, token);
+        else nextList.push(token);
+        added.push(token);
+      }
+    }
+
+    setManualUnits(nextManual);
+    if (onUpdateUnitsList) {
+      onUpdateUnitsList(nextList);
+    } else {
+      for (const a of added) onAddUnit(a);
+    }
+    setTargetUnit(tokens[0]);
+    setUnitMgrFeedback(
+      added.length > 0
+        ? `已加入戶別：${added.join('、')}`
+        : `戶別 ${tokens.join('、')} 已置頂為目標戶別`
+    );
+  };
+
+  const handleCleanEmptyUnits = () => {
+    if (removableEmptyUnits.length === 0) {
+      setUnitMgrFeedback('目前沒有需要清理的空／非住宅異常戶別');
+      return;
+    }
+    const removeSet = new Set(removableEmptyUnits);
+    const cleaned = unitsList.filter((u) => !removeSet.has(u));
+    if (onUpdateUnitsList) {
+      onUpdateUnitsList(cleaned);
+    }
+    setUnitMgrFeedback(`🧹 已清除 ${removableEmptyUnits.length} 個無門窗／異常編號`);
+  };
+
+  const handleDeleteSingleUnit = (unitToDelete: string) => {
+    if (isPublicUnit(unitToDelete)) return;
+    const nextManual = new Set(manualUnits);
+    nextManual.delete(unitToDelete);
+    setManualUnits(nextManual);
+
+    const publicFallback =
+      prioritizedUnits.find((u) => isPublicUnit(u)) || '公設/梯廳';
+
+    // Reassign any markers/bathrooms/zones referencing this removed unit so it disappears cleanly
+    onUpdateFloor((prev) => ({
+      ...prev,
+      markers: prev.markers.map((m) => {
+        const eff = getEffectiveMarkerUnit(m, prev.zones);
+        return eff === unitToDelete || m.unit === unitToDelete || m.override_unit === unitToDelete
+          ? { ...m, unit: publicFallback, override_unit: publicFallback }
+          : m;
+      }),
+      bathrooms: prev.bathrooms.map((b) => {
+        const eff = getEffectiveBathroomUnit(b, prev.zones);
+        return eff === unitToDelete || b.unit === unitToDelete || b.override_unit === unitToDelete
+          ? { ...b, unit: publicFallback, override_unit: publicFallback }
+          : b;
+      }),
+      zones: prev.zones.filter((z) => z.unit !== unitToDelete),
+    }));
+
+    if (onUpdateUnitsList) {
+      onUpdateUnitsList(unitsList.filter((u) => u !== unitToDelete));
+    }
+    setUnitMgrFeedback(`已移除戶別「${unitToDelete}」`);
+  };
+
   const handleAddUnitSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = newUnitName.trim().toUpperCase();
-    if (!cleaned) return;
-    onAddUnit(cleaned);
-    setTargetUnit(cleaned);
+    if (!newUnitName.trim()) return;
+    handleBatchAddUnits(newUnitName);
     setNewUnitName('');
     setAddingUnit(false);
   };
@@ -585,25 +769,35 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   {showDeletedBaths ? '隱藏已刪浴廁' : `顯示已刪 (${deletedBathsCount})`}
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => {
+                  setUnitMgrFeedback(null);
+                  setUnitManagerOpen(true);
+                }}
+                className="shrink-0 ml-auto inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
+              >
+                <Settings2 className="w-3 h-3" />
+                管理戶別
+                {removableEmptyUnits.length > 0 && (
+                  <span className="px-1 rounded bg-amber-500/20 text-amber-300 text-[10px]">
+                    可清{removableEmptyUnits.length}
+                  </span>
+                )}
+              </button>
             </div>
           )}
         </div>
       )}
 
-      {/* Main Split Container (Stacked on Mobile, Adaptive 2-Col on Large Screens when not fullscreen) */}
-      <div
-        className={
-          fullscreen
-            ? 'flex-1 flex flex-col min-h-0 gap-2'
-            : 'grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start'
-        }
-      >
-        {/* LEFT / TOP: 2D Interactive Canvas Column */}
+      {/* Main Container: Full-width 2D Map on Top + Full-width Matrix/Cards Panel Below */}
+      <div className={fullscreen ? 'flex-1 flex flex-col min-h-0 gap-2' : 'space-y-3.5'}>
+        {/* TOP: 2D Interactive Canvas Column */}
         <div
           className={
             fullscreen
               ? 'flex-1 flex flex-col min-h-0 min-w-0 gap-2'
-              : 'lg:col-span-8 flex flex-col min-w-0 gap-2.5'
+              : 'flex flex-col min-w-0 gap-2.5'
           }
         >
           {/* Mode Switcher Capsule Bar */}
@@ -661,7 +855,24 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setShowAxisLines((v) => !v)}
+                className={`px-2 py-2 rounded-xl border text-xs flex items-center gap-1 transition ${
+                  showAxisLines
+                    ? 'bg-slate-800 border-amber-500/50 text-amber-300'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+                title="切換顯示貫穿結構軸線／圖框長線"
+              >
+                <Grid2x2 className="w-3.5 h-3.5" />
+                <span>顯示軸線</span>
+                {axisLines.length > 0 && (
+                  <span className="text-[10px] opacity-75 font-mono">({axisLines.length})</span>
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={() => setShowZones((v) => !v)}
@@ -729,9 +940,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                {unitsList.map((u) => {
+                {prioritizedUnits.map((u) => {
                   const active = targetUnit === u;
                   const col = getUnitColor(u);
+                  const st = unitStats[u];
+                  const isEmptyNonManual =
+                    !isPublicUnit(u) &&
+                    !manualUnits.has(u) &&
+                    (st?.markers ?? 0) === 0 &&
+                    (st?.baths ?? 0) === 0;
                   return (
                     <button
                       key={u}
@@ -740,7 +957,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       className={`shrink-0 px-3 py-1.5 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 ${
                         active
                           ? 'bg-slate-100 text-slate-950 border-white shadow'
-                          : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+                          : isEmptyNonManual
+                            ? 'bg-slate-950/50 text-slate-500 border-slate-800/70'
+                            : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
                       }`}
                     >
                       <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: col }} />
@@ -756,7 +975,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     className="shrink-0 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/35 flex items-center gap-1"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    新增戶別
+                    新增
                   </button>
                 ) : (
                   <form onSubmit={handleAddUnitSubmit} className="shrink-0 flex items-center gap-1">
@@ -764,8 +983,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       autoFocus
                       value={newUnitName}
                       onChange={(e) => setNewUnitName(e.target.value)}
-                      placeholder="如 A8"
-                      className="w-20 rounded-lg bg-slate-950 border border-sky-400 px-2 py-1 text-xs text-white focus:outline-none"
+                      placeholder="如 A1, A2"
+                      className="w-24 rounded-lg bg-slate-950 border border-sky-400 px-2 py-1 text-xs text-white focus:outline-none"
                     />
                     <button
                       type="submit"
@@ -782,6 +1001,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     </button>
                   </form>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnitMgrFeedback(null);
+                    setUnitManagerOpen(true);
+                  }}
+                  className="shrink-0 ml-auto px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 flex items-center gap-1"
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                  管理戶別
+                </button>
               </div>
             </div>
           )}
@@ -863,18 +1094,36 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   );
                 })}
 
-              {/* Architectural Walls */}
-              {floor.walls.map((w, idx) => {
+              {/* Optional Structural Axis / Border Lines (Hidden by default) */}
+              {showAxisLines &&
+                axisLines.map((w, idx) => (
+                  <line
+                    key={`ax_${idx}`}
+                    x1={w.x1}
+                    y1={toSvgY(w.y1)}
+                    x2={w.x2}
+                    y2={toSvgY(w.y2)}
+                    stroke="#64748b"
+                    strokeOpacity={0.42}
+                    strokeWidth={1}
+                    vectorEffect="non-scaling-stroke"
+                    strokeDasharray="4 4"
+                    className="pointer-events-none"
+                  />
+                ))}
+
+              {/* Architectural Walls (Razor-sharp hairline non-scaling-stroke) */}
+              {architecturalWalls.map((w, idx) => {
                 const stroke =
                   w.layer === 'balcony'
-                    ? '#475569'
+                    ? '#64748b'
                     : w.layer === 'core'
                       ? '#38bdf8'
                       : w.layer === 'partition'
-                        ? '#64748b'
-                        : '#e2e8f0';
-                const sw =
-                  (w.layer === 'wall' ? 2.4 : w.layer === 'core' ? 2.0 : 1.3) * unitScale;
+                        ? '#94a3b8'
+                        : '#cbd5e1';
+                const opacity =
+                  w.layer === 'balcony' || w.layer === 'partition' ? 0.65 : 0.85;
                 return (
                   <line
                     key={idx}
@@ -883,11 +1132,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     x2={w.x2}
                     y2={toSvgY(w.y2)}
                     stroke={stroke}
-                    strokeWidth={sw}
+                    strokeOpacity={opacity}
+                    strokeWidth={1}
+                    vectorEffect="non-scaling-stroke"
                     strokeLinecap="round"
-                    strokeDasharray={
-                      w.layer === 'balcony' ? `${6 * unitScale} ${5 * unitScale}` : undefined
-                    }
+                    strokeDasharray={w.layer === 'balcony' ? '4 4' : undefined}
                     className="pointer-events-none"
                   />
                 );
@@ -1155,94 +1404,280 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           </div>
         </div>
 
-        {/* RIGHT / BOTTOM: Door & Window Summary Cards (Hidden in fullscreen mode) */}
+        {/* BOTTOM: Full-width Door & Window Summary (Matrix Table Default / Cards Toggle) */}
         {!fullscreen && (
-          <div className="lg:col-span-4 min-w-0 rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3 lg:max-h-[620px] flex flex-col">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-slate-100">本層門窗彙總明細</h3>
-              {highlightedCode && (
-                <button
-                  type="button"
-                  onClick={() => setHighlightedCode(null)}
-                  className="text-[11px] text-sky-400 hover:underline"
-                >
-                  取消高亮 ({highlightedCode})
-                </button>
-              )}
-            </div>
-
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={summarySearch}
-                onChange={(e) => setSummarySearch(e.target.value)}
-                placeholder="依編號篩選並點擊高亮圖面..."
-                className="w-full rounded-xl bg-slate-950 border border-slate-800 pl-8 pr-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
-              />
-            </div>
-
-            <div className="space-y-2 overflow-y-auto pr-0.5 flex-1">
-              {summaryCards.map((card) => {
-                const isHl = highlightedCode === card.code;
-                return (
+          <div className="min-w-0 rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5">
+                <h3 className="text-sm font-bold text-slate-100">本層門窗彙總明細</h3>
+                {highlightedCode && (
                   <button
-                    key={card.code}
                     type="button"
-                    onClick={() =>
-                      setHighlightedCode((prev) => (prev === card.code ? null : card.code))
-                    }
-                    className={`w-full text-left rounded-xl p-3 border transition ${
-                      isHl
-                        ? 'bg-sky-500/15 border-sky-400 shadow-md shadow-sky-950/40'
-                        : 'bg-slate-950/70 border-slate-800/90 hover:border-slate-700'
+                    onClick={() => setHighlightedCode(null)}
+                    className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/40 font-semibold"
+                  >
+                    取消高亮 ({highlightedCode}) ×
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                {/* Search Input */}
+                <div className="relative flex-1 sm:w-56">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={summarySearch}
+                    onChange={(e) => setSummarySearch(e.target.value)}
+                    placeholder="搜尋編號、分類或戶別..."
+                    className="w-full rounded-xl bg-slate-950 border border-slate-800 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                  />
+                </div>
+
+                {/* View Mode Toggle: Matrix (Default) / Cards */}
+                <div className="inline-flex shrink-0 p-0.5 rounded-xl bg-slate-950 border border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setDetailViewMode('matrix')}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition ${
+                      detailViewMode === 'matrix'
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-sm font-extrabold text-white">
-                          {card.code}
-                        </span>
-                        <span
-                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
-                            CATEGORY_BADGE_COLORS[card.category]
-                          }`}
-                        >
-                          {card.category}
+                    <Table2 className="w-3.5 h-3.5" />
+                    矩陣總表
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDetailViewMode('cards')}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition ${
+                      detailViewMode === 'cards'
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    卡片
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {detailViewMode === 'matrix' ? (
+              <FloorMatrixTable
+                floor={floor}
+                residentialUnits={activeResidentialUnits}
+                allUnitsList={prioritizedUnits}
+                scheduleDict={scheduleDict}
+                searchQuery={summarySearch}
+                highlightedCode={highlightedCode}
+                onHighlightCode={setHighlightedCode}
+                onUpdateMarker={updateMarker}
+              />
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {summaryCards.map((card) => {
+                  const isHl = highlightedCode === card.code;
+                  return (
+                    <button
+                      key={card.code}
+                      type="button"
+                      onClick={() =>
+                        setHighlightedCode((prev) => (prev === card.code ? null : card.code))
+                      }
+                      className={`w-full text-left rounded-xl p-3 border transition ${
+                        isHl
+                          ? 'bg-sky-500/15 border-sky-400 shadow-md shadow-sky-950/40'
+                          : 'bg-slate-950/70 border-slate-800/90 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-sm font-extrabold text-white">
+                            {card.code}
+                          </span>
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                              CATEGORY_BADGE_COLORS[card.category]
+                            }`}
+                          >
+                            {card.category}
+                          </span>
+                        </div>
+                        <span className="text-xs font-bold text-sky-300">
+                          {card.count} 樘
+                          {card.ignoredCount > 0 && (
+                            <span className="text-slate-500 ml-1">(-{card.ignoredCount})</span>
+                          )}
                         </span>
                       </div>
-                      <span className="text-xs font-bold text-sky-300">
-                        {card.count} 樘
-                        {card.ignoredCount > 0 && (
-                          <span className="text-slate-500 ml-1">(-{card.ignoredCount})</span>
-                        )}
-                      </span>
-                    </div>
 
-                    <div className="text-[11px] text-slate-400 mt-1">
-                      {card.width.toFixed(2)} × {card.height.toFixed(2)}m · 單樘周長{' '}
-                      {card.singlePerimM}M
-                    </div>
+                      <div className="text-[11px] text-slate-400 mt-1">
+                        {card.width.toFixed(2)} × {card.height.toFixed(2)}m · 單樘周長{' '}
+                        {card.singlePerimM}M
+                      </div>
 
-                    <div className="flex flex-wrap gap-1 mt-2">
-                      {Object.entries(card.units)
-                        .sort(([a], [b]) => a.localeCompare(b, 'zh-Hant'))
-                        .map(([u, cnt]) => (
-                          <span
-                            key={u}
-                            className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono"
-                          >
-                            {u}:{cnt}
-                          </span>
-                        ))}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+                      <div className="flex flex-wrap gap-1 mt-2">
+                        {Object.entries(card.units)
+                          .sort(([a], [b]) => a.localeCompare(b, 'zh-Hant', { numeric: true }))
+                          .map(([u, cnt]) => (
+                            <span
+                              key={u}
+                              className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono"
+                            >
+                              {u}:{cnt}
+                            </span>
+                          ))}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>
+
+      {/* Unit Management Modal (Batch Add + One-Click Clean Structural Tags + Per-Unit Delete) */}
+      {unitManagerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setUnitManagerOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl max-h-[88vh] flex flex-col overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Settings2 className="w-4 h-4 text-amber-400" />
+                  管理戶別清單
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  快速補齊缺少戶別（如 A1, A2），並一鍵清除誤判之大梁／柱編號（如 B1~B18、C3）
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUnitManagerOpen(false)}
+                className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto flex-1">
+              {/* Batch Add Form */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleBatchAddUnits(batchUnitInput);
+                  setBatchUnitInput('');
+                }}
+                className="space-y-2"
+              >
+                <label className="text-xs font-bold text-slate-300">
+                  快速新增戶別（支援逗號或空白一次新增多個）
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    value={batchUnitInput}
+                    onChange={(e) => setBatchUnitInput(e.target.value)}
+                    placeholder="例如：A1, A2, A4"
+                    className="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-600 focus:border-sky-400 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs shrink-0 flex items-center gap-1"
+                  >
+                    <Plus className="w-4 h-4" />
+                    加入
+                  </button>
+                </div>
+              </form>
+
+              {/* One-Click Clean Non-Residential / Empty Units */}
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 p-3.5 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="text-xs text-amber-200/90">
+                  <div className="font-bold">自動偵測到 {removableEmptyUnits.length} 個無門窗空標籤</div>
+                  <div className="text-[11px] text-amber-200/70 mt-0.5">
+                    {removableEmptyUnits.length > 0
+                      ? removableEmptyUnits.slice(0, 10).join('、') +
+                        (removableEmptyUnits.length > 10 ? ' 等...' : '')
+                      : '目前戶別清單已非常乾淨'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={removableEmptyUnits.length === 0}
+                  onClick={handleCleanEmptyUnits}
+                  className="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-extrabold text-xs flex items-center gap-1.5 transition"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  🧹 清除非住宅／空戶別
+                </button>
+              </div>
+
+              {unitMgrFeedback && (
+                <div className="rounded-xl bg-emerald-500/15 border border-emerald-500/35 px-3.5 py-2 text-xs text-emerald-200 font-semibold">
+                  {unitMgrFeedback}
+                </div>
+              )}
+
+              {/* Current Units Chips with Individual Delete */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold text-slate-300">
+                  目前戶別列表（共 {prioritizedUnits.length} 個，依住宅使用量排序）
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {prioritizedUnits.map((u) => {
+                    const st = unitStats[u] || { markers: 0, baths: 0 };
+                    const isPub = isPublicUnit(u);
+                    return (
+                      <div
+                        key={u}
+                        className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs"
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ backgroundColor: getUnitColor(u) }}
+                        />
+                        <span className="font-mono font-bold text-slate-100">{u}</span>
+                        <span className="text-[10px] text-slate-500">
+                          {st.markers}門/{st.baths}浴
+                        </span>
+                        {!isPub && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSingleUnit(u)}
+                            className="p-0.5 rounded-md text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition"
+                            aria-label={`刪除戶別 ${u}`}
+                            title={`刪除 ${u}`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-800 bg-slate-950/90 flex justify-end safe-bottom">
+              <button
+                type="button"
+                onClick={() => setUnitManagerOpen(false)}
+                className="px-6 py-2.5 rounded-xl bg-sky-500 text-slate-950 font-extrabold text-xs"
+              >
+                完成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Quick-Edit Bottom Drawer for Selected Door/Window Marker */}
       {selectedMarker && (
@@ -1287,7 +1722,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-slate-300">所屬戶別（點一下立即改戶）</label>
                     <div className="flex flex-wrap gap-1.5">
-                      {unitsList.map((u) => {
+                      {prioritizedUnits.map((u) => {
                         const active = effUnit === u;
                         return (
                           <button
@@ -1422,7 +1857,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-slate-300">所屬戶別</label>
               <div className="flex flex-wrap gap-1.5">
-                {unitsList.map((u) => {
+                {prioritizedUnits.map((u) => {
                   const eff = getEffectiveBathroomUnit(selectedBath, floor.zones);
                   const active = eff === u;
                   return (

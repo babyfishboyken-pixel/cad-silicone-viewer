@@ -336,11 +336,18 @@ export function App() {
     }));
   };
 
+  const handleUpdateUnitsList = (nextUnits: string[]) => {
+    mutateWorkspace((prev) => ({
+      ...prev,
+      units_list: nextUnits,
+    }));
+  };
+
   const handleAddUnit = (unitName: string) => {
     mutateWorkspace((prev) => {
       if (prev.units_list.includes(unitName)) return prev;
       const next = [...prev.units_list];
-      const pubIdx = next.indexOf('公設');
+      const pubIdx = next.findIndex((u) => u.includes('公設'));
       if (pubIdx >= 0) next.splice(pubIdx, 0, unitName);
       else next.push(unitName);
       return { ...prev, units_list: next };
@@ -710,6 +717,7 @@ export function App() {
             spaceBases={computed.space_bases}
             onUpdateFloor={handleUpdateStandardFloor}
             onAddUnit={handleAddUnit}
+            onUpdateUnitsList={handleUpdateUnitsList}
             onChangeStdFloors={(n) =>
               handleUpdateStandardFloor((prev) => ({ ...prev, multiplier: n }))
             }
@@ -806,6 +814,7 @@ export function App() {
                 handleUpdateNonStandardFloor(inspectedFloor.id, updater)
               }
               onAddUnit={handleAddUnit}
+              onUpdateUnitsList={handleUpdateUnitsList}
               headerBadge={`非標準層 ×${inspectedFloor.multiplier}`}
               onCloseModal={() => setInspectFloorId(null)}
             />
