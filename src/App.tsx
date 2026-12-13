@@ -7,9 +7,7 @@ import {
   Calculator,
   CheckCircle2,
   CloudOff,
-  CloudUpload,
   Download,
-  Loader2,
   Lock,
   Map as MapIcon,
   RefreshCw,
@@ -31,12 +29,9 @@ import {
   fetchCloudTemplates,
   fetchProjectList,
   fetchProjectState,
-  getCloudJobStatus,
   loadCachedCustomBlocks,
   loadCachedTemplates,
-  loadSavedQueueJob,
   pingGas,
-  saveActiveQueueJob,
   saveCachedCustomBlocks,
   saveCachedTemplates,
   saveCloudTemplates,
@@ -44,12 +39,10 @@ import {
   saveGasConfig,
   saveProjectToCloud,
   updateItemStatusInCloud,
-  type ActiveQueueJob,
 } from './services/gasApi';
 import {
-  checkLocalEngineHealth,
-  detectMobileOrTablet,
-  type LocalEngineStatus,
+  probeEngineOnce,
+  type EngineConnectionInfo,
 } from './services/localEngineApi';
 import type {
   BillingItemConfig,
@@ -85,7 +78,7 @@ interface ToastMessage {
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('billing');
-  const [gasConfig, setGasConfig] = useState<GasConfig>({ url: '', secret: '' });
+  const [gasConfig, setGasConfig] = useState<GasConfig>({ url: '', secret: '', engineUrl: '' });
   const [isDemoMode, setIsDemoMode] = useState(true);
 
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
@@ -101,10 +94,13 @@ export function App() {
     pendingState: WorkspaceState;
   } | null>(null);
 
-  // Active cloud queue job (persisted in localStorage)
-  const [activeQueueJob, setActiveQueueJob] = useState<ActiveQueueJob | null>(() =>
-    loadSavedQueueJob()
-  );
+  // Single-shot zero-polling engine connection status (🟢 online / 🟠 offline)
+  const [engineInfo, setEngineInfo] = useState<EngineConnectionInfo>({
+    state: 'checking',
+    activeUrl: null,
+    channel: null,
+  });
+  const [offlineTipOpen, setOfflineTipOpen] = useState(false);
 
   const [templates, setTemplates] = useState<BuilderTemplate[]>(
     () => loadCachedTemplates() ?? DEFAULT_TEMPLATES
@@ -116,9 +112,6 @@ export function App() {
   // UI states
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dwgImportOpen, setDwgImportOpen] = useState(false);
-  const [engineStatus, setEngineStatus] = useState<LocalEngineStatus>(() =>
-    detectMobileOrTablet() ? 'mobile_locked' : 'checking'
-  );
   const [inspectFloorId, setInspectFloorId] = useState<string | null>(null);
   const [loadingProject, setLoadingProject] = useState(false);
   const [savingCloud, setSavingCloud] = useState(false);
@@ -175,14 +168,46 @@ export function App() {
     [showToast]
   );
 
-  // Connect to GAS (ping -> list -> get -> get_templates)
+  // Single-shot zero-polling engine probe (runs ONLY on load, after saving settings, or manual tap)
+  const runSingleEngineProbe = useCallback(
+    async (remoteEngineUrl?: string, showResultToast = false) => {
+      setEngineInfo((prev) => ({ ...prev, state: 'checking' }));
+      const info = await probeEngineOnce(remoteEngineUrl);
+      setEngineInfo(info);
+      if (info.state === 'online') {
+        setOfflineTipOpen(false);
+        if (showResultToast) {
+          showToast(
+            'success',
+            info.channel === 'remote'
+              ? '🟢 已透過遠端通道連線電腦 ODA 引擎，可直傳 DWG'
+              : '🟢 已連線本機 ODA 引擎，可直傳 DWG'
+          );
+        }
+      } else if (showResultToast) {
+        showToast('info', '🟠 家裡電腦目前離線或未啟動引擎，請確認電腦開機連線後再試');
+      }
+      return info;
+    },
+    [showToast]
+  );
+
+  // Connect to GAS (ping -> list -> get -> get_templates) + single-shot engine probe
   const connectToGas = useCallback(
     async (cfg: GasConfig, preferredProjectName?: string) => {
       setLoadingProject(true);
       try {
-        await pingGas(cfg);
         saveGasConfig(cfg);
         setGasConfig(cfg);
+
+        // Always perform single-shot engine check when settings are saved
+        void runSingleEngineProbe(cfg.engineUrl, false);
+
+        if (!cfg.url.trim()) {
+          return;
+        }
+
+        await pingGas(cfg);
         const list = await fetchProjectList(cfg);
         setProjects(list);
 
@@ -209,41 +234,10 @@ export function App() {
         setLoadingProject(false);
       }
     },
-    [showToast, syncTemplatesFromCloud]
+    [showToast, syncTemplatesFromCloud, runSingleEngineProbe]
   );
 
-  // Local ODA engine heartbeat (strictly desktop-only; mobile/tablet NEVER sends 127.0.0.1 requests)
-  const probeLocalEngine = useCallback(async (showResultToast = false) => {
-    if (detectMobileOrTablet()) {
-      setEngineStatus('mobile_locked');
-      return;
-    }
-    setEngineStatus('checking');
-    const health = await checkLocalEngineHealth(1500);
-    if (!health) {
-      setEngineStatus('offline');
-      if (showResultToast) {
-        showToast(
-          'info',
-          '⚪ 未偵測到本機引擎：請確認電腦已執行 start_engine_silent.vbs，並在 Chrome 提示存取本機網路時點選「允許」'
-        );
-      }
-      return;
-    }
-    if (health.oda_ready) {
-      setEngineStatus('ready');
-      if (showResultToast) {
-        showToast('success', '🟢 本機 ODA 引擎已連線，已解鎖電腦端匯入 DWG 功能');
-      }
-    } else {
-      setEngineStatus('oda_missing');
-      if (showResultToast) {
-        showToast('error', '本機引擎已啟動，但 ODA File Converter 路徑尚未就緒');
-      }
-    }
-  }, [showToast]);
-
-  // Startup: absorb ?url=&secret=, auto-connect GAS if configured, and probe local engine on desktop only
+  // Startup (once): absorb ?url=&secret=&engine=, connect GAS if configured, and single-shot engine check
   useEffect(() => {
     const { bound, config } = absorbUrlCredentials();
     setGasConfig(config);
@@ -258,120 +252,49 @@ export function App() {
           `雲端連線失敗（已切回 Demo 模式）：${err instanceof Error ? err.message : '未知錯誤'}`
         );
       });
-    }
-    if (!detectMobileOrTablet()) {
-      void probeLocalEngine(false);
     } else {
-      setEngineStatus('mobile_locked');
+      void runSingleEngineProbe(config.engineUrl, false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Background 5-second polling for active cloud queue job
-  useEffect(() => {
-    if (
-      !activeQueueJob ||
-      !gasConfig.url ||
-      (activeQueueJob.status !== 'pending' && activeQueueJob.status !== 'processing')
-    ) {
-      return;
+  const isEngineOnline = engineInfo.state === 'online' && Boolean(engineInfo.activeUrl);
+
+  const handleEngineLightClick = () => {
+    if (isEngineOnline) {
+      void runSingleEngineProbe(gasConfig.engineUrl, true);
+    } else {
+      setOfflineTipOpen((prev) => !prev);
     }
-
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const job = await getCloudJobStatus(gasConfig, activeQueueJob.job_id);
-        if (cancelled) return;
-        setActiveQueueJob(job);
-        saveActiveQueueJob(job);
-
-        if (job.status === 'done') {
-          showToast('success', `✅ 雲端轉檔完成，正在載入案場「${job.project_name}」...`);
-          try {
-            const list = await fetchProjectList(gasConfig);
-            if (cancelled) return;
-            setProjects(list);
-            const { workspace: ws, serverUpdatedAt } = await fetchProjectState(
-              gasConfig,
-              job.project_name
-            );
-            if (cancelled) return;
-            const listMeta = list.find((p) => p.project_name === job.project_name);
-            setWorkspace(ws);
-            setLastSyncedUpdatedAt(serverUpdatedAt || listMeta?.updated_at || '');
-            setIsDemoMode(false);
-            setHasUnsavedChanges(false);
-            setActiveTab('map');
-            showToast('success', `🎉 已自動載入剛算好的新案場「${ws.project_name}」`);
-          } catch (loadErr) {
-            showToast(
-              'error',
-              `轉檔完成但載入失敗：${loadErr instanceof Error ? loadErr.message : ''}`
-            );
-          }
-        } else if (job.status === 'failed') {
-          showToast('error', `❌ 雲端轉檔失敗：${job.message || '請檢查原檔格式'}`);
-        }
-      } catch {
-        // Keep polling silently on transient mobile network hiccups
-      }
-    };
-
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 5000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [activeQueueJob, gasConfig, showToast]);
-
-  const hasCloudBound = Boolean(gasConfig.url.trim());
-  const dwgImportMode: 'local' | 'cloud_queue' =
-    engineStatus === 'ready' ? 'local' : 'cloud_queue';
-  const canOpenDwgImport = engineStatus === 'ready' || hasCloudBound;
+  };
 
   const handleDwgImportClick = () => {
-    if (engineStatus === 'ready') {
+    if (isEngineOnline) {
+      setOfflineTipOpen(false);
       setDwgImportOpen(true);
       return;
     }
-    if (hasCloudBound) {
-      setDwgImportOpen(true);
-      return;
-    }
-    showToast(
-      'info',
-      engineStatus === 'mobile_locked'
-        ? '🔒 請先點右上角 ⚙️ 綁定 GAS 雲端設定，即可使用「☁️ 雲端排隊轉檔」'
-        : '🔒 請先點 ⚙️ 綁定 GAS 雲端（使用雲端排隊），或啟動本機 start_engine_silent.vbs'
-    );
+    setOfflineTipOpen(true);
   };
 
   const handleDwgParsedSuccess = (payload: Record<string, unknown>, fallbackName: string) => {
     try {
       const ws = adaptCloudPayloadToWorkspace(payload, fallbackName);
       setWorkspace(ws);
-      setLastSyncedUpdatedAt(''); // brand new local parse, no prior cloud version yet
+      setLastSyncedUpdatedAt('');
       setIsDemoMode(false);
       setHasUnsavedChanges(true);
       setActiveTab('map');
       showToast(
         'success',
-        `✅ 已完成本機 DWG 解析並載入「${ws.project_name}」！微調分戶後請按「💾 儲存至雲端」交棒給手機`
+        `✅ 已解析並載入「${ws.project_name}」！微調分戶後請按「💾 儲存至雲端」同步試算表`
       );
     } catch (err) {
       showToast(
         'error',
-        err instanceof Error ? err.message : '載入本機解析結果失敗'
+        err instanceof Error ? err.message : '載入解析結果失敗'
       );
     }
-  };
-
-  const handleCloudJobEnqueued = (job: ActiveQueueJob) => {
-    setActiveQueueJob(job);
-    saveActiveQueueJob(job);
-    showToast('success', `☁️ 已送入雲端轉檔佇列（${job.project_name}），每 5 秒自動追蹤進度`);
   };
 
   const handleSelectProject = async (projectName: string) => {
@@ -842,46 +765,62 @@ export function App() {
 
           {/* Right: Compact Action Buttons */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Import DWG Button (Desktop Local Direct / Cloud Queue / Locked if no GAS) */}
+            {/* Compact Status Light Pill (Visible on ALL viewports: 🟢 Online / 🟠 Offline) */}
+            <button
+              type="button"
+              onClick={handleEngineLightClick}
+              aria-label={isEngineOnline ? '電腦在線・可傳圖' : '電腦離線・暫停上傳'}
+              title={
+                isEngineOnline
+                  ? `🟢 電腦在線（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}），點擊重新偵測`
+                  : '🟠 電腦離線・暫停上傳（點擊查看說明與重測）'
+              }
+              className={`px-2 sm:px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 transition ${
+                isEngineOnline
+                  ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 hover:bg-emerald-500/25'
+                  : 'bg-amber-500/15 border-amber-500/45 text-amber-300 hover:bg-amber-500/25'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  engineInfo.state === 'checking'
+                    ? 'bg-sky-400 animate-ping'
+                    : isEngineOnline
+                      ? 'bg-emerald-400'
+                      : 'bg-amber-400'
+                }`}
+              />
+              <span className="hidden lg:inline">
+                {engineInfo.state === 'checking'
+                  ? '偵測中...'
+                  : isEngineOnline
+                    ? '電腦在線・可傳圖'
+                    : '電腦離線・暫停上傳'}
+              </span>
+            </button>
+
+            {/* Import DWG Button (Unlocked blue when 🟢 online; Locked gray when 🟠 offline) */}
             <button
               type="button"
               onClick={handleDwgImportClick}
-              aria-label={
-                engineStatus === 'ready'
-                  ? '匯入 DWG'
-                  : hasCloudBound
-                    ? '雲端排隊轉檔'
-                    : '匯入 DWG（未綁定雲端）'
-              }
+              aria-label={isEngineOnline ? '匯入 DWG' : '匯入 DWG（電腦離線鎖定）'}
               className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
-                engineStatus === 'ready'
+                isEngineOnline
                   ? 'bg-sky-500 hover:bg-sky-400 text-slate-950 border-sky-300 shadow-md shadow-sky-950/50'
-                  : canOpenDwgImport
-                    ? 'bg-violet-500/20 hover:bg-violet-500/30 text-violet-200 border-violet-500/50'
-                    : 'bg-slate-900/70 text-slate-500 border-slate-800 hover:text-slate-300'
+                  : 'bg-slate-900/70 text-slate-500 border-slate-800 hover:text-slate-300'
               }`}
               title={
-                engineStatus === 'ready'
-                  ? '透過本機 ODA 引擎極速匯入 DWG / DXF'
-                  : hasCloudBound
-                    ? '☁️ 雲端排隊轉檔（上傳後由電腦自動接單 ODA 轉檔）'
-                    : '請先於設定綁定 GAS 雲端或啟動本機引擎'
+                isEngineOnline
+                  ? '直傳電腦 ODA 引擎匯入 DWG / DXF'
+                  : '家裡電腦目前離線或未啟動引擎'
               }
             >
-              {engineStatus === 'ready' ? (
+              {isEngineOnline ? (
                 <Upload className="w-4 h-4" />
-              ) : canOpenDwgImport ? (
-                <CloudUpload className="w-4 h-4" />
               ) : (
                 <Lock className="w-3.5 h-3.5" />
               )}
-              <span className="hidden sm:inline">
-                {engineStatus === 'ready'
-                  ? '匯入 DWG'
-                  : canOpenDwgImport
-                    ? '雲端排隊轉檔'
-                    : '匯入 DWG'}
-              </span>
+              <span className="hidden sm:inline">匯入 DWG</span>
             </button>
             <button
               type="button"
@@ -966,34 +905,6 @@ export function App() {
             })}
 
             <div className="ml-auto flex items-center gap-3 text-xs text-slate-400">
-              {/* Desktop-only Local ODA Engine Status Capsule */}
-              {engineStatus !== 'mobile_locked' && (
-                <div className="inline-flex shrink-0 items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold bg-slate-900/90 border-slate-800">
-                  {engineStatus === 'ready' ? (
-                    <span className="text-emerald-300 flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                      🟢 本機 ODA 引擎已連線
-                    </span>
-                  ) : engineStatus === 'checking' ? (
-                    <span className="text-slate-400">偵測本機引擎中...</span>
-                  ) : (
-                    <>
-                      <span className="text-slate-400 flex items-center gap-1">
-                        ⚪ {engineStatus === 'oda_missing' ? '本機 ODA 未就緒' : '本機引擎離線'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void probeLocalEngine(true)}
-                        className="ml-0.5 px-1.5 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-sky-300 text-[10px] font-bold transition"
-                        title="重新偵測本機 ODA 引擎"
-                      >
-                        重測
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
-
               <span>
                 本包未稅{' '}
                 <strong className="font-mono text-emerald-300 text-sm">
@@ -1005,55 +916,47 @@ export function App() {
         </div>
       </header>
 
-      {/* Non-Blocking Cloud Queue DWG Job Progress Banner */}
-      {activeQueueJob && (
-        <div className="bg-slate-900/95 border-b border-slate-800">
-          <div className="max-w-7xl mx-auto px-3 sm:px-4 py-2 flex items-center justify-between gap-2.5 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
-              {activeQueueJob.status === 'pending' && (
-                <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/40 text-sky-300 font-bold">
-                  ⏳ 已排入雲端佇列，等待電腦接單
-                </span>
-              )}
-              {activeQueueJob.status === 'processing' && (
-                <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/45 text-amber-200 font-bold">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ⚙️ 電腦 ODA 轉檔中
-                </span>
-              )}
-              {activeQueueJob.status === 'done' && (
-                <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/45 text-emerald-300 font-bold">
-                  ✅ 轉檔完成
-                </span>
-              )}
-              {activeQueueJob.status === 'failed' && (
-                <span className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-rose-500/20 border border-rose-500/45 text-rose-300 font-bold">
-                  ❌ 轉檔失敗
-                </span>
-              )}
-
-              <span className="font-bold text-slate-100 truncate">
-                {activeQueueJob.project_name}
+      {/* Lightweight Offline Engine Banner (Opened on tap of 🟠 light or locked DWG button) */}
+      {offlineTipOpen && !isEngineOnline && (
+        <div className="bg-amber-950/50 border-b border-amber-500/40">
+          <div className="max-w-7xl mx-auto px-3 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-amber-100">
+              <span className="shrink-0">🟠</span>
+              <span>
+                家裡電腦目前離線或未啟動引擎，請確認電腦開機連線後再試。
               </span>
-              {activeQueueJob.message && (
-                <span className="hidden sm:inline text-slate-400 truncate">
-                  · {activeQueueJob.message}
-                </span>
-              )}
             </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setActiveQueueJob(null);
-                saveActiveQueueJob(null);
-              }}
-              className="shrink-0 p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-              aria-label="關閉佇列進度條"
-              title="關閉提示（不影響雲端佇列執行）"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={engineInfo.state === 'checking'}
+                onClick={() => void runSingleEngineProbe(gasConfig.engineUrl, true)}
+                className="px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 font-extrabold text-xs flex items-center gap-1 transition"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${engineInfo.state === 'checking' ? 'animate-spin' : ''}`}
+                />
+                重新偵測
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOfflineTipOpen(false);
+                  setSettingsOpen(true);
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-semibold text-xs"
+              >
+                設定通道
+              </button>
+              <button
+                type="button"
+                onClick={() => setOfflineTipOpen(false)}
+                className="p-1.5 rounded-lg text-amber-200/70 hover:text-white"
+                aria-label="關閉離線提示"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1188,14 +1091,14 @@ export function App() {
         </div>
       )}
 
-      {/* Desktop Local / Cloud Queue DWG Import Modal */}
+      {/* Direct DWG Import Modal (Local or Remote HTTPS Channel) */}
       <DwgImportModal
         open={dwgImportOpen}
-        mode={dwgImportMode}
-        gasConfig={gasConfig}
+        engineBaseUrl={engineInfo.activeUrl || ''}
+        engineChannel={engineInfo.channel}
+        apiSecret={gasConfig.secret}
         onClose={() => setDwgImportOpen(false)}
         onParsedSuccess={handleDwgParsedSuccess}
-        onJobEnqueued={handleCloudJobEnqueued}
       />
 
       {/* Cloud Save Conflict Protection Modal */}
@@ -1299,10 +1202,11 @@ export function App() {
         }}
         onClearConfig={() => {
           clearGasConfig();
-          setGasConfig({ url: '', secret: '' });
+          setGasConfig({ url: '', secret: '', engineUrl: '' });
           setProjects([]);
           setIsDemoMode(true);
-          showToast('info', '已清除本機 GAS 憑證並切回 Demo 模式');
+          void runSingleEngineProbe('', false);
+          showToast('info', '已清除本機憑證並切回 Demo 模式');
         }}
         onDeleteCurrentProject={handleDeleteCurrentProject}
       />

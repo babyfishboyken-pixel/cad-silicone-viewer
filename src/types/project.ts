@@ -354,6 +354,7 @@ export interface ProjectListItem {
 export interface GasConfig {
   url: string;
   secret: string;
+  engineUrl?: string;
 }
 
 export interface SaveProjectPayload {

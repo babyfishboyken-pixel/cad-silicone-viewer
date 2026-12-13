@@ -1,26 +1,26 @@
 export const LOCAL_ENGINE_BASE_URL = 'http://127.0.0.1:8000';
 
-export type LocalEngineStatus =
-  | 'mobile_locked'
-  | 'checking'
-  | 'offline'
-  | 'oda_missing'
-  | 'ready';
+export type EngineProbeState = 'checking' | 'online' | 'offline';
 
-export interface LocalEngineHealth {
+export interface EngineConnectionInfo {
+  state: EngineProbeState;
+  activeUrl: string | null;
+  channel: 'local' | 'remote' | null;
+}
+
+export interface EngineHealthResponse {
   ok: boolean;
-  status?: string;
   service?: string;
-  version?: string;
   oda_ready: boolean;
-  oda_exists?: boolean;
-  oda_path?: string;
+}
+
+export function normalizeBaseUrl(raw?: string): string {
+  return (raw || '').trim().replace(/\/+$/, '');
 }
 
 /**
  * Strict mobile / tablet / foldable device detection.
- * Combines User-Agent, pointer/hover media queries, touch capability, and viewport width.
- * When true, the frontend MUST NOT send any request to 127.0.0.1.
+ * On mobile/tablet, 127.0.0.1 is NEVER probed — only an optional HTTPS remote tunnel URL.
  */
 export function detectMobileOrTablet(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') {
@@ -33,22 +33,18 @@ export function detectMobileOrTablet(): boolean {
       ua
     );
 
-  // iPadOS 13+ desktop-class Safari reports MacIntel with multi-touch points
   const isIPadOSDesktopUA =
     navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1;
 
-  // Coarse primary pointer (phones, tablets, unfolded foldables)
   const hasCoarsePointer =
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(pointer: coarse)').matches;
 
-  // Touch-only device without fine hover mouse (catches unfolded foldables even at wide widths)
   const isTouchWithoutFineHover =
     typeof window.matchMedia === 'function' &&
     (navigator.maxTouchPoints || 0) > 0 &&
     !window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 
-  // Narrow mobile viewport (< 768px)
   const isNarrowScreen = window.innerWidth < 768;
 
   return (
@@ -61,40 +57,83 @@ export function detectMobileOrTablet(): boolean {
 }
 
 /**
- * Lightweight heartbeat against local FastAPI ODA engine (timeout 1500ms).
- * Fails silently and returns null if offline or blocked.
+ * Single-shot GET <baseUrl>/api/health with 2000ms timeout.
+ * Silently returns null on timeout, offline, or network failure.
  */
-export async function checkLocalEngineHealth(
-  timeoutMs = 1500
-): Promise<LocalEngineHealth | null> {
+async function checkHealthOnce(
+  baseUrl: string,
+  timeoutMs = 2000
+): Promise<EngineHealthResponse | null> {
+  const cleanUrl = normalizeBaseUrl(baseUrl);
+  if (!cleanUrl) return null;
+
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${LOCAL_ENGINE_BASE_URL}/api/health`, {
+    const res = await fetch(`${cleanUrl}/api/health`, {
       method: 'GET',
       signal: controller.signal,
     });
     if (!res.ok) return null;
-    const data = (await res.json()) as Partial<LocalEngineHealth>;
+    const data = (await res.json()) as Partial<EngineHealthResponse> & {
+      oda_exists?: boolean;
+    };
     if (!data || data.ok !== true) return null;
     return {
       ok: true,
-      status: data.status,
       service: data.service,
-      version: data.version,
       oda_ready: Boolean(data.oda_ready ?? data.oda_exists),
-      oda_exists: Boolean(data.oda_exists ?? data.oda_ready),
-      oda_path: data.oda_path,
     };
   } catch {
-    // Silent failure when desktop engine is not running
     return null;
   } finally {
     window.clearTimeout(timer);
   }
 }
 
+/**
+ * Zero-polling on-demand single-shot engine detection:
+ * - Desktop: probes http://127.0.0.1:8000/api/health first; falls back to remoteEngineUrl if set.
+ * - Mobile/Tablet: skips 127.0.0.1 completely; only probes remoteEngineUrl (returns offline immediately if unset).
+ */
+export async function probeEngineOnce(
+  remoteEngineUrl?: string
+): Promise<EngineConnectionInfo> {
+  const isMobile = detectMobileOrTablet();
+  const cleanRemote = normalizeBaseUrl(remoteEngineUrl);
+
+  if (!isMobile) {
+    const localHealth = await checkHealthOnce(LOCAL_ENGINE_BASE_URL, 2000);
+    if (localHealth && localHealth.oda_ready) {
+      return {
+        state: 'online',
+        activeUrl: LOCAL_ENGINE_BASE_URL,
+        channel: 'local',
+      };
+    }
+  }
+
+  if (cleanRemote) {
+    const remoteHealth = await checkHealthOnce(cleanRemote, 2000);
+    if (remoteHealth && remoteHealth.oda_ready) {
+      return {
+        state: 'online',
+        activeUrl: cleanRemote,
+        channel: 'remote',
+      };
+    }
+  }
+
+  return {
+    state: 'offline',
+    activeUrl: null,
+    channel: null,
+  };
+}
+
 export interface ParseForViewerParams {
+  engineBaseUrl: string;
+  apiSecret: string;
   scheduleFile: File | null;
   planFiles: File[];
   projectName: string;
@@ -102,12 +141,16 @@ export interface ParseForViewerParams {
 }
 
 /**
- * Sends DWG/DXF files via multipart FormData to local FastAPI engine
- * `POST http://127.0.0.1:8000/api/parse-for-viewer`.
+ * Direct DWG/DXF upload to `<engineBaseUrl>/api/parse-for-viewer` with `X-API-Secret` header.
  */
 export async function parseCadFilesForViewer(
   params: ParseForViewerParams
 ): Promise<{ ok: true; payload: Record<string, unknown> }> {
+  const baseUrl = normalizeBaseUrl(params.engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('目前沒有連線中的電腦轉檔引擎');
+  }
+
   const fd = new FormData();
   if (params.scheduleFile) {
     fd.append('schedule_file', params.scheduleFile);
@@ -120,10 +163,20 @@ export async function parseCadFilesForViewer(
   }
   fd.append('unit_divisor', String(params.unitDivisor));
 
-  const res = await fetch(`${LOCAL_ENGINE_BASE_URL}/api/parse-for-viewer`, {
+  const headers: Record<string, string> = {};
+  if (params.apiSecret.trim()) {
+    headers['X-API-Secret'] = params.apiSecret.trim();
+  }
+
+  const res = await fetch(`${baseUrl}/api/parse-for-viewer`, {
     method: 'POST',
+    headers,
     body: fd,
   });
+
+  if (res.status === 401) {
+    throw new Error('API Secret 驗證失敗，請檢查電腦與網頁金鑰是否一致');
+  }
 
   const text = await res.text();
   let json: Record<string, unknown> | null = null;
@@ -136,12 +189,12 @@ export async function parseCadFilesForViewer(
   if (!res.ok) {
     const detail =
       (json && (json.detail || json.error || json.message)) ||
-      `本機引擎解析失敗 (HTTP ${res.status})`;
+      `轉檔引擎解析失敗 (HTTP ${res.status})`;
     throw new Error(String(detail));
   }
 
   if (!json || json.ok !== true || !json.payload || typeof json.payload !== 'object') {
-    throw new Error('本機引擎回傳格式異常，缺少 payload 欄位');
+    throw new Error('電腦轉檔引擎回傳格式異常，缺少 payload 欄位');
   }
 
   return {

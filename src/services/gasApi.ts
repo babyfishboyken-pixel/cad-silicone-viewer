@@ -10,18 +10,9 @@ import { adaptCloudPayloadToWorkspace } from '../utils/cloudAdapter';
 
 const STORAGE_GAS_URL = 'cad_silicone_gas_url';
 const STORAGE_GAS_SECRET = 'cad_silicone_gas_secret';
+const STORAGE_ENGINE_URL = 'cad_silicone_engine_url';
 const STORAGE_LOCAL_TEMPLATES = 'cad_silicone_local_templates';
 const STORAGE_LOCAL_BLOCKS = 'cad_silicone_local_custom_blocks';
-const STORAGE_ACTIVE_QUEUE_JOB = 'cad_silicone_active_queue_job';
-
-export interface ActiveQueueJob {
-  job_id: string;
-  project_name: string;
-  status: 'pending' | 'processing' | 'done' | 'failed';
-  created_at?: string;
-  updated_at?: string;
-  message?: string;
-}
 
 export interface SaveConflictDetails {
   code: 'CONFLICT';
@@ -48,48 +39,27 @@ export function loadGasConfig(): GasConfig {
     return {
       url: localStorage.getItem(STORAGE_GAS_URL) || '',
       secret: localStorage.getItem(STORAGE_GAS_SECRET) || '',
+      engineUrl: localStorage.getItem(STORAGE_ENGINE_URL) || '',
     };
   } catch {
-    return { url: '', secret: '' };
+    return { url: '', secret: '', engineUrl: '' };
   }
 }
 
 export function saveGasConfig(cfg: GasConfig): void {
   localStorage.setItem(STORAGE_GAS_URL, cfg.url.trim());
   localStorage.setItem(STORAGE_GAS_SECRET, cfg.secret.trim());
+  localStorage.setItem(STORAGE_ENGINE_URL, (cfg.engineUrl || '').trim().replace(/\/+$/, ''));
 }
 
 export function clearGasConfig(): void {
   localStorage.removeItem(STORAGE_GAS_URL);
   localStorage.removeItem(STORAGE_GAS_SECRET);
-}
-
-export function loadSavedQueueJob(): ActiveQueueJob | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_ACTIVE_QUEUE_JOB);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as ActiveQueueJob;
-    if (parsed && parsed.job_id) return parsed;
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export function saveActiveQueueJob(job: ActiveQueueJob | null): void {
-  try {
-    if (!job) {
-      localStorage.removeItem(STORAGE_ACTIVE_QUEUE_JOB);
-    } else {
-      localStorage.setItem(STORAGE_ACTIVE_QUEUE_JOB, JSON.stringify(job));
-    }
-  } catch {
-    // ignore
-  }
+  localStorage.removeItem(STORAGE_ENGINE_URL);
 }
 
 /**
- * Security requirement: support one-click binding via ?url=...&secret=...
+ * Security requirement: support one-click binding via ?url=...&secret=...&engine=...
  * and immediately strip sensitive params from browser address bar using history.replaceState.
  */
 export function absorbUrlCredentials(): { bound: boolean; config: GasConfig } {
@@ -99,16 +69,21 @@ export function absorbUrlCredentials(): { bound: boolean; config: GasConfig } {
   const params = new URLSearchParams(window.location.search);
   const urlParam = params.get('url');
   const secretParam = params.get('secret');
+  const engineParam = params.get('engine');
 
-  if (urlParam || secretParam) {
+  if (urlParam || secretParam || engineParam) {
     const nextConfig: GasConfig = {
       url: urlParam ? urlParam.trim() : existing.url,
       secret: secretParam ? secretParam.trim() : existing.secret,
+      engineUrl: engineParam
+        ? engineParam.trim().replace(/\/+$/, '')
+        : existing.engineUrl || '',
     };
     saveGasConfig(nextConfig);
 
     params.delete('url');
     params.delete('secret');
+    params.delete('engine');
     const cleanQuery = params.toString();
     const cleanUrl =
       window.location.pathname +
@@ -246,12 +221,9 @@ async function gasGet<T>(config: GasConfig, params: Record<string, string>): Pro
 }
 
 // =========================================================================
-// GET Endpoints (Strictly aligned with gas_backend.gs)
+// GET Endpoints
 // =========================================================================
 
-/**
- * 1. GET ?action=ping&secret=...
- */
 export async function pingGas(
   config: GasConfig
 ): Promise<{ ok: boolean; message: string; time: string }> {
@@ -260,9 +232,6 @@ export async function pingGas(
   });
 }
 
-/**
- * 2. GET ?action=list&secret=...
- */
 export async function fetchProjectList(config: GasConfig): Promise<ProjectListItem[]> {
   const res = await gasGet<{ ok: boolean; projects?: ProjectListItem[] }>(config, {
     action: 'list',
@@ -270,10 +239,6 @@ export async function fetchProjectList(config: GasConfig): Promise<ProjectListIt
   return Array.isArray(res.projects) ? res.projects : [];
 }
 
-/**
- * 3. GET ?action=get&project=<案場名稱>&secret=...
- * Returns both normalized WorkspaceState and the raw server `updated_at` timestamp for conflict protection.
- */
 export async function fetchProjectState(
   config: GasConfig,
   projectName: string
@@ -298,9 +263,6 @@ export async function fetchProjectState(
   return { workspace, serverUpdatedAt };
 }
 
-/**
- * 4. GET ?action=get_templates&secret=...
- */
 export async function fetchCloudTemplates(config: GasConfig): Promise<{
   templates: BuilderTemplate[];
   custom_blocks: BlockDefinition[];
@@ -318,31 +280,10 @@ export async function fetchCloudTemplates(config: GasConfig): Promise<{
   };
 }
 
-/**
- * 5. GET ?action=get_job_status&job_id=...&secret=...
- */
-export async function getCloudJobStatus(
-  config: GasConfig,
-  jobId: string
-): Promise<ActiveQueueJob> {
-  const res = await gasGet<{ ok: boolean; job?: ActiveQueueJob }>(config, {
-    action: 'get_job_status',
-    job_id: jobId,
-  });
-  if (!res.job) {
-    throw new Error(`查無轉檔任務狀態：${jobId}`);
-  }
-  return res.job;
-}
-
 // =========================================================================
-// POST Endpoints (Strictly aligned with gas_backend.gs)
+// POST Endpoints
 // =========================================================================
 
-/**
- * 1. POST { secret, action: "save_project", payload, expected_updated_at, force_overwrite }
- * Throws SaveConflictError when GAS responds { ok: false, code: "CONFLICT", cloud_updated_at, cloud_source }.
- */
 export async function saveProjectToCloud(
   config: GasConfig,
   payload: Record<string, unknown>,
@@ -367,9 +308,6 @@ export async function saveProjectToCloud(
   });
 }
 
-/**
- * 2. POST { secret, action: "update_item_status", project_name, item_id, status, remark }
- */
 export async function updateItemStatusInCloud(
   config: GasConfig,
   params: {
@@ -393,9 +331,6 @@ export async function updateItemStatusInCloud(
   });
 }
 
-/**
- * 3. POST { secret, action: "save_templates", data: { templates, custom_blocks } }
- */
 export async function saveCloudTemplates(
   config: GasConfig,
   templates: BuilderTemplate[],
@@ -410,9 +345,6 @@ export async function saveCloudTemplates(
   });
 }
 
-/**
- * 4. POST { secret, action: "delete_project", project_name }
- */
 export async function deleteProjectInCloud(
   config: GasConfig,
   projectName: string
@@ -420,58 +352,5 @@ export async function deleteProjectInCloud(
   return gasPost(config, {
     action: 'delete_project',
     project_name: projectName,
-  });
-}
-
-/**
- * Helper: Read File as pure base64 string (without data:...;base64, prefix).
- */
-export function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const idx = result.indexOf(',');
-      resolve(idx >= 0 ? result.slice(idx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error(`無法讀取檔案「${file.name}」`));
-    reader.readAsDataURL(file);
-  });
-}
-
-/**
- * 5. POST { secret, action: "upload_queue_file", filename, mime_type, base64_data }
- */
-export async function uploadQueueFile(
-  config: GasConfig,
-  file: File
-): Promise<{ ok: boolean; file_id: string; filename: string; size: number }> {
-  const base64_data = await readFileAsBase64(file);
-  return gasPost(config, {
-    action: 'upload_queue_file',
-    filename: file.name,
-    mime_type: file.type || 'application/octet-stream',
-    base64_data,
-  });
-}
-
-/**
- * 6. POST { secret, action: "enqueue_job", project_name, unit_divisor, schedule_file_id, plan_file_ids }
- */
-export async function enqueueCloudJob(
-  config: GasConfig,
-  params: {
-    project_name: string;
-    unit_divisor: number;
-    schedule_file_id: string;
-    plan_file_ids: string[];
-  }
-): Promise<{ ok: boolean; job_id: string; status: 'pending'; created_at: string }> {
-  return gasPost(config, {
-    action: 'enqueue_job',
-    project_name: params.project_name,
-    unit_divisor: params.unit_divisor,
-    schedule_file_id: params.schedule_file_id,
-    plan_file_ids: params.plan_file_ids,
   });
 }
