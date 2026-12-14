@@ -7,7 +7,6 @@ import {
   EyeOff,
   Hand,
   Layers,
-  LayoutGrid,
   List,
   Maximize2,
   Minimize2,
@@ -22,7 +21,6 @@ import {
   Settings2,
   Sparkles,
   Square,
-  Table2,
   Tag,
   Trash2,
   Undo2,
@@ -48,10 +46,7 @@ import {
   getEffectiveMarkerUnit,
   roundTo,
 } from '../utils/calcEngine';
-import {
-  ADD_CUSTOM_CATEGORY_SENTINEL,
-  getCategoryBadgeClass,
-} from '../utils/categories';
+import { ADD_CUSTOM_CATEGORY_SENTINEL } from '../utils/categories';
 import {
   getPolygonCentroid,
   getUnitColor,
@@ -63,11 +58,9 @@ import {
 import { FloorMatrixTable } from './FloorMatrixTable';
 
 type ToolMode = 'browse' | 'rect' | 'polygon' | 'add_marker';
-type DetailViewMode = 'matrix' | 'cards';
 type SpaceCategoryKey = 'bath' | 'kitchen' | 'living' | 'bedroom' | 'balcony' | 'public';
 
-interface LabelVisibilityState {
-  unitCodes: boolean;
+interface SpaceVisibilityState {
   bath: boolean;
   kitchen: boolean;
   living: boolean;
@@ -136,9 +129,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [targetUnit, setTargetUnit] = useState<string>(unitsList[0] || 'A1');
   const [fullscreen, setFullscreen] = useState(false);
   const [showZones, setShowZones] = useState(true);
+  const [showUnitBadges, setShowUnitBadges] = useState(true);
   const [labelPanelOpen, setLabelPanelOpen] = useState(false);
-  const [labelVis, setLabelVis] = useState<LabelVisibilityState>({
-    unitCodes: true,
+  const [labelVis, setLabelVis] = useState<SpaceVisibilityState>({
     bath: true,
     kitchen: true,
     living: true,
@@ -163,7 +156,6 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [highlightBaths, setHighlightBaths] = useState(false);
   const [bathAdjustOpen, setBathAdjustOpen] = useState(false);
   const [showDeletedBaths, setShowDeletedBaths] = useState(false);
-  const [detailViewMode, setDetailViewMode] = useState<DetailViewMode>('matrix');
   const [hiddenRowKeys, setHiddenRowKeys] = useState<Set<string>>(() => new Set());
 
   // Unit manager modal & manually added units tracker
@@ -788,61 +780,26 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const curMinX = paddedBounds.minX + (vbWidth - curW) / 2 - pan.x;
   const curMinY = paddedBounds.minY + (vbHeight - curH) / 2 - pan.y;
 
-  // Aggregated summary cards for bottom panel
-  const summaryCards = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        code: string;
-        category: DoorCategory;
-        label: string;
-        width: number;
-        height: number;
-        count: number;
-        ignoredCount: number;
-        units: Record<string, number>;
-        singlePerimM: number;
-      }
-    >();
-
+  // Compute all unique category__code row keys on this floor for the one-click Hide All / Show All master switch
+  const allFloorRowKeys = useMemo(() => {
+    const keys = new Set<string>();
     for (const m of floor.markers) {
-      const entry = scheduleDict[m.code];
       const spec = getEffectiveMarkerSchedule(m, scheduleDict);
-      const effUnit = getEffectiveMarkerUnit(m, floor.zones);
-      const existing = map.get(m.code);
-      if (!existing) {
-        map.set(m.code, {
-          code: m.code,
-          category: spec.category,
-          label: entry?.label || '',
-          width: spec.width,
-          height: spec.height,
-          count: m.ignored ? 0 : 1,
-          ignoredCount: m.ignored ? 1 : 0,
-          units: m.ignored ? {} : { [effUnit]: 1 },
-          singlePerimM: roundTo(2 * (spec.width + spec.height), 2),
-        });
-      } else {
-        if (m.ignored) {
-          existing.ignoredCount += 1;
-        } else {
-          existing.count += 1;
-          existing.units[effUnit] = (existing.units[effUnit] || 0) + 1;
-        }
-      }
+      keys.add(`${spec.category}__${m.code}`);
     }
+    return Array.from(keys);
+  }, [floor.markers, scheduleDict]);
 
-    const q = summarySearch.trim().toLowerCase();
-    return Array.from(map.values())
-      .filter(
-        (c) =>
-          !q ||
-          c.code.toLowerCase().includes(q) ||
-          c.category.toLowerCase().includes(q) ||
-          c.label.toLowerCase().includes(q)
-      )
-      .sort((a, b) => a.code.localeCompare(b.code, 'zh-Hant', { numeric: true }));
-  }, [floor.markers, floor.zones, scheduleDict, summarySearch]);
+  const allMarkersHidden =
+    allFloorRowKeys.length > 0 && allFloorRowKeys.every((k) => hiddenRowKeys.has(k));
+
+  const handleToggleAllFloorMarkers = () => {
+    if (allMarkersHidden) {
+      setHiddenRowKeys(new Set());
+    } else {
+      setHiddenRowKeys(new Set(allFloorRowKeys));
+    }
+  };
 
   const selectedMarker: FloorMarker | null = useMemo(
     () => floor.markers.find((m) => m.id === selectedMarkerId) || null,
@@ -1633,31 +1590,23 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </button>
               </div>
 
-              {/* One-Click Bath Highlight Mode Toggle */}
+              {/* Independent Unit Triangle Badges Toggle (Replaces 🚽 顯示浴廁) */}
               <button
                 type="button"
-                onClick={() => {
-                  setToolMode('browse');
-                  setHighlightBaths((v) => {
-                    const next = !v;
-                    if (next) {
-                      setLabelVis((lv) => ({ ...lv, bath: true }));
-                    }
-                    return next;
-                  });
-                }}
+                onClick={() => setShowUnitBadges((v) => !v)}
+                aria-pressed={showUnitBadges}
                 className={`px-2.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1 transition ${
-                  highlightBaths
-                    ? 'bg-amber-400 text-slate-950 border-amber-200 shadow'
-                    : 'bg-slate-950 border-slate-800 text-amber-300 hover:border-amber-500/50'
+                  showUnitBadges
+                    ? 'bg-amber-500/25 border-amber-400 text-amber-200 shadow'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
                 }`}
-                title="一鍵高亮顯示圖面上所有系統偵測到的浴廁座標，點擊可忽略誤判"
+                title="切換顯示圖面上所有大型三角形戶別碼（▲ A1、公設等）"
               >
-                <span>🚽</span>
-                <span>顯示浴廁 ({activeBathsCount})</span>
+                <span>🔺</span>
+                <span>戶別顯示</span>
               </button>
 
-              {/* Space & Unit Label Multi-Toggle Popover Button (Replaces 顯示軸線) */}
+              {/* Space Labels Multi-Toggle Popover Button (Purely 6 space categories, X/6) */}
               <div ref={labelPanelRef} className="relative">
                 <button
                   type="button"
@@ -1669,7 +1618,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       ? 'bg-blue-600/25 border-blue-400/60 text-blue-200'
                       : 'bg-slate-950 border-slate-800 text-slate-200 hover:border-blue-500/50'
                   }`}
-                  title="自由勾選圖面要顯示的空間標籤與戶別碼"
+                  title="自由勾選圖面要顯示的空間標籤"
                 >
                   <Tag className="w-3.5 h-3.5 text-blue-400" />
                   <span>🏷️ 空間顯示</span>
@@ -1679,15 +1628,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </button>
 
                 {labelPanelOpen && (
-                  <div className="absolute right-0 mt-2 w-64 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3 z-40 space-y-2.5">
+                  <div className="absolute right-0 mt-2 w-60 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3 z-40 space-y-2.5">
                     <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
-                      <span className="text-xs font-extrabold text-white">🏷️ 空間與戶別顯示</span>
+                      <span className="text-xs font-extrabold text-white">🏷️ 空間標籤顯示</span>
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
                           onClick={() =>
                             setLabelVis({
-                              unitCodes: true,
                               bath: true,
                               kitchen: true,
                               living: true,
@@ -1702,17 +1650,17 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
                             setLabelVis({
-                              unitCodes: false,
                               bath: false,
                               kitchen: false,
                               living: false,
                               bedroom: false,
                               balcony: false,
                               public: false,
-                            })
-                          }
+                            });
+                            setHighlightBaths(false);
+                          }}
                           className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-bold"
                         >
                           全關
@@ -1720,25 +1668,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       </div>
                     </div>
 
-                    {/* Unit Code Triangle Badge Switch */}
-                    <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-slate-950 border border-amber-500/35 cursor-pointer hover:border-amber-400/60 transition">
-                      <span className="flex items-center gap-2 text-xs font-bold text-amber-200">
-                        <input
-                          type="checkbox"
-                          checked={labelVis.unitCodes}
-                          onChange={(e) =>
-                            setLabelVis((prev) => ({ ...prev, unitCodes: e.target.checked }))
-                          }
-                          className="rounded border-slate-600 bg-slate-900 text-amber-500"
-                        />
-                        <span>🔺 戶別碼（三角形）</span>
-                      </span>
-                      <span className="text-[10px] font-mono text-amber-300/80">
-                        {computedUnitBadges.length}
-                      </span>
-                    </label>
-
-                    {/* Space Category Checkboxes */}
+                    {/* 6 Pure Space Category Checkboxes */}
                     <div className="grid grid-cols-2 gap-1.5">
                       {SPACE_CATEGORY_OPTIONS.map((opt) => {
                         const checked = labelVis[opt.key];
@@ -2105,12 +2035,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 );
               })}
 
-              {/* Unified High-Contrast Blue-Pill Space Labels (Controlled by 🏷️ 空間顯示) */}
+              {/* Unified High-Contrast Blue-Pill Space Labels (Controlled by 🏷️ 空間顯示; skips bath spaces when floor.bathrooms exists to eliminate overlap) */}
               {(floor.spaces || []).map((sp, idx) => {
                 const spaceCat = classifySpaceLabel(sp.name);
+                if (spaceCat === 'bath' && floor.bathrooms.length > 0) return null;
                 if (!labelVis[spaceCat]) return null;
+                const displayName = spaceCat === 'bath' ? '浴廁' : sp.name;
                 const scaleInv = unitScale / Math.sqrt(zoom);
-                const charLen = Math.max(2, Array.from(sp.name).length);
+                const charLen = Math.max(2, Array.from(displayName).length);
                 const pillH = 19 * scaleInv;
                 const pillW = Math.max(30, charLen * 11 + 12) * scaleInv;
                 return (
@@ -2140,14 +2072,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       fontSize={9.6 * scaleInv}
                       fontWeight="800"
                     >
-                      {sp.name}
+                      {displayName}
                     </text>
                   </g>
                 );
               })}
 
-              {/* Enlarged Equilateral Triangle Unit Code Badges (▲ A1..B7 / 公設; Controlled by 🔺 戶別碼) */}
-              {labelVis.unitCodes &&
+              {/* Enlarged Equilateral Triangle Unit Code Badges (▲ A1..B7 / 公設; Controlled by 🔺 戶別顯示) */}
+              {showUnitBadges &&
                 computedUnitBadges.map((ub, idx) => {
                   const scaleInv = unitScale / Math.sqrt(zoom);
                   const triH = 34 * scaleInv;
@@ -2268,7 +2200,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 return (
                   <g
                     key={b.id}
-                    data-bath-label={b.label}
+                    data-bath-label="浴廁"
+                    data-bath-id={b.id}
                     transform={`translate(${b.x}, ${toSvgY(b.y)})`}
                     onClick={(ev) => {
                       if (toolMode !== 'browse' || gestureRef.current.moved) return;
@@ -2309,9 +2242,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       />
                     )}
                     <rect
-                      x={-r * 1.08}
+                      x={-r * 1.15}
                       y={-r * 0.72}
-                      width={r * 2.16}
+                      width={r * 2.3}
                       height={r * 1.44}
                       rx={r * 0.42}
                       fill={fillCol}
@@ -2329,7 +2262,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       fontWeight="900"
                       textDecoration={b.deleted ? 'line-through' : undefined}
                     >
-                      {b.label}
+                      浴廁
                     </text>
                     <text
                       y={r * 1.28}
@@ -2566,7 +2499,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           </div>
         </div>
 
-        {/* BOTTOM: Full-width Door & Window Summary (Matrix Table Default / Cards Toggle) */}
+        {/* BOTTOM: Full-width Door & Window Summary (Matrix Table Only + Master Hide/Show All Markers Switch) */}
         {!fullscreen && (
           <div className="min-w-0 rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -2596,143 +2529,56 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   />
                 </div>
 
-                {/* View Mode Toggle: Matrix (Default) / Cards */}
-                <div className="inline-flex shrink-0 p-0.5 rounded-xl bg-slate-950 border border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setDetailViewMode('matrix')}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition ${
-                      detailViewMode === 'matrix'
-                        ? 'bg-sky-500 text-slate-950'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <Table2 className="w-3.5 h-3.5" />
-                    矩陣總表
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDetailViewMode('cards')}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition ${
-                      detailViewMode === 'cards'
-                        ? 'bg-sky-500 text-slate-950'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <LayoutGrid className="w-3.5 h-3.5" />
-                    卡片
-                  </button>
-                </div>
+                {/* One-Click Hide All / Show All Door & Window Markers Toggle */}
+                <button
+                  type="button"
+                  onClick={handleToggleAllFloorMarkers}
+                  disabled={allFloorRowKeys.length === 0}
+                  aria-label={allMarkersHidden ? '門窗全顯示' : '門窗全隱藏'}
+                  className={`shrink-0 px-3 py-1.5 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap transition disabled:opacity-40 ${
+                    allMarkersHidden
+                      ? 'bg-sky-500 hover:bg-sky-400 border-sky-300 text-slate-950 shadow'
+                      : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  {allMarkersHidden ? (
+                    <>
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>👁️ 門窗全顯示</span>
+                    </>
+                  ) : (
+                    <>
+                      <EyeOff className="w-3.5 h-3.5 text-amber-300" />
+                      <span>🙈 門窗全隱藏</span>
+                    </>
+                  )}
+                </button>
               </div>
             </div>
 
-            {detailViewMode === 'matrix' ? (
-              <FloorMatrixTable
-                floor={floor}
-                residentialUnits={activeResidentialUnits}
-                allUnitsList={prioritizedUnits}
-                scheduleDict={scheduleDict}
-                customCategories={customCategories}
-                allCategories={allCategories}
-                searchQuery={summarySearch}
-                highlightedCode={highlightedCode}
-                hiddenRowKeys={hiddenRowKeys}
-                onToggleRowVisibility={toggleRowVisibility}
-                onToggleCategoryVisibility={toggleCategoryVisibility}
-                onHighlightCode={setHighlightedCode}
-                onUpdateMarker={updateMarker}
-                onRequestNewCategoryForMarker={
-                  onAddCustomCategory
-                    ? (markerId) => {
-                        setNewCatDraft('');
-                        setNewCatMarkerId(markerId);
-                      }
-                    : undefined
-                }
-              />
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {summaryCards.map((card) => {
-                  const isHl = highlightedCode === card.code;
-                  const cardRowKey = `${card.category}__${card.code}`;
-                  const isHidden = hiddenRowKeys.has(cardRowKey);
-                  return (
-                    <div
-                      key={card.code}
-                      onClick={() =>
-                        setHighlightedCode((prev) => (prev === card.code ? null : card.code))
-                      }
-                      className={`w-full text-left rounded-xl p-3 border transition cursor-pointer ${
-                        isHidden
-                          ? 'bg-slate-950/40 border-slate-800/60 opacity-55'
-                          : isHl
-                            ? 'bg-sky-500/15 border-sky-400 shadow-md shadow-sky-950/40'
-                            : 'bg-slate-950/70 border-slate-800/90 hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleRowVisibility(cardRowKey);
-                            }}
-                            className={`p-1 rounded-lg transition ${
-                              isHidden
-                                ? 'text-slate-500 bg-slate-900'
-                                : 'text-sky-400 hover:bg-sky-500/15'
-                            }`}
-                            title={isHidden ? `顯示 ${card.code}` : `隱藏 ${card.code}`}
-                          >
-                            {isHidden ? (
-                              <EyeOff className="w-3.5 h-3.5" />
-                            ) : (
-                              <Eye className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                          <span className="font-mono text-sm font-extrabold text-white">
-                            {card.code}
-                          </span>
-                          <span
-                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
-                              card.category,
-                              customCategories
-                            )}`}
-                          >
-                            {card.category}
-                          </span>
-                        </div>
-                        <span className="text-xs font-bold text-sky-300">
-                          {card.count} 樘
-                          {card.ignoredCount > 0 && (
-                            <span className="text-slate-500 ml-1">(-{card.ignoredCount})</span>
-                          )}
-                        </span>
-                      </div>
-
-                      <div className="text-[11px] text-slate-400 mt-1">
-                        {card.width.toFixed(2)} × {card.height.toFixed(2)}m · 單樘周長{' '}
-                        {card.singlePerimM}M
-                      </div>
-
-                      <div className="flex flex-wrap gap-1 mt-2">
-                        {Object.entries(card.units)
-                          .sort(([a], [b]) => a.localeCompare(b, 'zh-Hant', { numeric: true }))
-                          .map(([u, cnt]) => (
-                            <span
-                              key={u}
-                              className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono"
-                            >
-                              {u}:{cnt}
-                            </span>
-                          ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <FloorMatrixTable
+              floor={floor}
+              residentialUnits={activeResidentialUnits}
+              allUnitsList={prioritizedUnits}
+              scheduleDict={scheduleDict}
+              customCategories={customCategories}
+              allCategories={allCategories}
+              searchQuery={summarySearch}
+              highlightedCode={highlightedCode}
+              hiddenRowKeys={hiddenRowKeys}
+              onToggleRowVisibility={toggleRowVisibility}
+              onToggleCategoryVisibility={toggleCategoryVisibility}
+              onHighlightCode={setHighlightedCode}
+              onUpdateMarker={updateMarker}
+              onRequestNewCategoryForMarker={
+                onAddCustomCategory
+                  ? (markerId) => {
+                      setNewCatDraft('');
+                      setNewCatMarkerId(markerId);
+                    }
+                  : undefined
+              }
+            />
           </div>
         )}
       </div>
@@ -3093,8 +2939,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <span className="px-3 py-1 rounded-xl bg-cyan-500/20 text-cyan-300 font-bold text-sm border border-cyan-500/40">
-                  {selectedBath.label}
+                <span className="px-3 py-1 rounded-xl bg-blue-600/25 text-blue-200 font-bold text-sm border border-blue-400/50">
+                  浴廁
                 </span>
                 <div>
                   <div className="text-sm font-bold text-white">浴廁標記核對</div>
