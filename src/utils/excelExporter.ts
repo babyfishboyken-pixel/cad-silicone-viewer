@@ -805,8 +805,8 @@ export async function buildProjectExcelBuffer(
   };
 
   const selfRowIdx = addSummaryTotalRow(
-    '🟢 本包確定總價（未稅）',
-    `SUMIF(C3:C${lastItemRow},"本包施作",H3:H${lastItemRow})`,
+    '未稅總計',
+    `SUM(H3:H${lastItemRow})`,
     computed.summary.self_total,
     'FFD1FAE5',
     'FF065F46'
@@ -819,25 +819,11 @@ export async function buildProjectExcelBuffer(
     'FF334155'
   );
   addSummaryTotalRow(
-    '本包含稅總計',
+    '含稅總計',
     `H${selfRowIdx}+H${taxRowIdx}`,
     computed.summary.self_total_with_tax,
     'FF0F172A',
     'FFFFFFFF'
-  );
-  addSummaryTotalRow(
-    '🟡 介面待確認預估小計',
-    `SUMIF(C3:C${lastItemRow},"介面待確認",H3:H${lastItemRow})`,
-    computed.summary.pending_total,
-    'FFFEF3C7',
-    'FF92400E'
-  );
-  addSummaryTotalRow(
-    '⚪ 他包收尾參考小計（不計入本包）',
-    `SUMIF(C3:C${lastItemRow},"他包收尾",H3:H${lastItemRow})`,
-    computed.summary.other_total,
-    'FFE2E8F0',
-    'FF475569'
   );
 
   summaryWs.columns = [

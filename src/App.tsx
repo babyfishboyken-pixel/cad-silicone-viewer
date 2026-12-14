@@ -14,10 +14,12 @@ import {
   Save,
   Settings,
   Upload,
+  Wrench,
   X,
 } from 'lucide-react';
 import { BillingTab } from './components/BillingTab';
 import { DwgImportModal } from './components/DwgImportModal';
+import { EquipmentTab } from './components/EquipmentTab';
 import { FloorPlanTab } from './components/FloorPlanTab';
 import { FloorsTab } from './components/FloorsTab';
 import { ScheduleTab } from './components/ScheduleTab';
@@ -38,7 +40,6 @@ import {
   SaveConflictError,
   saveGasConfig,
   saveProjectToCloud,
-  updateItemStatusInCloud,
 } from './services/gasApi';
 import {
   probeEngineOnce,
@@ -75,7 +76,7 @@ import {
 } from './utils/demoData';
 import { exportProjectToExcel } from './utils/excelExporter';
 
-type ActiveTab = 'schedule' | 'map' | 'floors' | 'billing';
+type ActiveTab = 'map' | 'floors' | 'schedule' | 'equipment' | 'billing';
 
 interface ToastMessage {
   id: number;
@@ -120,6 +121,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dwgImportOpen, setDwgImportOpen] = useState(false);
   const [inspectFloorId, setInspectFloorId] = useState<string | null>(null);
+  const [jumpHighlightCode, setJumpHighlightCode] = useState<string | null>(null);
   const [loadingProject, setLoadingProject] = useState(false);
   const [savingCloud, setSavingCloud] = useState(false);
   const [exportingExcel, setExportingExcel] = useState(false);
@@ -452,7 +454,7 @@ export function App() {
         setHasUnsavedChanges(false);
         showToast(
           'info',
-          `Demo 模式已重算並暫存本機（確定總價 $${freshComputed.summary.self_total.toLocaleString()}）；綁定 GAS 後即即時寫回試算表`
+          `Demo 模式已重算並暫存本機（未稅總計 $${freshComputed.summary.self_total.toLocaleString()}）；綁定 GAS 後即即時寫回試算表`
         );
         return;
       }
@@ -641,7 +643,39 @@ export function App() {
     });
   };
 
-  // Tab 4 billing handlers
+  const handleToggleMarkerIgnored = (
+    floorId: string,
+    markerId: string,
+    ignored: boolean
+  ) => {
+    if (floorId === workspace.standard_floor.id) {
+      handleUpdateStandardFloor((prev) => ({
+        ...prev,
+        markers: prev.markers.map((m) =>
+          m.id === markerId ? { ...m, ignored } : m
+        ),
+      }));
+    } else {
+      handleUpdateNonStandardFloor(floorId, (prev) => ({
+        ...prev,
+        markers: prev.markers.map((m) =>
+          m.id === markerId ? { ...m, ignored } : m
+        ),
+      }));
+    }
+  };
+
+  const handleJumpToFloor2D = (floorId: string, code: string) => {
+    setJumpHighlightCode(code);
+    if (floorId === workspace.standard_floor.id) {
+      setInspectFloorId(null);
+      setActiveTab('map');
+    } else {
+      setInspectFloorId(floorId);
+    }
+  };
+
+  // Tab 4 & 5 equipment & billing handlers
   const handleUpdateSpaceBaseOverrides = (overrides: SpaceBaseOverrides) => {
     mutateWorkspace((prev) => ({
       ...prev,
@@ -653,7 +687,6 @@ export function App() {
     updatedItem: BillingItemConfig,
     saveCloudImmediately = false
   ) => {
-    const prevItem = workspace.billing_items.find((i) => i.id === updatedItem.id);
     const nextWorkspace: WorkspaceState = {
       ...workspace,
       updated_at: new Date().toISOString(),
@@ -665,43 +698,7 @@ export function App() {
     setHasUnsavedChanges(true);
 
     if (saveCloudImmediately) {
-      // Check if ONLY responsibility status / note changed and no other dirty edits exist
-      const onlyStatusOrRemarkChanged =
-        !hasUnsavedChanges &&
-        prevItem !== undefined &&
-        prevItem.name === updatedItem.name &&
-        prevItem.unit === updatedItem.unit &&
-        prevItem.unit_price === updatedItem.unit_price &&
-        prevItem.loss_factor === updatedItem.loss_factor &&
-        prevItem.formula === updatedItem.formula &&
-        prevItem.link_mode === updatedItem.link_mode &&
-        prevItem.base_multiplier === updatedItem.base_multiplier &&
-        prevItem.manual_qty === updatedItem.manual_qty &&
-        JSON.stringify(prevItem.exhaust_config) === JSON.stringify(updatedItem.exhaust_config) &&
-        JSON.stringify(prevItem.sanitary_config) === JSON.stringify(updatedItem.sanitary_config);
-
-      if (onlyStatusOrRemarkChanged && !isDemoMode && gasConfig.url) {
-        setSavingCloud(true);
-        updateItemStatusInCloud(gasConfig, {
-          project_name: nextWorkspace.project_name,
-          item_id: updatedItem.id,
-          status: updatedItem.responsibility,
-          remark: updatedItem.note,
-        })
-          .then((res) => {
-            if (res.updated_at) setLastSyncedUpdatedAt(res.updated_at);
-            setHasUnsavedChanges(false);
-            showToast('success', `✅ 已即時更新「${updatedItem.name}」介面狀態並同步試算表`);
-          })
-          .catch((err) => {
-            showToast('error', err instanceof Error ? err.message : '更新介面狀態失敗');
-          })
-          .finally(() => {
-            setSavingCloud(false);
-          });
-      } else {
-        void handleSaveToCloud(nextWorkspace);
-      }
+      void handleSaveToCloud(nextWorkspace);
     }
   };
 
@@ -826,31 +823,31 @@ export function App() {
     [workspace.non_standard_floors, inspectFloorId]
   );
 
-  const navItems: { id: ActiveTab; label: string; short: string; icon: React.ReactNode; badge?: number }[] = [
-    {
-      id: 'schedule',
-      label: '鋁門窗細項',
-      short: '鋁門窗細項',
-      icon: <BookOpen className="w-4 h-4 sm:w-5 sm:h-5" />,
-    },
+  const navItems: { id: ActiveTab; label: string; icon: React.ReactNode }[] = [
     {
       id: 'map',
       label: '標準層',
-      short: '標準層',
-      icon: <MapIcon className="w-4 h-4 sm:w-5 sm:h-5" />,
+      icon: <MapIcon className="w-4 h-4" />,
     },
     {
       id: 'floors',
       label: '非標準層',
-      short: '非標準層',
-      icon: <Building2 className="w-4 h-4 sm:w-5 sm:h-5" />,
+      icon: <Building2 className="w-4 h-4" />,
+    },
+    {
+      id: 'schedule',
+      label: '鋁門窗細項',
+      icon: <BookOpen className="w-4 h-4" />,
+    },
+    {
+      id: 'equipment',
+      label: '設備與其他',
+      icon: <Wrench className="w-4 h-4" />,
     },
     {
       id: 'billing',
       label: '請款報價台',
-      short: '請款報價',
-      icon: <Calculator className="w-4 h-4 sm:w-5 sm:h-5" />,
-      badge: computed.summary.pending_count > 0 ? computed.summary.pending_count : undefined,
+      icon: <Calculator className="w-4 h-4" />,
     },
   ];
 
@@ -1008,13 +1005,13 @@ export function App() {
           </div>
         </div>
 
-        {/* Unified Sticky Top Tab Bar (All Screen Sizes: Foldable Cover / Unfolded / Desktop) */}
+        {/* Unified 5-Tab Sticky Top Bar (All Screen Sizes: Foldable Cover / Unfolded / Desktop) */}
         <nav
           aria-label="主功能頁籤"
           className="border-t border-slate-800/80 bg-slate-950/90"
         >
-          <div className="max-w-7xl mx-auto px-1.5 sm:px-4 py-1.5 flex items-center gap-1 md:gap-1.5">
-            <div className="grid grid-cols-4 md:flex md:items-center gap-1 md:gap-1.5 w-full md:w-auto">
+          <div className="max-w-7xl mx-auto px-1 sm:px-4 py-1.5 flex items-center gap-1 md:gap-1.5">
+            <div className="grid grid-cols-5 md:flex md:items-center gap-0.5 sm:gap-1 md:gap-1.5 w-full md:w-auto overflow-x-auto no-scrollbar">
               {navItems.map((tab) => {
                 const active = activeTab === tab.id;
                 return (
@@ -1022,7 +1019,7 @@ export function App() {
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveTab(tab.id)}
-                    className={`relative min-w-0 flex items-center justify-center gap-1 md:gap-2 px-1 sm:px-2.5 md:px-4 py-2 rounded-xl text-[11px] sm:text-xs tracking-tight sm:tracking-normal font-bold whitespace-nowrap transition ${
+                    className={`relative min-w-0 flex items-center justify-center gap-1 md:gap-1.5 px-0.5 sm:px-2.5 md:px-3.5 py-2 rounded-xl text-[10.5px] sm:text-xs tracking-tighter sm:tracking-normal font-bold whitespace-nowrap transition ${
                       active
                         ? 'bg-sky-500/15 text-sky-300 border border-sky-500/40'
                         : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900 border border-transparent'
@@ -1030,11 +1027,6 @@ export function App() {
                   >
                     <span className="hidden sm:inline-flex shrink-0">{tab.icon}</span>
                     <span className="truncate">{tab.label}</span>
-                    {tab.badge !== undefined && (
-                      <span className="shrink-0 px-1 sm:px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[9px] sm:text-[10px] font-extrabold leading-tight">
-                        {tab.badge}
-                      </span>
-                    )}
                   </button>
                 );
               })}
@@ -1042,7 +1034,7 @@ export function App() {
 
             <div className="hidden md:flex ml-auto items-center gap-3 text-xs text-slate-400 shrink-0">
               <span>
-                本包未稅{' '}
+                未稅總計{' '}
                 <strong className="font-mono text-emerald-300 text-sm">
                   ${computed.summary.self_total.toLocaleString()}
                 </strong>
@@ -1101,20 +1093,6 @@ export function App() {
       {/* MAIN CONTENT VIEWPORT                                             */}
       {/* ================================================================= */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-4 pt-3.5 pb-6 sm:pb-8">
-        {activeTab === 'schedule' && (
-          <ScheduleTab
-            scheduleDict={workspace.schedule_dict}
-            matrixRows={computed.matrix_rows}
-            customCategories={customCategories}
-            allCategories={allCategories}
-            usedCategories={usedCategories}
-            onUpdateEntry={handleUpdateScheduleEntry}
-            onAddEntry={handleAddScheduleEntry}
-            onAddCustomCategory={handleAddCustomCategory}
-            onDeleteCustomCategory={handleDeleteCustomCategory}
-          />
-        )}
-
         {activeTab === 'map' && (
           <FloorPlanTab
             floor={workspace.standard_floor}
@@ -1123,6 +1101,7 @@ export function App() {
             customCategories={customCategories}
             allCategories={allCategories}
             spaceBases={computed.space_bases}
+            initialHighlightCode={jumpHighlightCode}
             onUpdateFloor={handleUpdateStandardFloor}
             onAddUnit={handleAddUnit}
             onUpdateUnitsList={handleUpdateUnitsList}
@@ -1145,8 +1124,45 @@ export function App() {
             onChangeMultiplier={(id, multiplier) =>
               handleUpdateNonStandardFloor(id, (prev) => ({ ...prev, multiplier }))
             }
-            onInspectFloor={(id) => setInspectFloorId(id)}
+            onInspectFloor={(id) => {
+              setJumpHighlightCode(null);
+              setInspectFloorId(id);
+            }}
             onSetAsStandardFloor={handleSetAsStandardFloor}
+          />
+        )}
+
+        {activeTab === 'schedule' && (
+          <ScheduleTab
+            scheduleDict={workspace.schedule_dict}
+            matrixRows={computed.matrix_rows}
+            standardFloor={workspace.standard_floor}
+            nonStandardFloors={workspace.non_standard_floors}
+            spaceBases={computed.space_bases}
+            customCategories={customCategories}
+            allCategories={allCategories}
+            usedCategories={usedCategories}
+            onUpdateEntry={handleUpdateScheduleEntry}
+            onAddEntry={handleAddScheduleEntry}
+            onAddCustomCategory={handleAddCustomCategory}
+            onDeleteCustomCategory={handleDeleteCustomCategory}
+            onToggleMarkerIgnored={handleToggleMarkerIgnored}
+            onJumpToFloor2D={handleJumpToFloor2D}
+          />
+        )}
+
+        {activeTab === 'equipment' && (
+          <EquipmentTab
+            billingItems={workspace.billing_items}
+            computed={computed}
+            unitsList={workspace.units_list}
+            spaceBaseOverrides={workspace.space_base_overrides}
+            customBlocks={customBlocks}
+            onUpdateSpaceBaseOverrides={handleUpdateSpaceBaseOverrides}
+            onUpdateBillingItem={handleUpdateBillingItem}
+            onAddBillingItem={handleAddBillingItem}
+            onDeleteBillingItem={handleDeleteBillingItem}
+            onCreateCustomBlock={handleCreateCustomBlock}
           />
         )}
 
@@ -1156,19 +1172,15 @@ export function App() {
             computed={computed}
             unitsList={workspace.units_list}
             customCategories={customCategories}
-            spaceBaseOverrides={workspace.space_base_overrides}
             templates={templates}
-            customBlocks={customBlocks}
             isSavingCloud={savingCloud}
             isSyncingTemplates={syncingTemplates}
-            onUpdateSpaceBaseOverrides={handleUpdateSpaceBaseOverrides}
             onUpdateBillingItem={handleUpdateBillingItem}
-            onAddBillingItem={handleAddBillingItem}
             onDeleteBillingItem={handleDeleteBillingItem}
             onApplyTemplate={handleApplyTemplate}
             onSaveAsTemplate={handleSaveAsTemplate}
-            onCreateCustomBlock={handleCreateCustomBlock}
             onRefreshTemplates={() => syncTemplatesFromCloud(gasConfig, false)}
+            onOpenEquipmentTab={() => setActiveTab('equipment')}
           />
         )}
       </main>
@@ -1186,6 +1198,7 @@ export function App() {
               customCategories={customCategories}
               allCategories={allCategories}
               spaceBases={computed.space_bases}
+              initialHighlightCode={jumpHighlightCode}
               onUpdateFloor={(updater) =>
                 handleUpdateNonStandardFloor(inspectedFloor.id, updater)
               }
@@ -1193,7 +1206,10 @@ export function App() {
               onUpdateUnitsList={handleUpdateUnitsList}
               onAddCustomCategory={handleAddCustomCategory}
               headerBadge={`非標準層 ×${inspectedFloor.multiplier}`}
-              onCloseModal={() => setInspectFloorId(null)}
+              onCloseModal={() => {
+                setInspectFloorId(null);
+                setJumpHighlightCode(null);
+              }}
             />
           </div>
         </div>

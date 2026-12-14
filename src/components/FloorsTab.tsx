@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -34,6 +34,19 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
 }) => {
   const activeCount = floors.filter((f) => f.enabled).length;
   const totalLayers = floors.reduce((sum, f) => sum + (f.enabled ? f.multiplier : 0), 0);
+
+  // Always sort enabled floors to the top, disabled floors to the bottom, preserving original order within each group
+  const sortedFloors = useMemo(() => {
+    return floors
+      .map((floor, idx) => ({ floor, idx }))
+      .sort((a, b) => {
+        if (a.floor.enabled !== b.floor.enabled) {
+          return a.floor.enabled ? -1 : 1;
+        }
+        return a.idx - b.idx;
+      })
+      .map((item) => item.floor);
+  }, [floors]);
 
   return (
     <div className="space-y-4 pb-6">
@@ -72,7 +85,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
 
       {/* Non-Standard Floor Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-        {floors.map((floor) => {
+        {sortedFloors.map((floor) => {
           const activeMarkers = floor.markers.filter((m) => !m.ignored);
           let alumM = 0;
           let fireCnt = 0;

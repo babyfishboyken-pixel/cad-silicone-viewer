@@ -604,11 +604,15 @@ function buildBillingItemsFromDesktopConfig(
       desktop_formula: String(meta?.formula ?? def.defaultDesktopFormula),
       unit_price: num(meta?.unit_price ?? rawBi?.unit_price, def.defaultPrice),
       loss_factor: num(meta?.loss_factor ?? rawBi?.loss_factor, 1.0),
-      responsibility: mapResponsibility(
-        meta?.responsibility_status ?? rawBi?.responsibility_status
-      ),
+      responsibility: 'self',
       note: String(meta?.interface_remark ?? rawBi?.interface_remark ?? ''),
-      enabled: true,
+      enabled: meta?.enabled !== undefined ? Boolean(meta.enabled) : true,
+      ...(Array.isArray(meta?.source_keys)
+        ? { source_keys: meta!.source_keys.filter((k): k is string => typeof k === 'string') }
+        : {}),
+      ...(meta?.manual_qty_override != null && Number.isFinite(Number(meta.manual_qty_override))
+        ? { manual_qty_override: Number(meta.manual_qty_override) }
+        : {}),
     });
   }
 
@@ -634,11 +638,15 @@ function buildBillingItemsFromDesktopConfig(
       formula: typeof o.formula === 'string' && o.formula.trim() ? o.formula : 'cat_m',
       unit_price: num(o.unit_price ?? rawBi?.unit_price, 50),
       loss_factor: num(o.loss_factor ?? rawBi?.loss_factor, 1.0),
-      responsibility: mapResponsibility(
-        o.responsibility ?? o.responsibility_status ?? rawBi?.responsibility_status
-      ),
+      responsibility: 'self',
       note: String(o.note ?? o.interface_remark ?? rawBi?.interface_remark ?? ''),
       enabled: o.enabled !== undefined ? Boolean(o.enabled) : true,
+      ...(Array.isArray(o.source_keys)
+        ? { source_keys: o.source_keys.filter((k): k is string => typeof k === 'string') }
+        : {}),
+      ...(o.manual_qty_override != null && Number.isFinite(Number(o.manual_qty_override))
+        ? { manual_qty_override: Number(o.manual_qty_override) }
+        : {}),
     });
   }
 
@@ -771,14 +779,18 @@ function buildBillingItemsFromDesktopConfig(
           : String(manualQty),
       unit_price: num(o.unit_price ?? rawBi?.unit_price, 0),
       loss_factor: num(o.loss_factor ?? rawBi?.loss_factor, 1.0),
-      responsibility: mapResponsibility(
-        o.responsibility_status ?? rawBi?.responsibility_status
-      ),
+      responsibility: 'self',
       note: String(o.interface_remark ?? rawBi?.interface_remark ?? ''),
-      enabled: true,
+      enabled: o.enabled !== undefined ? Boolean(o.enabled) : true,
       link_mode: linkMode,
       base_multiplier: mult,
       manual_qty: manualQty,
+      ...(Array.isArray(o.source_keys)
+        ? { source_keys: o.source_keys.filter((k): k is string => typeof k === 'string') }
+        : {}),
+      ...(o.manual_qty_override != null && Number.isFinite(Number(o.manual_qty_override))
+        ? { manual_qty_override: Number(o.manual_qty_override) }
+        : {}),
       desktop_library_id: typeof o.library_id === 'string' ? o.library_id : undefined,
       desktop_spec: typeof o.spec === 'string' ? o.spec : undefined,
       desktop_calc_mode: typeof o.calc_mode === 'string' ? o.calc_mode : undefined,
@@ -1106,12 +1118,12 @@ export function buildGasSavePayload(
   const gasBillingItems = billing_items.map((row) => ({
     id: row.id,
     name: row.name,
-    responsibility_status: row.responsibility,
+    responsibility_status: 'self',
     quantity: row.raw_qty,
     unit: row.unit,
     loss_factor: row.loss_factor,
     unit_price: row.unit_price,
-    amount: row.responsibility === 'other' ? 0 : row.amount,
+    amount: row.amount,
     interface_remark: row.note,
     detail_note: row.formula,
   }));
@@ -1279,14 +1291,17 @@ export function buildGasSavePayload(
         unit: it.unit,
         loss_factor: it.loss_factor,
         unit_price: it.unit_price,
-        responsibility_status: it.responsibility,
+        responsibility_status: 'self',
         interface_remark: it.note,
+        enabled: it.enabled,
+        ...(Array.isArray(it.source_keys) ? { source_keys: it.source_keys } : {}),
+        ...(it.manual_qty_override != null ? { manual_qty_override: it.manual_qty_override } : {}),
       };
     }
   }
 
   const active_blocks = state.billing_items
-    .filter((i) => i.kind === 'block' && i.enabled)
+    .filter((i) => i.kind === 'block')
     .map((b) => ({
       id: b.id,
       library_id: b.desktop_library_id || b.id,
@@ -1298,8 +1313,11 @@ export function buildGasSavePayload(
       unit: b.unit,
       loss_factor: b.loss_factor,
       unit_price: b.unit_price,
-      responsibility_status: b.responsibility,
+      responsibility_status: 'self',
       interface_remark: b.note,
+      enabled: b.enabled,
+      ...(Array.isArray(b.source_keys) ? { source_keys: b.source_keys } : {}),
+      ...(b.manual_qty_override != null ? { manual_qty_override: b.manual_qty_override } : {}),
       base_metric:
         b.link_mode === 'per_bath'
           ? 'baths'
@@ -1325,9 +1343,11 @@ export function buildGasSavePayload(
       formula: c.formula,
       loss_factor: c.loss_factor,
       unit_price: c.unit_price,
-      responsibility_status: c.responsibility,
+      responsibility_status: 'self',
       interface_remark: c.note,
       enabled: c.enabled,
+      ...(Array.isArray(c.source_keys) ? { source_keys: c.source_keys } : {}),
+      ...(c.manual_qty_override != null ? { manual_qty_override: c.manual_qty_override } : {}),
     }));
 
   const workspace_state = {

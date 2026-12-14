@@ -2,6 +2,9 @@ import React, { useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Eye,
+  EyeOff,
+  MapPin,
   Plus,
   Ruler,
   Search,
@@ -12,11 +15,13 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ComputedSpaceBases,
   DoorCategory,
+  FloorPlanData,
   MatrixRow,
   ScheduleEntry,
 } from '../types/project';
-import { roundTo } from '../utils/calcEngine';
+import { getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
 import {
   ADD_CUSTOM_CATEGORY_SENTINEL,
   DEFAULT_CATEGORY_BADGE_COLORS,
@@ -24,9 +29,26 @@ import {
   isDefaultCategory,
 } from '../utils/categories';
 
+type DetailFilterMode = 'all' | 'ignored' | 'active';
+
+interface MarkerOccurrence {
+  floorId: string;
+  floorName: string;
+  isStandard: boolean;
+  multiplier: number;
+  markerId: string;
+  unit: string;
+  x: number;
+  y: number;
+  ignored: boolean;
+}
+
 interface ScheduleTabProps {
   scheduleDict: Record<string, ScheduleEntry>;
   matrixRows: MatrixRow[];
+  standardFloor: FloorPlanData;
+  nonStandardFloors: FloorPlanData[];
+  spaceBases: ComputedSpaceBases;
   customCategories: string[];
   allCategories: DoorCategory[];
   usedCategories: Set<string>;
@@ -34,6 +56,8 @@ interface ScheduleTabProps {
   onAddEntry: (entry: ScheduleEntry) => void;
   onAddCustomCategory: (name: string) => DoorCategory | null;
   onDeleteCustomCategory: (name: string) => void;
+  onToggleMarkerIgnored: (floorId: string, markerId: string, ignored: boolean) => void;
+  onJumpToFloor2D: (floorId: string, code: string) => void;
 }
 
 export const CATEGORY_BADGE_COLORS = DEFAULT_CATEGORY_BADGE_COLORS;
@@ -41,6 +65,9 @@ export const CATEGORY_BADGE_COLORS = DEFAULT_CATEGORY_BADGE_COLORS;
 export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   scheduleDict,
   matrixRows,
+  standardFloor,
+  nonStandardFloors,
+  spaceBases,
   customCategories,
   allCategories,
   usedCategories,
@@ -48,11 +75,19 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onAddEntry,
   onAddCustomCategory,
   onDeleteCustomCategory,
+  onToggleMarkerIgnored,
+  onJumpToFloor2D,
 }) => {
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'全部' | DoorCategory>('全部');
   const [expandedCode, setExpandedCode] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
+
+  // Distribution detail modal state
+  const [detailModal, setDetailModal] = useState<{
+    code: string;
+    filter: DetailFilterMode;
+  } | null>(null);
 
   // Category manager panel & inline dropdown prompt modal
   const [showCatManager, setShowCatManager] = useState(false);
@@ -69,17 +104,62 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   const [newCat, setNewCat] = useState<DoorCategory>('鋁門窗');
   const [newInt, setNewInt] = useState(true);
 
-  // Aggregate usage metrics per code across all active floors
-  const usageByCode = useMemo(() => {
-    const map: Record<string, { qty: number; totalM: number; cai: number }> = {};
+  // Aggregate usage metrics & per-marker occurrences (total / ignored / active) across all enabled floors
+  const { usageByCode, occurrencesByCode } = useMemo(() => {
+    const map: Record<
+      string,
+      { totalQty: number; ignoredQty: number; activeQty: number; totalM: number; cai: number }
+    > = {};
+    const occMap: Record<string, MarkerOccurrence[]> = {};
+
+    const activeFloors: FloorPlanData[] = [];
+    if (standardFloor.enabled && spaceBases.standard_floors > 0) {
+      activeFloors.push(standardFloor);
+    }
+    for (const fl of nonStandardFloors) {
+      if (fl.enabled && fl.multiplier > 0) {
+        activeFloors.push(fl);
+      }
+    }
+
+    for (const fl of activeFloors) {
+      const mult = fl.is_standard ? spaceBases.standard_floors : fl.multiplier;
+      if (mult <= 0) continue;
+      for (const m of fl.markers) {
+        if (!map[m.code]) {
+          map[m.code] = { totalQty: 0, ignoredQty: 0, activeQty: 0, totalM: 0, cai: 0 };
+        }
+        map[m.code].totalQty += mult;
+        if (m.ignored) {
+          map[m.code].ignoredQty += mult;
+        } else {
+          map[m.code].activeQty += mult;
+        }
+        if (!occMap[m.code]) occMap[m.code] = [];
+        occMap[m.code].push({
+          floorId: fl.id,
+          floorName: fl.name,
+          isStandard: fl.is_standard,
+          multiplier: mult,
+          markerId: m.id,
+          unit: getEffectiveMarkerUnit(m, fl.zones),
+          x: m.x,
+          y: m.y,
+          ignored: Boolean(m.ignored),
+        });
+      }
+    }
+
     for (const row of matrixRows) {
-      if (!map[row.code]) map[row.code] = { qty: 0, totalM: 0, cai: 0 };
-      map[row.code].qty += row.total_qty;
+      if (!map[row.code]) {
+        map[row.code] = { totalQty: 0, ignoredQty: 0, activeQty: 0, totalM: 0, cai: 0 };
+      }
       map[row.code].totalM = roundTo(map[row.code].totalM + row.total_m, 2);
       map[row.code].cai = roundTo(map[row.code].cai + row.cai, 1);
     }
-    return map;
-  }, [matrixRows]);
+
+    return { usageByCode: map, occurrencesByCode: occMap };
+  }, [standardFloor, nonStandardFloors, spaceBases.standard_floors, matrixRows]);
 
   const entries = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -380,7 +460,13 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {entries.map((entry) => {
           const isOpen = expandedCode === entry.code;
-          const usage = usageByCode[entry.code] || { qty: 0, totalM: 0, cai: 0 };
+          const usage = usageByCode[entry.code] || {
+            totalQty: 0,
+            ignoredQty: 0,
+            activeQty: 0,
+            totalM: 0,
+            cai: 0,
+          };
           const singlePerim = roundTo(2 * (entry.width + entry.height), 2);
           const singleCai = roundTo(entry.width * entry.height * 10.89, 1);
 
@@ -397,7 +483,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               <button
                 type="button"
                 onClick={() => setExpandedCode(isOpen ? null : entry.code)}
-                className="w-full text-left p-4 flex items-center justify-between gap-3"
+                className="w-full text-left px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-3"
               >
                 <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex items-center gap-2 flex-wrap">
@@ -425,10 +511,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     <span className="text-slate-200 font-semibold">{entry.height.toFixed(2)}m</span>
                   </div>
 
-                  <div className="flex items-center gap-3 text-[11px] text-slate-400 pt-0.5">
-                    <span>
-                      全案 <strong className="text-slate-200">{usage.qty}</strong> 樘
-                    </span>
+                  <div className="flex items-center gap-3 text-[11px] text-slate-400">
                     <span>
                       矽膠 <strong className="text-sky-300">{usage.totalM.toLocaleString()} M</strong>
                     </span>
@@ -444,6 +527,41 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   {isOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                 </div>
               </button>
+
+              {/* Clickable Count Pills: 全案 X / 忽略 Y / 實際總數 Z */}
+              <div className="px-4 pb-3.5 pt-0.5 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setDetailModal({ code: entry.code, filter: 'all' })}
+                  aria-label={`${entry.code} 全案明細`}
+                  className="px-2.5 py-1 rounded-full bg-slate-950/90 hover:bg-slate-800 border border-slate-700/90 text-[11px] font-semibold text-slate-200 inline-flex items-center gap-1 transition"
+                >
+                  <span className="text-slate-400">全案</span>
+                  <strong className="font-mono text-white">{usage.totalQty}</strong>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailModal({ code: entry.code, filter: 'ignored' })}
+                  aria-label={`${entry.code} 忽略明細`}
+                  className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold inline-flex items-center gap-1 transition ${
+                    usage.ignoredQty > 0
+                      ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/50 text-rose-200'
+                      : 'bg-slate-950/50 hover:bg-slate-900 border-slate-800 text-slate-500'
+                  }`}
+                >
+                  <span>忽略</span>
+                  <strong className="font-mono">{usage.ignoredQty}</strong>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailModal({ code: entry.code, filter: 'active' })}
+                  aria-label={`${entry.code} 實際總數明細`}
+                  className="px-2.5 py-1 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200 inline-flex items-center gap-1 transition"
+                >
+                  <span>實際總數</span>
+                  <strong className="font-mono text-emerald-300">{usage.activeQty}</strong>
+                </button>
+              </div>
 
               {/* Inline Expanded Editor */}
               {isOpen && (
@@ -607,6 +725,184 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           找不到符合條件的門窗編號
         </div>
       )}
+
+      {/* Modal: Per-Code Distribution Detail (全案 / 忽略 / 實際總數) */}
+      {detailModal && (() => {
+        const entry = scheduleDict[detailModal.code];
+        const occs = occurrencesByCode[detailModal.code] || [];
+        const usage = usageByCode[detailModal.code] || {
+          totalQty: 0,
+          ignoredQty: 0,
+          activeQty: 0,
+          totalM: 0,
+          cai: 0,
+        };
+        const filteredOccs = occs.filter((o) => {
+          if (detailModal.filter === 'ignored') return o.ignored;
+          if (detailModal.filter === 'active') return !o.ignored;
+          return true;
+        });
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setDetailModal(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-xl rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl max-h-[88vh] flex flex-col overflow-hidden"
+            >
+              {/* Modal Header */}
+              <div className="px-5 py-4 border-b border-slate-800 flex items-start justify-between gap-3">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-mono text-base font-extrabold text-white">
+                      {detailModal.code}
+                    </span>
+                    <span className="text-sm font-bold text-slate-300">分布位置明細</span>
+                    {entry && (
+                      <span
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                          entry.category,
+                          customCategories
+                        )}`}
+                      >
+                        {entry.category}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    {entry?.label || '門窗項目'} · 全案 {usage.totalQty} 樘（忽略{' '}
+                    {usage.ignoredQty} / 實際計入 {usage.activeQty}）
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailModal(null)}
+                  className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white shrink-0"
+                  aria-label="關閉分布位置明細"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Filter Tabs */}
+              <div className="px-5 py-2.5 border-b border-slate-800 bg-slate-950/60 flex items-center gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: `全部 (${usage.totalQty})` },
+                    { id: 'ignored', label: `僅看忽略 (${usage.ignoredQty})` },
+                    { id: 'active', label: `實際計入 (${usage.activeQty})` },
+                  ] as const
+                ).map((tab) => {
+                  const active = detailModal.filter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setDetailModal({ ...detailModal, filter: tab.id })}
+                      className={`px-3 py-1.5 rounded-full text-xs font-bold border transition ${
+                        active
+                          ? 'bg-sky-500 text-slate-950 border-sky-400'
+                          : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Occurrences List */}
+              <div className="p-4 space-y-2 overflow-y-auto flex-1 safe-bottom">
+                {filteredOccs.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-800 py-10 text-center text-xs text-slate-500">
+                    {detailModal.filter === 'ignored'
+                      ? '目前沒有被忽略的位置'
+                      : '此篩選條件下無分布位置'}
+                  </div>
+                ) : (
+                  filteredOccs.map((occ) => (
+                    <div
+                      key={`${occ.floorId}_${occ.markerId}`}
+                      className={`rounded-xl border p-3 flex flex-wrap items-center justify-between gap-2.5 transition ${
+                        occ.ignored
+                          ? 'bg-rose-950/15 border-rose-500/35'
+                          : 'bg-slate-950/80 border-slate-800'
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-bold text-slate-100">
+                            {occ.floorName}
+                          </span>
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 font-bold">
+                            ×{occ.multiplier} 層
+                          </span>
+                          <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-white">
+                            {occ.unit}
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                              occ.ignored
+                                ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                                : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            }`}
+                          >
+                            {occ.ignored ? '已忽略' : '實際計入'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 font-mono">
+                          座標 ({Math.round(occ.x)}, {Math.round(occ.y)}) · 折合 {occ.multiplier} 樘
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToggleMarkerIgnored(occ.floorId, occ.markerId, !occ.ignored)
+                          }
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border inline-flex items-center gap-1 transition ${
+                            occ.ignored
+                              ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-500/45 text-emerald-200'
+                              : 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-200'
+                          }`}
+                        >
+                          {occ.ignored ? (
+                            <>
+                              <Eye className="w-3.5 h-3.5" />
+                              還原
+                            </>
+                          ) : (
+                            <>
+                              <EyeOff className="w-3.5 h-3.5" />
+                              忽略
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetFloorId = occ.floorId;
+                            const targetCode = detailModal.code;
+                            setDetailModal(null);
+                            onJumpToFloor2D(targetFloorId, targetCode);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                        >
+                          <MapPin className="w-3.5 h-3.5" />
+                          2D 檢視
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Modal: Quick Add Custom Category from Dropdown */}
       {catPromptTarget && (

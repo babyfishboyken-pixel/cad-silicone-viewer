@@ -15,6 +15,7 @@ import type {
   ScheduleEntry,
   WorkspaceState,
 } from '../types/project';
+import { getBillingSourceValue } from './billingSources';
 import { isDefaultCategory } from './categories';
 import { isPublicUnit, resolveUnitFromZones } from './geometry';
 
@@ -243,6 +244,9 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     alum_area_m2: 0,
     alum_cai: 0,
     bath_kitchen_m: 0,
+    toilet_door_m: 0,
+    balcony_door_int_m: 0,
+    room_door_m: 0,
     entry_door_m: 0,
     entry_door_cnt: 0,
     fire_door_m: 0,
@@ -302,6 +306,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.balcony_door_cnt += floorMult;
         metrics.alum_exterior_m += extEach * floorMult;
+        metrics.balcony_door_int_m += intEach * floorMult;
         metrics.bath_kitchen_m += intEach * floorMult;
         metrics.alum_area_m2 += areaM2 * floorMult;
         metrics.alum_cai += caiEach * floorMult;
@@ -310,6 +315,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.toilet_door_cnt += floorMult;
         metrics.wood_door_cnt += floorMult;
+        metrics.toilet_door_m += intEach * floorMult;
         metrics.bath_kitchen_m += intEach * floorMult;
         metrics.wood_door_base_m += spec.width * floorMult;
       } else if (spec.category === '房間木門') {
@@ -317,6 +323,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.room_door_cnt += floorMult;
         metrics.wood_door_cnt += floorMult;
+        metrics.room_door_m += intEach * floorMult;
         metrics.wood_door_base_m += spec.width * floorMult;
       } else if (spec.category === '玄關大門') {
         extEach = perim3;
@@ -397,6 +404,9 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   metrics.alum_total_m = roundTo(metrics.alum_exterior_m + metrics.alum_interior_m, 2);
   metrics.alum_area_m2 = roundTo(metrics.alum_area_m2, 2);
   metrics.alum_cai = roundTo(metrics.alum_cai, 1);
+  metrics.toilet_door_m = roundTo(metrics.toilet_door_m, 2);
+  metrics.balcony_door_int_m = roundTo(metrics.balcony_door_int_m, 2);
+  metrics.room_door_m = roundTo(metrics.room_door_m, 2);
   metrics.bath_kitchen_m = roundTo(metrics.bath_kitchen_m, 2);
   metrics.entry_door_m = roundTo(metrics.entry_door_m, 2);
   metrics.fire_door_m = roundTo(metrics.fire_door_m, 2);
@@ -427,6 +437,9 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     alum_area_m2: metrics.alum_area_m2,
     alum_cai: metrics.alum_cai,
     bath_kitchen_m: metrics.bath_kitchen_m,
+    toilet_door_m: metrics.toilet_door_m,
+    balcony_door_int_m: metrics.balcony_door_int_m,
+    room_door_m: metrics.room_door_m,
     entry_door_m: metrics.entry_door_m,
     entry_door_cnt: metrics.entry_door_cnt,
     fire_door_m: metrics.fire_door_m,
@@ -452,36 +465,24 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     .filter((item) => item.enabled)
     .map((item) => evaluateBillingItem(item, space_bases, formula_scope, metrics));
 
-  // 5. Compute Summary totals
+  // 5. Compute Summary totals (all enabled billing items are included cleanly; responsibility split removed)
   let self_total = 0;
   let self_count = 0;
-  let pending_total = 0;
-  let pending_count = 0;
-  let other_total = 0;
-  let other_count = 0;
 
   for (const row of billing_items) {
-    if (row.responsibility === 'self') {
-      self_total += row.amount;
-      self_count += 1;
-    } else if (row.responsibility === 'pending') {
-      pending_total += row.amount;
-      pending_count += 1;
-    } else {
-      other_total += row.amount;
-      other_count += 1;
-    }
+    self_total += row.amount;
+    self_count += 1;
   }
 
   const self_tax_5pct = Math.round(self_total * 0.05);
   const summary: ComputedSummary = {
     self_total: Math.round(self_total),
     self_count,
-    pending_total: Math.round(pending_total),
-    pending_count,
-    other_total: Math.round(other_total),
-    other_count,
-    grand_total: Math.round(self_total + pending_total + other_total),
+    pending_total: 0,
+    pending_count: 0,
+    other_total: 0,
+    other_count: 0,
+    grand_total: Math.round(self_total),
     self_tax_5pct,
     self_total_with_tax: Math.round(self_total + self_tax_5pct),
   };
@@ -548,7 +549,15 @@ export function evaluateBillingItem(
   let rawQty = 0;
   let formulaError: string | undefined;
 
-  if (item.kind === 'exhaust_hood' && item.exhaust_config) {
+  if (item.manual_qty_override != null && Number.isFinite(item.manual_qty_override)) {
+    rawQty = Math.max(0, item.manual_qty_override);
+  } else if (Array.isArray(item.source_keys)) {
+    let sum = 0;
+    for (const k of item.source_keys) {
+      sum += getBillingSourceValue(k, bases, cadMetrics);
+    }
+    rawQty = Math.max(0, sum);
+  } else if (item.kind === 'exhaust_hood' && item.exhaust_config) {
     rawQty = computeExhaustQty(item, bases);
   } else if (
     (item.kind === 'toilet_base' || item.kind === 'undermount_basin') &&

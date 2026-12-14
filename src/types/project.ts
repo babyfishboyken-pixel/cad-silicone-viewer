@@ -171,6 +171,9 @@ export interface BillingItemConfig {
   manual_qty?: number;
   // Custom category CAD billing linkage
   custom_category_name?: string;
+  // Chinese source checkboxes & optional manual override (replaces raw mathjs input)
+  source_keys?: string[];
+  manual_qty_override?: number | null;
   // Preserved desktop metadata for lossless round-trip
   desktop_formula?: string;
   desktop_library_id?: string;
@@ -245,6 +248,9 @@ export interface ComputedCadMetrics {
   alum_area_m2: number;
   alum_cai: number;
   bath_kitchen_m: number;
+  toilet_door_m: number;
+  balcony_door_int_m: number;
+  room_door_m: number;
   entry_door_m: number;
   entry_door_cnt: number;
   fire_door_m: number;

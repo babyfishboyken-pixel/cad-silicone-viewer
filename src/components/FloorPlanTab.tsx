@@ -77,6 +77,7 @@ interface FloorPlanTabProps {
   onUpdateUnitsList?: (nextUnits: string[]) => void;
   onAddCustomCategory?: (name: string) => DoorCategory | null;
   onChangeStdFloors?: (floors: number) => void;
+  initialHighlightCode?: string | null;
   headerBadge?: string;
   onCloseModal?: () => void;
 }
@@ -93,6 +94,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   onUpdateUnitsList,
   onAddCustomCategory,
   onChangeStdFloors,
+  initialHighlightCode,
   headerBadge,
   onCloseModal,
 }) => {
@@ -121,7 +123,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   // Search & highlight
   const [summarySearch, setSummarySearch] = useState('');
-  const [highlightedCode, setHighlightedCode] = useState<string | null>(null);
+  const [highlightedCode, setHighlightedCode] = useState<string | null>(
+    initialHighlightCode ?? null
+  );
+
+  useEffect(() => {
+    if (initialHighlightCode) {
+      setHighlightedCode(initialHighlightCode);
+    }
+  }, [initialHighlightCode]);
 
   // Selected entity for quick-edit bottom drawer or floating zone bar
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null);
