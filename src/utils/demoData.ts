@@ -408,6 +408,15 @@ export function createDemoWorkspace(): WorkspaceState {
       need_interior_caulk: true,
       note: '浴廁內側門框防霉矽膠',
     },
+    D4: {
+      code: 'D4',
+      label: '廚房玻璃木拉門',
+      width: 0.9,
+      height: 2.1,
+      category: '房間木門',
+      need_interior_caulk: true,
+      note: '廚房出入口門框收邊（可自訂改分類為「廚房門」）',
+    },
     FD1: {
       code: 'FD1',
       label: '安全梯 60A 防火門',
@@ -602,6 +611,7 @@ export function createDemoWorkspace(): WorkspaceState {
       { id: 'm_a1_d2b', code: 'D2', x: 155, y: 165, unit: 'A1' },
       { id: 'm_a1_d3a', code: 'D3', x: 78, y: 165, unit: 'A1' },
       { id: 'm_a1_d3b', code: 'D3', x: 185, y: 210, unit: 'A1' },
+      { id: 'm_a1_d4', code: 'D4', x: 210, y: 120, unit: 'A1' },
 
       // A2
       { id: 'm_a2_w1', code: 'W1', x: 320, y: 40, unit: 'A2' },
@@ -612,6 +622,7 @@ export function createDemoWorkspace(): WorkspaceState {
       { id: 'm_a2_d2b', code: 'D2', x: 395, y: 165, unit: 'A2' },
       { id: 'm_a2_d3a', code: 'D3', x: 315, y: 165, unit: 'A2' },
       { id: 'm_a2_d3b', code: 'D3', x: 425, y: 210, unit: 'A2' },
+      { id: 'm_a2_d4', code: 'D4', x: 450, y: 120, unit: 'A2' },
 
       // A3
       { id: 'm_a3_w1', code: 'W1', x: 560, y: 40, unit: 'A3' },
@@ -622,6 +633,7 @@ export function createDemoWorkspace(): WorkspaceState {
       { id: 'm_a3_d2b', code: 'D2', x: 635, y: 165, unit: 'A3' },
       { id: 'm_a3_d3a', code: 'D3', x: 555, y: 165, unit: 'A3' },
       { id: 'm_a3_d3b', code: 'D3', x: 665, y: 210, unit: 'A3' },
+      { id: 'm_a3_d4', code: 'D4', x: 690, y: 120, unit: 'A3' },
 
       // A4
       { id: 'm_a4_w1', code: 'W1', x: 800, y: 40, unit: 'A4' },
@@ -633,6 +645,7 @@ export function createDemoWorkspace(): WorkspaceState {
       { id: 'm_a4_d2b', code: 'D2', x: 875, y: 165, unit: 'A4' },
       { id: 'm_a4_d3a', code: 'D3', x: 795, y: 165, unit: 'A4' },
       { id: 'm_a4_d3b', code: 'D3', x: 905, y: 210, unit: 'A4' },
+      { id: 'm_a4_d4', code: 'D4', x: 930, y: 120, unit: 'A4' },
 
       // A5
       { id: 'm_a5_w1', code: 'W1', x: 95, y: 580, unit: 'A5' },
@@ -644,6 +657,7 @@ export function createDemoWorkspace(): WorkspaceState {
       { id: 'm_a5_d2b', code: 'D2', x: 215, y: 455, unit: 'A5' },
       { id: 'm_a5_d3a', code: 'D3', x: 95, y: 455, unit: 'A5' },
       { id: 'm_a5_d3b', code: 'D3', x: 245, y: 410, unit: 'A5' },
+      { id: 'm_a5_d4', code: 'D4', x: 280, y: 505, unit: 'A5' },
 
       // A6
       { id: 'm_a6_w1', code: 'W1', x: 420, y: 580, unit: 'A6' },
@@ -654,6 +668,7 @@ export function createDemoWorkspace(): WorkspaceState {
       { id: 'm_a6_d2b', code: 'D2', x: 535, y: 455, unit: 'A6' },
       { id: 'm_a6_d3a', code: 'D3', x: 415, y: 455, unit: 'A6' },
       { id: 'm_a6_d3b', code: 'D3', x: 565, y: 410, unit: 'A6' },
+      { id: 'm_a6_d4', code: 'D4', x: 600, y: 505, unit: 'A6' },
 
       // A7 (2-bedroom, 1 bath)
       { id: 'm_a7_w1', code: 'W1', x: 745, y: 580, unit: 'A7' },
@@ -663,6 +678,7 @@ export function createDemoWorkspace(): WorkspaceState {
       { id: 'm_a7_d1', code: 'D1', x: 710, y: 365, unit: 'A7' },
       { id: 'm_a7_d2a', code: 'D2', x: 820, y: 505, unit: 'A7' },
       { id: 'm_a7_d3a', code: 'D3', x: 855, y: 455, unit: 'A7' },
+      { id: 'm_a7_d4', code: 'D4', x: 920, y: 505, unit: 'A7' },
 
       // Public Core Fire Doors
       { id: 'm_pub_fd1a', code: 'FD1', x: 390, y: 310, unit: '公設' },
@@ -975,6 +991,7 @@ export function createDemoWorkspace(): WorkspaceState {
     project_id: 'demo_jade_forest_15f',
     project_name: '範例案場 — 翡翠森活 15F（Demo）',
     updated_at: new Date().toISOString(),
+    custom_categories: [],
     units_list: ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', '公設'],
     schedule_dict,
     standard_floor: stdFloor,

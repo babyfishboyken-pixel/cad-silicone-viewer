@@ -30,6 +30,7 @@ import {
   type SpaceBaseOverrides,
 } from '../types/project';
 import { evaluateBillingItem } from '../utils/calcEngine';
+import { getCategoryBadgeClass } from '../utils/categories';
 import { BUILTIN_BLOCKS, createBlockBillingItem } from '../utils/demoData';
 import { isPublicUnit } from '../utils/geometry';
 
@@ -37,6 +38,7 @@ interface BillingTabProps {
   billingItems: BillingItemConfig[];
   computed: ComputedProjectResult;
   unitsList: string[];
+  customCategories?: string[];
   spaceBaseOverrides: SpaceBaseOverrides;
   templates: BuilderTemplate[];
   customBlocks: BlockDefinition[];
@@ -80,6 +82,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   billingItems,
   computed,
   unitsList,
+  customCategories = [],
   spaceBaseOverrides,
   templates,
   customBlocks,
@@ -148,8 +151,13 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   // Live preview for the currently edited item inside the bottom drawer
   const draftPreview = useMemo(() => {
     if (!editingItem) return null;
-    return evaluateBillingItem(editingItem, computed.space_bases, computed.formula_scope);
-  }, [editingItem, computed.space_bases, computed.formula_scope]);
+    return evaluateBillingItem(
+      editingItem,
+      computed.space_bases,
+      computed.formula_scope,
+      computed.cad_metrics
+    );
+  }, [editingItem, computed.space_bases, computed.formula_scope, computed.cad_metrics]);
 
   const { summary, space_bases } = computed;
 
@@ -440,7 +448,23 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             >
               <div className="space-y-1.5 w-full">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="font-bold text-sm text-white leading-snug">{item.name}</div>
+                  <div className="font-bold text-sm text-white leading-snug flex items-center gap-1.5 flex-wrap">
+                    <span>{item.name}</span>
+                    {item.kind === 'cad_custom_category' && item.custom_category_name && (
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                          item.custom_category_name,
+                          customCategories
+                        )}`}
+                      >
+                        自訂分類 ·{' '}
+                        {computed.cad_metrics.custom_category_metrics?.[
+                          item.custom_category_name
+                        ]?.qty ?? 0}{' '}
+                        樘
+                      </span>
+                    )}
+                  </div>
                   <span
                     className={`shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full border ${resp.badgeClass}`}
                   >
@@ -1049,6 +1073,62 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                       </button>
                     </div>
                   )}
+
+                  {editingItem.kind === 'cad_custom_category' &&
+                    editingItem.custom_category_name && (
+                      <div className="space-y-2">
+                        {(() => {
+                          const cm = computed.cad_metrics.custom_category_metrics?.[
+                            editingItem.custom_category_name!
+                          ];
+                          return (
+                            <div className="text-[11px] text-slate-300 bg-slate-900 rounded-lg px-2.5 py-1.5 border border-slate-800 flex flex-wrap gap-x-3 gap-y-1">
+                              <span>
+                                總數：<strong className="text-sky-300 font-mono">{cm?.qty ?? 0}</strong> 樘
+                              </span>
+                              <span>
+                                外框：<strong className="text-slate-100 font-mono">{cm?.exterior_m ?? 0}</strong> M
+                              </span>
+                              <span>
+                                室內側：<strong className="text-teal-300 font-mono">{cm?.interior_m ?? 0}</strong> M
+                              </span>
+                              <span>
+                                合計：<strong className="text-emerald-300 font-mono">{cm?.total_m ?? 0}</strong> M
+                              </span>
+                            </div>
+                          );
+                        })()}
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingItem({ ...editingItem, formula: 'cat_m', unit: 'M' })
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-sky-300"
+                          >
+                            含室內側總米數 (cat_m)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingItem({ ...editingItem, formula: 'cat_ext_m', unit: 'M' })
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300"
+                          >
+                            單面外框米數 (cat_ext_m)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingItem({ ...editingItem, formula: 'cat_cnt', unit: '樘' })
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300"
+                          >
+                            依樘數計價 (cat_cnt)
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                   <div className="text-[10px] text-slate-500 font-mono leading-relaxed">
                     可用變數：alum_exterior_m, alum_interior_m, alum_area_m2, alum_cai,

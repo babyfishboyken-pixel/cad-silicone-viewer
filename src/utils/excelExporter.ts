@@ -603,6 +603,82 @@ export async function buildProjectExcelBuffer(
     { width: 26 },
   ];
 
+  // 10B. 自訂分類明細 (when custom category CAD billing items exist)
+  const customCatItems = computed.billing_items.filter((b) => b.kind === 'cad_custom_category');
+  const customCatCellMap = new Map<string, string>();
+  if (customCatItems.length > 0) {
+    const ccWs = wb.addWorksheet('自訂分類明細');
+    styleTitleRow(ccWs, `${state.project_name} — 自訂工項分類矽膠明細`, 9);
+    styleTableHeader(
+      ccWs,
+      ['自訂分類', '樓層', '戶別', '編號', '寬(m)', '高(m)', '單層數', '乘數', '合計米數(M)'],
+      2
+    );
+    let cr = 3;
+    for (const cItem of customCatItems) {
+      const cfg = state.billing_items.find((i) => i.id === cItem.id);
+      const catName = cfg?.custom_category_name;
+      if (!catName) continue;
+      const catRows = computed.matrix_rows.filter((r) => r.category === catName);
+      const startRow = cr;
+      for (const mr of catRows) {
+        const row = ccWs.getRow(cr);
+        const isWin = mr.category.includes('窗');
+        const perimFormula = isWin ? `2*(E${cr}+F${cr})` : `(E${cr}+2*F${cr})`;
+        const sidesMult = mr.need_interior_caulk ? '*2' : '';
+        row.values = [
+          mr.category,
+          mr.floor_name,
+          mr.unit,
+          mr.code,
+          mr.width,
+          mr.height,
+          mr.qty_per_floor,
+          mr.floor_multiplier,
+          { formula: `ROUND(${perimFormula}${sidesMult}*G${cr}*H${cr}, 2)`, result: mr.total_m },
+        ];
+        applyRowBorder(row, 9);
+        row.getCell(5).numFmt = '0.00';
+        row.getCell(6).numFmt = '0.00';
+        row.getCell(9).numFmt = '#,##0.00';
+        cr++;
+      }
+      const subRow = ccWs.getRow(cr);
+      const sumM = catRows.reduce((s, x) => s + x.total_m, 0);
+      subRow.values = [
+        `${catName} 合計`,
+        '',
+        '',
+        '',
+        '',
+        '',
+        cr > startRow ? { formula: `SUM(G${startRow}:G${cr - 1})`, result: catRows.reduce((s, x) => s + x.qty_per_floor, 0) } : 0,
+        '',
+        cr > startRow ? { formula: `ROUND(SUM(I${startRow}:I${cr - 1}), 2)`, result: sumM } : 0,
+      ];
+      applyRowBorder(subRow, 9);
+      for (let i = 1; i <= 9; i++) {
+        subRow.getCell(i).fill = TOTAL_FILL;
+        subRow.getCell(i).font = { name: 'Microsoft JhengHei', size: 10, bold: true };
+      }
+      if (cfg?.formula.trim() === 'cat_m') {
+        customCatCellMap.set(cItem.id, `'自訂分類明細'!I${cr}`);
+      }
+      cr++;
+    }
+    ccWs.columns = [
+      { width: 16 },
+      { width: 20 },
+      { width: 10 },
+      { width: 10 },
+      { width: 9 },
+      { width: 9 },
+      { width: 9 },
+      { width: 8 },
+      { width: 14 },
+    ];
+  }
+
   // =========================================================================
   // 1. Populate 1_總表 with Live Cross-Sheet Formulas & Responsibility Colors
   // =========================================================================
@@ -649,6 +725,8 @@ export async function buildProjectExcelBuffer(
       qtyFormula = toiletRef;
     } else if (item.kind === 'undermount_basin') {
       qtyFormula = basinRef;
+    } else if (item.kind === 'cad_custom_category' && customCatCellMap.has(item.id)) {
+      qtyFormula = customCatCellMap.get(item.id)!;
     } else if (item.kind === 'block' && blockCellMap.has(item.id)) {
       qtyFormula = blockCellMap.get(item.id)!;
     }

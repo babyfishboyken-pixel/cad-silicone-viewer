@@ -21,6 +21,11 @@ import {
   getEffectiveMarkerUnit,
   roundTo,
 } from './calcEngine';
+import {
+  collectCustomCategories,
+  isDefaultCategory,
+  syncCustomCategoriesAndBilling,
+} from './categories';
 import { isPublicUnit } from './geometry';
 
 // =========================================================================
@@ -56,7 +61,7 @@ const DESKTOP_CAT_TO_VIEWER: Record<string, DoorCategory> = {
   其他: '其他',
 };
 
-const VIEWER_CAT_TO_DESKTOP: Record<DoorCategory, string> = {
+const VIEWER_CAT_TO_DESKTOP: Record<string, string> = {
   鋁門窗: 'aluminum_window',
   工作陽台三合一門: 'three_in_one_door',
   廁所木門: 'bath_door',
@@ -66,10 +71,33 @@ const VIEWER_CAT_TO_DESKTOP: Record<DoorCategory, string> = {
   其他: 'shower_door',
 };
 
-function mapDesktopCategory(rawCat: unknown, rawLabel?: unknown): DoorCategory {
+function mapDesktopCategory(
+  rawCat: unknown,
+  rawLabel?: unknown,
+  customCategories?: Set<string>
+): DoorCategory {
+  // 1. Respect explicit user-defined custom categories first (before built-in alias mapping)
+  if (customCategories && customCategories.size > 0) {
+    if (typeof rawLabel === 'string' && customCategories.has(rawLabel.trim())) {
+      return rawLabel.trim();
+    }
+    if (typeof rawCat === 'string' && customCategories.has(rawCat.trim())) {
+      return rawCat.trim();
+    }
+  }
+
   if (typeof rawCat === 'string' && rawCat.trim()) {
     const key = rawCat.trim();
     if (DESKTOP_CAT_TO_VIEWER[key]) return DESKTOP_CAT_TO_VIEWER[key];
+    // Preserve unknown custom Chinese category names verbatim
+    if (/[\u4e00-\u9fff]/.test(key) && !isDefaultCategory(key)) {
+      if (key.includes('鋁') && key.includes('窗')) return '鋁門窗';
+      if (key.includes('三合一')) return '工作陽台三合一門';
+      if (key.includes('廁') || key.includes('浴')) return '廁所木門';
+      if (key.includes('玄關') || key.includes('大門')) return '玄關大門';
+      if (key.includes('防火') || key.includes('逃生') || key.includes('安全梯')) return '防火門';
+      return key;
+    }
     if (key.includes('鋁') || key.includes('窗')) return '鋁門窗';
     if (key.includes('三合一')) return '工作陽台三合一門';
     if (key.includes('廁') || key.includes('浴')) return '廁所木門';
@@ -78,7 +106,7 @@ function mapDesktopCategory(rawCat: unknown, rawLabel?: unknown): DoorCategory {
     if (key.includes('防火') || key.includes('逃生') || key.includes('安全梯')) return '防火門';
   }
   if (typeof rawLabel === 'string' && rawLabel.trim()) {
-    return mapDesktopCategory(rawLabel);
+    return mapDesktopCategory(rawLabel, undefined, customCategories);
   }
   return '其他';
 }
@@ -185,7 +213,8 @@ function parseFloor(
   raw: Record<string, unknown>,
   index: number,
   standardFloorId: string,
-  isDesktopV2: boolean
+  isDesktopV2: boolean,
+  customCategories?: Set<string>
 ): FloorPlanData {
   const id = String(raw.id ?? raw.frame_id ?? `floor_${index + 1}`);
   const name = String(raw.name ?? raw.title ?? `樓層 ${index + 1}`);
@@ -254,8 +283,8 @@ function parseFloor(
             : undefined;
       const rawCat = typeof o.category === 'string' ? o.category : undefined;
       const overrideCat =
-        typeof o.override_category === 'string'
-          ? mapDesktopCategory(o.override_category)
+        typeof o.override_category === 'string' && o.override_category.trim()
+          ? mapDesktopCategory(o.override_category, undefined, customCategories)
           : undefined;
       return {
         id: String(o.id ?? `${id}_m_${mIdx}`),
@@ -408,7 +437,8 @@ function parseFloor(
 
 function parseScheduleDict(
   rawSchedule: unknown,
-  allFloors: FloorPlanData[]
+  allFloors: FloorPlanData[],
+  customCategories?: Set<string>
 ): Record<string, ScheduleEntry> {
   const dict: Record<string, ScheduleEntry> = {};
 
@@ -418,7 +448,7 @@ function parseScheduleDict(
       if (!o) continue;
       const code = String(o.code ?? '').trim();
       if (!code) continue;
-      const cat = mapDesktopCategory(o.category, o.category_label);
+      const cat = mapDesktopCategory(o.category, o.category_label, customCategories);
       dict[code] = {
         code,
         label: String(o.label ?? o.description ?? o.category_label ?? ''),
@@ -427,7 +457,8 @@ function parseScheduleDict(
         category: cat,
         need_interior_caulk: Boolean(o.need_interior_caulk),
         note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
-        raw_category: typeof o.category === 'string' ? o.category : undefined,
+        raw_category:
+          isDefaultCategory(cat) && typeof o.category === 'string' ? o.category : undefined,
       };
     }
   } else {
@@ -438,7 +469,7 @@ function parseScheduleDict(
         if (!o) continue;
         const code = String(o.code ?? key).trim();
         if (!code) continue;
-        const cat = mapDesktopCategory(o.category, o.category_label);
+        const cat = mapDesktopCategory(o.category, o.category_label, customCategories);
         dict[code] = {
           code,
           label: String(o.label ?? o.description ?? o.category_label ?? ''),
@@ -447,7 +478,8 @@ function parseScheduleDict(
           category: cat,
           need_interior_caulk: Boolean(o.need_interior_caulk),
           note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
-          raw_category: typeof o.category === 'string' ? o.category : undefined,
+          raw_category:
+            isDefaultCategory(cat) && typeof o.category === 'string' ? o.category : undefined,
         };
       }
     }
@@ -457,7 +489,11 @@ function parseScheduleDict(
   for (const fl of allFloors) {
     for (const m of fl.markers) {
       if (!dict[m.code]) {
-        const cat = mapDesktopCategory(m.raw_category ?? m.override_category);
+        const cat = mapDesktopCategory(
+          m.raw_category ?? m.override_category,
+          undefined,
+          customCategories
+        );
         dict[m.code] = {
           code: m.code,
           label: cat,
@@ -465,7 +501,7 @@ function parseScheduleDict(
           height: Math.max(0.05, num(m.height_m, 2.1)),
           category: cat,
           need_interior_caulk: Boolean(m.override_interior_caulk),
-          raw_category: m.raw_category,
+          raw_category: isDefaultCategory(cat) ? m.raw_category : undefined,
         };
       }
     }
@@ -573,6 +609,36 @@ function buildBillingItemsFromDesktopConfig(
       ),
       note: String(meta?.interface_remark ?? rawBi?.interface_remark ?? ''),
       enabled: true,
+    });
+  }
+
+  // Custom category CAD billing items persisted by viewer
+  const rawCustomCatItems = Array.isArray(billingConfig.custom_category_items)
+    ? billingConfig.custom_category_items
+    : [];
+  for (const cci of rawCustomCatItems) {
+    const o = asObj(cci);
+    if (!o || typeof o.custom_category_name !== 'string' || !o.custom_category_name.trim()) {
+      continue;
+    }
+    const catName = o.custom_category_name.trim();
+    const id = String(o.id ?? `bill_custom_cat_${catName}`);
+    const rawBi = rawItemById.get(id);
+    items.push({
+      id,
+      name: String(o.name ?? rawBi?.name ?? `${catName}矽利康`),
+      category_group: 'CAD主體工程',
+      kind: 'cad_custom_category',
+      custom_category_name: catName,
+      unit: String(o.unit ?? rawBi?.unit ?? 'M'),
+      formula: typeof o.formula === 'string' && o.formula.trim() ? o.formula : 'cat_m',
+      unit_price: num(o.unit_price ?? rawBi?.unit_price, 50),
+      loss_factor: num(o.loss_factor ?? rawBi?.loss_factor, 1.0),
+      responsibility: mapResponsibility(
+        o.responsibility ?? o.responsibility_status ?? rawBi?.responsibility_status
+      ),
+      note: String(o.note ?? o.interface_remark ?? rawBi?.interface_remark ?? ''),
+      enabled: o.enabled !== undefined ? Boolean(o.enabled) : true,
     });
   }
 
@@ -843,6 +909,14 @@ export function adaptCloudPayloadToWorkspace(
     Array.isArray(ws.schedule_dict) ||
     Boolean(ws.billing_config);
 
+  const explicitCustomCategories: string[] = Array.isArray(ws.custom_categories)
+    ? ws.custom_categories
+        .filter((c): c is string => typeof c === 'string' && c.trim() !== '')
+        .map((c) => c.trim())
+        .filter((c) => !isDefaultCategory(c))
+    : [];
+  const customCategoriesSet = new Set<string>(explicitCustomCategories);
+
   // 1. Parse floors (supports Desktop `ws.floors[]` AND Viewer `ws.standard_floor` + `ws.non_standard_floors[]`)
   let standardFloor: FloorPlanData | null = null;
   let nonStandardFloors: FloorPlanData[] = [];
@@ -852,7 +926,7 @@ export function adaptCloudPayloadToWorkspace(
     const parsedFloors = ws.floors
       .map((f, idx) => {
         const fo = asObj(f);
-        return fo ? parseFloor(fo, idx, rawStdFloorId, isDesktopV2) : null;
+        return fo ? parseFloor(fo, idx, rawStdFloorId, isDesktopV2, customCategoriesSet) : null;
       })
       .filter((f): f is FloorPlanData => f !== null);
 
@@ -882,13 +956,13 @@ export function adaptCloudPayloadToWorkspace(
         .map((f) => ({ ...f, is_standard: false }));
     }
   } else if (asObj(ws.standard_floor)) {
-    standardFloor = parseFloor(asObj(ws.standard_floor)!, 0, '', false);
+    standardFloor = parseFloor(asObj(ws.standard_floor)!, 0, '', false, customCategoriesSet);
     standardFloor.is_standard = true;
     const rawNonStd = Array.isArray(ws.non_standard_floors) ? ws.non_standard_floors : [];
     nonStandardFloors = rawNonStd
       .map((f, idx) => {
         const fo = asObj(f);
-        return fo ? parseFloor(fo, idx + 1, '', false) : null;
+        return fo ? parseFloor(fo, idx + 1, '', false, customCategoriesSet) : null;
       })
       .filter((f): f is FloorPlanData => f !== null);
   }
@@ -930,7 +1004,7 @@ export function adaptCloudPayloadToWorkspace(
   const allFloors = [standardFloor, ...nonStandardFloors];
 
   // 2. Parse schedule_dict (array or object, plus auto-synthesize from markers)
-  const schedule_dict = parseScheduleDict(ws.schedule_dict, allFloors);
+  const schedule_dict = parseScheduleDict(ws.schedule_dict, allFloors, customCategoriesSet);
 
   // 3. Collect unified units_list
   const unitSet = new Set<string>();
@@ -980,19 +1054,26 @@ export function adaptCloudPayloadToWorkspace(
     payload.project_name ?? ws.project_name ?? fallbackProjectName ?? '未命名案場'
   ).trim();
 
-  return {
+  const mergedCustomCategories = collectCustomCategories(
+    explicitCustomCategories,
+    schedule_dict,
+    allFloors
+  );
+
+  return syncCustomCategoriesAndBilling({
     project_id: String(ws.project_id ?? payload.project_id ?? projectName),
     project_name: projectName,
     updated_at: String(payload.updated_at ?? ws.updated_at ?? new Date().toISOString()),
     unit_divisor: num(ws.unit_divisor, 100),
     include_pending_in_total: Boolean(billingConfig?.include_pending_in_total),
+    custom_categories: mergedCustomCategories,
     units_list,
     schedule_dict,
     standard_floor: standardFloor,
     non_standard_floors: nonStandardFloors,
     space_base_overrides: (asObj(ws.space_base_overrides) as WorkspaceState['space_base_overrides']) ?? {},
     billing_items,
-  };
+  });
 }
 
 /**
@@ -1093,16 +1174,21 @@ export function buildGasSavePayload(
   }));
 
   // 4. Desktop v2.0 workspace_state
-  const scheduleDictArray = Object.values(state.schedule_dict).map((d) => ({
-    code: d.code,
-    category: d.raw_category || VIEWER_CAT_TO_DESKTOP[d.category] || 'aluminum_window',
-    category_label: d.category,
-    description: d.label || d.category,
-    width_m: roundTo(d.width, 3),
-    height_m: roundTo(d.height, 3),
-    need_interior_caulk: Boolean(d.need_interior_caulk),
-    source_note: d.note || '',
-  }));
+  const scheduleDictArray = Object.values(state.schedule_dict).map((d) => {
+    const isCustom = !isDefaultCategory(d.category);
+    return {
+      code: d.code,
+      category: isCustom
+        ? d.category
+        : d.raw_category || VIEWER_CAT_TO_DESKTOP[d.category] || 'aluminum_window',
+      category_label: d.category,
+      description: d.label || d.category,
+      width_m: roundTo(d.width, 3),
+      height_m: roundTo(d.height, 3),
+      need_interior_caulk: Boolean(d.need_interior_caulk),
+      source_note: d.note || '',
+    };
+  });
 
   const serializeFloor = (fl: FloorPlanData) => ({
     id: fl.id,
@@ -1135,10 +1221,12 @@ export function buildGasSavePayload(
       return {
         id: m.id,
         code: m.code,
-        category:
-          m.override_category
-            ? VIEWER_CAT_TO_DESKTOP[m.override_category]
-            : m.raw_category || VIEWER_CAT_TO_DESKTOP[spec.category] || 'aluminum_window',
+        category: m.override_category
+          ? VIEWER_CAT_TO_DESKTOP[m.override_category] || m.override_category
+          : isDefaultCategory(spec.category)
+            ? m.raw_category || VIEWER_CAT_TO_DESKTOP[spec.category] || 'aluminum_window'
+            : spec.category,
+        ...(m.override_category ? { override_category: m.override_category } : {}),
         unit: effUnit,
         manual_unit: m.override_unit ?? null,
         need_interior_caulk: spec.need_interior_caulk,
@@ -1227,9 +1315,29 @@ export function buildGasSavePayload(
       manual_qty: b.manual_qty ?? 0,
     }));
 
+  const custom_category_items = state.billing_items
+    .filter((i) => i.kind === 'cad_custom_category' && i.custom_category_name)
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      custom_category_name: c.custom_category_name,
+      unit: c.unit,
+      formula: c.formula,
+      loss_factor: c.loss_factor,
+      unit_price: c.unit_price,
+      responsibility_status: c.responsibility,
+      interface_remark: c.note,
+      enabled: c.enabled,
+    }));
+
   const workspace_state = {
     schema_version: '2.0',
     unit_divisor: state.unit_divisor ?? 100,
+    custom_categories: collectCustomCategories(
+      state.custom_categories || [],
+      state.schedule_dict,
+      [state.standard_floor, ...state.non_standard_floors]
+    ),
     schedule_dict: scheduleDictArray,
     standard_floor_id: state.standard_floor.id,
     standard_floors_count: space_bases.standard_floors,
@@ -1273,6 +1381,7 @@ export function buildGasSavePayload(
         interface_remark: basinItem?.note ?? '',
       },
       core_items_meta,
+      custom_category_items,
       active_blocks,
     },
   };

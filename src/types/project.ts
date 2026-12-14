@@ -1,13 +1,4 @@
-export type DoorCategory =
-  | '鋁門窗'
-  | '廁所木門'
-  | '房間木門'
-  | '玄關大門'
-  | '防火門'
-  | '工作陽台三合一門'
-  | '其他';
-
-export const DOOR_CATEGORIES: DoorCategory[] = [
+export const DEFAULT_DOOR_CATEGORIES = [
   '鋁門窗',
   '廁所木門',
   '房間木門',
@@ -15,7 +6,12 @@ export const DOOR_CATEGORIES: DoorCategory[] = [
   '防火門',
   '工作陽台三合一門',
   '其他',
-];
+] as const;
+
+export type DefaultDoorCategory = (typeof DEFAULT_DOOR_CATEGORIES)[number];
+export type DoorCategory = DefaultDoorCategory | (string & {});
+
+export const DOOR_CATEGORIES: DefaultDoorCategory[] = [...DEFAULT_DOOR_CATEGORIES];
 
 export interface ScheduleEntry {
   code: string;
@@ -123,6 +119,7 @@ export type BillingItemKind =
   | 'cad_entry_door'
   | 'cad_fire_door'
   | 'cad_wood_door_base'
+  | 'cad_custom_category'
   | 'exhaust_hood'
   | 'toilet_base'
   | 'undermount_basin'
@@ -172,6 +169,8 @@ export interface BillingItemConfig {
   link_mode?: BlockLinkMode;
   base_multiplier?: number;
   manual_qty?: number;
+  // Custom category CAD billing linkage
+  custom_category_name?: string;
   // Preserved desktop metadata for lossless round-trip
   desktop_formula?: string;
   desktop_library_id?: string;
@@ -202,6 +201,7 @@ export interface WorkspaceState {
   updated_at: string;
   unit_divisor?: number;
   include_pending_in_total?: boolean;
+  custom_categories?: string[];
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;
   standard_floor: FloorPlanData;
@@ -228,6 +228,16 @@ export interface ComputedSpaceBases {
   };
 }
 
+export interface CustomCategoryMetric {
+  qty: number;
+  exterior_m: number;
+  interior_m: number;
+  total_m: number;
+  width_m: number;
+  area_m2: number;
+  cai: number;
+}
+
 export interface ComputedCadMetrics {
   alum_exterior_m: number;
   alum_interior_m: number;
@@ -244,6 +254,9 @@ export interface ComputedCadMetrics {
   toilet_door_cnt: number;
   room_door_cnt: number;
   balcony_door_cnt: number;
+  custom_categories_total_m: number;
+  custom_categories_total_cnt: number;
+  custom_category_metrics: Record<string, CustomCategoryMetric>;
   active_floors_total_mult: number;
 }
 

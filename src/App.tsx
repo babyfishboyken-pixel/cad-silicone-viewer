@@ -48,6 +48,7 @@ import type {
   BillingItemConfig,
   BlockDefinition,
   BuilderTemplate,
+  DoorCategory,
   FloorPlanData,
   GasConfig,
   ProjectListItem,
@@ -56,6 +57,12 @@ import type {
   WorkspaceState,
 } from './types/project';
 import { calculateProject } from './utils/calcEngine';
+import {
+  collectCustomCategories,
+  getAllCategories,
+  isDefaultCategory,
+  syncCustomCategoriesAndBilling,
+} from './utils/categories';
 import {
   adaptCloudPayloadToWorkspace,
   buildGasSavePayload,
@@ -131,12 +138,84 @@ export function App() {
   const computed = useMemo(() => calculateProject(workspace), [workspace]);
 
   const mutateWorkspace = useCallback((updater: (prev: WorkspaceState) => WorkspaceState) => {
-    setWorkspace((prev) => ({
-      ...updater(prev),
-      updated_at: new Date().toISOString(),
-    }));
+    setWorkspace((prev) => {
+      const updated = syncCustomCategoriesAndBilling(updater(prev));
+      return {
+        ...updated,
+        updated_at: new Date().toISOString(),
+      };
+    });
     setHasUnsavedChanges(true);
   }, []);
+
+  const customCategories = useMemo(
+    () =>
+      collectCustomCategories(workspace.custom_categories || [], workspace.schedule_dict, [
+        workspace.standard_floor,
+        ...workspace.non_standard_floors,
+      ]),
+    [
+      workspace.custom_categories,
+      workspace.schedule_dict,
+      workspace.standard_floor,
+      workspace.non_standard_floors,
+    ]
+  );
+
+  const allCategories = useMemo(
+    () => getAllCategories(customCategories),
+    [customCategories]
+  );
+
+  const usedCategories = useMemo(() => {
+    const used = new Set<string>();
+    for (const entry of Object.values(workspace.schedule_dict)) {
+      used.add(entry.category);
+    }
+    for (const fl of [workspace.standard_floor, ...workspace.non_standard_floors]) {
+      for (const m of fl.markers) {
+        if (m.override_category) used.add(m.override_category);
+      }
+    }
+    return used;
+  }, [workspace.schedule_dict, workspace.standard_floor, workspace.non_standard_floors]);
+
+  const handleAddCustomCategory = useCallback(
+    (rawName: string): DoorCategory | null => {
+      const name = rawName.trim();
+      if (!name) return null;
+      if (allCategories.includes(name)) {
+        showToast('info', `分類「${name}」已存在，已直接選用`);
+        return name;
+      }
+      mutateWorkspace((prev) => ({
+        ...prev,
+        custom_categories: [...(prev.custom_categories || []), name],
+      }));
+      showToast('success', `已新增自訂工項分類「${name}」`);
+      return name;
+    },
+    [allCategories, mutateWorkspace, showToast]
+  );
+
+  const handleDeleteCustomCategory = useCallback(
+    (name: string) => {
+      if (isDefaultCategory(name)) return;
+      if (usedCategories.has(name)) {
+        showToast('error', `「${name}」仍有門窗使用中，請先改為其他分類後再刪除`);
+        return;
+      }
+      mutateWorkspace((prev) => ({
+        ...prev,
+        custom_categories: (prev.custom_categories || []).filter((c) => c !== name),
+        billing_items: prev.billing_items.filter(
+          (b) => !(b.kind === 'cad_custom_category' && b.custom_category_name === name)
+        ),
+      }));
+      showToast('info', `已刪除未使用的自訂分類「${name}」`);
+    },
+    [usedCategories, mutateWorkspace, showToast]
+  );
 
   // Sync templates from GAS
   const syncTemplatesFromCloud = useCallback(
@@ -456,6 +535,7 @@ export function App() {
         [code]: {
           ...prev.schedule_dict[code],
           ...patch,
+          ...(patch.category !== undefined ? { raw_category: undefined } : {}),
         },
       },
     }));
@@ -928,34 +1008,39 @@ export function App() {
           </div>
         </div>
 
-        {/* Desktop / Tablet Top Secondary Tab Bar (md+) */}
-        <div className="hidden md:block border-t border-slate-900 bg-slate-950/60">
-          <div className="max-w-7xl mx-auto px-4 flex items-center gap-1.5 py-1.5">
-            {navItems.map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`relative px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition ${
-                    active
-                      ? 'bg-sky-500/15 text-sky-300 border border-sky-500/40'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900 border border-transparent'
-                  }`}
-                >
-                  {tab.icon}
-                  <span>{tab.label}</span>
-                  {tab.badge !== undefined && (
-                    <span className="px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold">
-                      {tab.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+        {/* Unified Sticky Top Tab Bar (All Screen Sizes: Foldable Cover / Unfolded / Desktop) */}
+        <nav
+          aria-label="主功能頁籤"
+          className="border-t border-slate-800/80 bg-slate-950/90"
+        >
+          <div className="max-w-7xl mx-auto px-1.5 sm:px-4 py-1.5 flex items-center gap-1 md:gap-1.5">
+            <div className="grid grid-cols-4 md:flex md:items-center gap-1 md:gap-1.5 w-full md:w-auto">
+              {navItems.map((tab) => {
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`relative min-w-0 flex items-center justify-center gap-1 md:gap-2 px-1 sm:px-2.5 md:px-4 py-2 rounded-xl text-[11px] sm:text-xs tracking-tight sm:tracking-normal font-bold whitespace-nowrap transition ${
+                      active
+                        ? 'bg-sky-500/15 text-sky-300 border border-sky-500/40'
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900 border border-transparent'
+                    }`}
+                  >
+                    <span className="hidden sm:inline-flex shrink-0">{tab.icon}</span>
+                    <span className="truncate">{tab.label}</span>
+                    {tab.badge !== undefined && (
+                      <span className="shrink-0 px-1 sm:px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[9px] sm:text-[10px] font-extrabold leading-tight">
+                        {tab.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
 
-            <div className="ml-auto flex items-center gap-3 text-xs text-slate-400">
+            <div className="hidden md:flex ml-auto items-center gap-3 text-xs text-slate-400 shrink-0">
               <span>
                 本包未稅{' '}
                 <strong className="font-mono text-emerald-300 text-sm">
@@ -964,7 +1049,7 @@ export function App() {
               </span>
             </div>
           </div>
-        </div>
+        </nav>
       </header>
 
       {/* Lightweight Offline Engine Banner (Opened on tap of 🟠 light or locked DWG button) */}
@@ -1015,13 +1100,18 @@ export function App() {
       {/* ================================================================= */}
       {/* MAIN CONTENT VIEWPORT                                             */}
       {/* ================================================================= */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-4 pt-3.5 pb-24 md:pb-8">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-4 pt-3.5 pb-6 sm:pb-8">
         {activeTab === 'schedule' && (
           <ScheduleTab
             scheduleDict={workspace.schedule_dict}
             matrixRows={computed.matrix_rows}
+            customCategories={customCategories}
+            allCategories={allCategories}
+            usedCategories={usedCategories}
             onUpdateEntry={handleUpdateScheduleEntry}
             onAddEntry={handleAddScheduleEntry}
+            onAddCustomCategory={handleAddCustomCategory}
+            onDeleteCustomCategory={handleDeleteCustomCategory}
           />
         )}
 
@@ -1030,10 +1120,13 @@ export function App() {
             floor={workspace.standard_floor}
             unitsList={workspace.units_list}
             scheduleDict={workspace.schedule_dict}
+            customCategories={customCategories}
+            allCategories={allCategories}
             spaceBases={computed.space_bases}
             onUpdateFloor={handleUpdateStandardFloor}
             onAddUnit={handleAddUnit}
             onUpdateUnitsList={handleUpdateUnitsList}
+            onAddCustomCategory={handleAddCustomCategory}
             onChangeStdFloors={(n) =>
               handleUpdateStandardFloor((prev) => ({ ...prev, multiplier: n }))
             }
@@ -1062,6 +1155,7 @@ export function App() {
             billingItems={workspace.billing_items}
             computed={computed}
             unitsList={workspace.units_list}
+            customCategories={customCategories}
             spaceBaseOverrides={workspace.space_base_overrides}
             templates={templates}
             customBlocks={customBlocks}
@@ -1079,49 +1173,6 @@ export function App() {
         )}
       </main>
 
-      {/* ================================================================= */}
-      {/* MOBILE FIXED BOTTOM TAB BAR                                       */}
-      {/* ================================================================= */}
-      <nav
-        aria-label="主功能頁籤"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-slate-950/95 backdrop-blur-lg border-t border-slate-800 safe-bottom"
-      >
-        <div className="grid grid-cols-4 h-16 px-1">
-          {navItems.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`relative flex flex-col items-center justify-center gap-1 rounded-xl transition ${
-                  active ? 'text-sky-400' : 'text-slate-500 hover:text-slate-300'
-                }`}
-              >
-                <div className="relative">
-                  {tab.icon}
-                  {tab.badge !== undefined && (
-                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold flex items-center justify-center">
-                      {tab.badge}
-                    </span>
-                  )}
-                </div>
-                <span
-                  className={`text-[10px] leading-none whitespace-nowrap ${
-                    active ? 'font-extrabold' : 'font-medium'
-                  }`}
-                >
-                  {tab.short}
-                </span>
-                {active && (
-                  <span className="absolute bottom-1 w-6 h-0.5 rounded-full bg-sky-400" />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </nav>
-
       {/* Non-Standard Floor 2D Map Modal */}
       {inspectedFloor && (
         <div className="fixed inset-0 z-40 bg-slate-950/95 overflow-y-auto p-3 sm:p-5">
@@ -1132,12 +1183,15 @@ export function App() {
                 (v, i, a) => a.indexOf(v) === i
               )}
               scheduleDict={workspace.schedule_dict}
+              customCategories={customCategories}
+              allCategories={allCategories}
               spaceBases={computed.space_bases}
               onUpdateFloor={(updater) =>
                 handleUpdateNonStandardFloor(inspectedFloor.id, updater)
               }
               onAddUnit={handleAddUnit}
               onUpdateUnitsList={handleUpdateUnitsList}
+              onAddCustomCategory={handleAddCustomCategory}
               headerBadge={`非標準層 ×${inspectedFloor.multiplier}`}
               onCloseModal={() => setInspectFloorId(null)}
             />
@@ -1267,7 +1321,7 @@ export function App() {
 
       {/* Toast Notification */}
       {toast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md pointer-events-none">
+        <div className="fixed top-28 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md pointer-events-none">
           <div
             className={`rounded-2xl px-4 py-3 border shadow-2xl backdrop-blur-md text-xs font-semibold flex items-center gap-2.5 ${
               toast.type === 'success'

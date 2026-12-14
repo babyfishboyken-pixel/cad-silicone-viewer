@@ -7,6 +7,7 @@ import type {
   ComputedProjectResult,
   ComputedSpaceBases,
   ComputedSummary,
+  CustomCategoryMetric,
   DoorCategory,
   FloorMarker,
   FloorPlanData,
@@ -14,6 +15,7 @@ import type {
   ScheduleEntry,
   WorkspaceState,
 } from '../types/project';
+import { isDefaultCategory } from './categories';
 import { isPublicUnit, resolveUnitFromZones } from './geometry';
 
 const SQM_TO_CAI = 10.89; // 1 m² = 10.89 才 (台灣工程標準換算)
@@ -250,8 +252,25 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     toilet_door_cnt: 0,
     room_door_cnt: 0,
     balcony_door_cnt: 0,
+    custom_categories_total_m: 0,
+    custom_categories_total_cnt: 0,
+    custom_category_metrics: {},
     active_floors_total_mult: 0,
   };
+
+  for (const customCat of state.custom_categories || []) {
+    if (!isDefaultCategory(customCat) && !metrics.custom_category_metrics[customCat]) {
+      metrics.custom_category_metrics[customCat] = {
+        qty: 0,
+        exterior_m: 0,
+        interior_m: 0,
+        total_m: 0,
+        width_m: 0,
+        area_m2: 0,
+        cai: 0,
+      };
+    }
+  }
 
   for (const floor of activeFloors) {
     const floorMult = floor.is_standard ? standard_floors : floor.multiplier;
@@ -310,8 +329,34 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         metrics.fire_door_cnt += floorMult;
         metrics.fire_door_m += (extEach + intEach) * floorMult;
       } else {
-        extEach = perim4;
-        intEach = spec.need_interior_caulk ? perim4 : 0;
+        const isWindowLike = spec.category.includes('窗');
+        const basePerim = isWindowLike ? perim4 : perim3;
+        extEach = basePerim;
+        intEach = spec.need_interior_caulk ? basePerim : 0;
+        const catTotalM = (extEach + intEach) * floorMult;
+
+        if (!isDefaultCategory(spec.category)) {
+          const existingCat: CustomCategoryMetric =
+            metrics.custom_category_metrics[spec.category] || {
+              qty: 0,
+              exterior_m: 0,
+              interior_m: 0,
+              total_m: 0,
+              width_m: 0,
+              area_m2: 0,
+              cai: 0,
+            };
+          existingCat.qty += floorMult;
+          existingCat.exterior_m += extEach * floorMult;
+          existingCat.interior_m += intEach * floorMult;
+          existingCat.total_m += catTotalM;
+          existingCat.width_m += spec.width * floorMult;
+          existingCat.area_m2 += areaM2 * floorMult;
+          existingCat.cai += caiEach * floorMult;
+          metrics.custom_category_metrics[spec.category] = existingCat;
+          metrics.custom_categories_total_m += catTotalM;
+          metrics.custom_categories_total_cnt += floorMult;
+        }
       }
 
       const key = `${floor.id}__${effUnit}__${marker.code}__${spec.category}__${spec.need_interior_caulk ? '1' : '0'}`;
@@ -356,6 +401,16 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   metrics.entry_door_m = roundTo(metrics.entry_door_m, 2);
   metrics.fire_door_m = roundTo(metrics.fire_door_m, 2);
   metrics.wood_door_base_m = roundTo(metrics.wood_door_base_m, 2);
+  metrics.custom_categories_total_m = roundTo(metrics.custom_categories_total_m, 2);
+  for (const catKey of Object.keys(metrics.custom_category_metrics)) {
+    const cm = metrics.custom_category_metrics[catKey];
+    cm.exterior_m = roundTo(cm.exterior_m, 2);
+    cm.interior_m = roundTo(cm.interior_m, 2);
+    cm.total_m = roundTo(cm.exterior_m + cm.interior_m, 2);
+    cm.width_m = roundTo(cm.width_m, 2);
+    cm.area_m2 = roundTo(cm.area_m2, 2);
+    cm.cai = roundTo(cm.cai, 1);
+  }
   metrics.active_floors_total_mult = activeFloorsTotalMult;
 
   const matrix_rows = Array.from(matrixMap.values()).sort((a, b) => {
@@ -381,6 +436,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     toilet_door_cnt: metrics.toilet_door_cnt,
     room_door_cnt: metrics.room_door_cnt,
     balcony_door_cnt: metrics.balcony_door_cnt,
+    custom_categories_total_m: metrics.custom_categories_total_m,
+    custom_categories_total_cnt: metrics.custom_categories_total_cnt,
     std_floors: space_bases.standard_floors,
     units_per_floor: space_bases.units_per_floor,
     baths_per_floor: space_bases.baths_per_floor,
@@ -393,7 +450,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   // 4. Evaluate each enabled billing item
   const billing_items: ComputedBillingRow[] = state.billing_items
     .filter((item) => item.enabled)
-    .map((item) => evaluateBillingItem(item, space_bases, formula_scope));
+    .map((item) => evaluateBillingItem(item, space_bases, formula_scope, metrics));
 
   // 5. Compute Summary totals
   let self_total = 0;
@@ -485,7 +542,8 @@ export function computeSanitaryQty(
 export function evaluateBillingItem(
   item: BillingItemConfig,
   bases: ComputedSpaceBases,
-  scope: Record<string, number>
+  scope: Record<string, number>,
+  cadMetrics?: ComputedCadMetrics
 ): ComputedBillingRow {
   let rawQty = 0;
   let formulaError: string | undefined;
@@ -520,7 +578,28 @@ export function evaluateBillingItem(
   } else {
     try {
       const expr = (item.formula || '0').trim();
-      const val = evaluate(expr, scope);
+      let evalScope = scope;
+      if (item.kind === 'cad_custom_category' && item.custom_category_name) {
+        const cm = cadMetrics?.custom_category_metrics?.[item.custom_category_name] || {
+          qty: 0,
+          exterior_m: 0,
+          interior_m: 0,
+          total_m: 0,
+          width_m: 0,
+          area_m2: 0,
+          cai: 0,
+        };
+        evalScope = {
+          ...scope,
+          cat_m: cm.total_m,
+          cat_ext_m: cm.exterior_m,
+          cat_int_m: cm.interior_m,
+          cat_cnt: cm.qty,
+          cat_width_m: cm.width_m,
+          cat_cai: cm.cai,
+        };
+      }
+      const val = evaluate(expr, evalScope);
       const num = typeof val === 'number' ? val : Number(val);
       if (Number.isFinite(num)) {
         rawQty = Math.max(0, num);

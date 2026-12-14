@@ -29,17 +29,16 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import {
-  DOOR_CATEGORIES,
-  type BathroomMarker,
-  type ComputedSpaceBases,
-  type DoorCategory,
-  type FloorMarker,
-  type FloorPlanData,
-  type Point2D,
-  type ScheduleEntry,
-  type WallSegment,
-  type ZoneShape,
+import type {
+  BathroomMarker,
+  ComputedSpaceBases,
+  DoorCategory,
+  FloorMarker,
+  FloorPlanData,
+  Point2D,
+  ScheduleEntry,
+  WallSegment,
+  ZoneShape,
 } from '../types/project';
 import {
   computeFloorBathStats,
@@ -49,6 +48,10 @@ import {
   roundTo,
 } from '../utils/calcEngine';
 import {
+  ADD_CUSTOM_CATEGORY_SENTINEL,
+  getCategoryBadgeClass,
+} from '../utils/categories';
+import {
   getPolygonCentroid,
   getUnitColor,
   isPointInPolygon,
@@ -56,7 +59,6 @@ import {
   rectToPolygon,
 } from '../utils/geometry';
 import { FloorMatrixTable } from './FloorMatrixTable';
-import { CATEGORY_BADGE_COLORS } from './ScheduleTab';
 
 type ToolMode = 'browse' | 'rect' | 'polygon';
 type DetailViewMode = 'matrix' | 'cards';
@@ -67,10 +69,13 @@ interface FloorPlanTabProps {
   floor: FloorPlanData;
   unitsList: string[];
   scheduleDict: Record<string, ScheduleEntry>;
+  customCategories: string[];
+  allCategories: DoorCategory[];
   spaceBases: ComputedSpaceBases;
   onUpdateFloor: (updater: (prev: FloorPlanData) => FloorPlanData) => void;
   onAddUnit: (unitName: string) => void;
   onUpdateUnitsList?: (nextUnits: string[]) => void;
+  onAddCustomCategory?: (name: string) => DoorCategory | null;
   onChangeStdFloors?: (floors: number) => void;
   headerBadge?: string;
   onCloseModal?: () => void;
@@ -80,10 +85,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   floor,
   unitsList,
   scheduleDict,
+  customCategories,
+  allCategories,
   spaceBases,
   onUpdateFloor,
   onAddUnit,
   onUpdateUnitsList,
+  onAddCustomCategory,
   onChangeStdFloors,
   headerBadge,
   onCloseModal,
@@ -120,6 +128,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [selectedBathId, setSelectedBathId] = useState<string | null>(null);
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
   const [showZonesList, setShowZonesList] = useState(false);
+
+  // Quick-add custom category modal triggered from marker category dropdown
+  const [newCatMarkerId, setNewCatMarkerId] = useState<string | null>(null);
+  const [newCatDraft, setNewCatDraft] = useState('');
 
   // Multi-step Undo / Redo history stack (up to 30 steps)
   interface FloorHistorySnapshot {
@@ -2174,6 +2186,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 residentialUnits={activeResidentialUnits}
                 allUnitsList={prioritizedUnits}
                 scheduleDict={scheduleDict}
+                customCategories={customCategories}
+                allCategories={allCategories}
                 searchQuery={summarySearch}
                 highlightedCode={highlightedCode}
                 hiddenRowKeys={hiddenRowKeys}
@@ -2181,6 +2195,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 onToggleCategoryVisibility={toggleCategoryVisibility}
                 onHighlightCode={setHighlightedCode}
                 onUpdateMarker={updateMarker}
+                onRequestNewCategoryForMarker={
+                  onAddCustomCategory
+                    ? (markerId) => {
+                        setNewCatDraft('');
+                        setNewCatMarkerId(markerId);
+                      }
+                    : undefined
+                }
               />
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
@@ -2227,9 +2249,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                             {card.code}
                           </span>
                           <span
-                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
-                              CATEGORY_BADGE_COLORS[card.category]
-                            }`}
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                              card.category,
+                              customCategories
+                            )}`}
                           >
                             {card.category}
                           </span>
@@ -2526,18 +2549,28 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       <label className="text-xs font-semibold text-slate-300">工項分類覆寫</label>
                       <select
                         value={spec.category}
-                        onChange={(e) =>
-                          updateMarker(selectedMarker.id, {
-                            override_category: e.target.value as DoorCategory,
-                          })
-                        }
+                        onChange={(e) => {
+                          if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
+                            setNewCatDraft('');
+                            setNewCatMarkerId(selectedMarker.id);
+                          } else {
+                            updateMarker(selectedMarker.id, {
+                              override_category: e.target.value as DoorCategory,
+                            });
+                          }
+                        }}
                         className="w-full h-10 rounded-xl bg-slate-950 border border-slate-700 px-3 text-xs text-slate-100"
                       >
-                        {DOOR_CATEGORIES.map((c) => (
+                        {allCategories.map((c) => (
                           <option key={c} value={c}>
                             {c}
                           </option>
                         ))}
+                        {onAddCustomCategory && (
+                          <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>
+                            ＋ 新增自訂分類...
+                          </option>
+                        )}
                       </select>
                     </div>
 
@@ -2690,6 +2723,66 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Quick-Add Custom Category Modal (from marker category override dropdown) */}
+      {newCatMarkerId && onAddCustomCategory && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setNewCatMarkerId(null)}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const added = onAddCustomCategory(newCatDraft);
+              if (!added) return;
+              updateMarker(newCatMarkerId, { override_category: added });
+              setNewCatDraft('');
+              setNewCatMarkerId(null);
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-orange-500/50 shadow-2xl p-5 space-y-4 safe-bottom"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-white">＋ 新增自訂工項分類</h3>
+              <button
+                type="button"
+                onClick={() => setNewCatMarkerId(null)}
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-400">
+              建立後將立即套用至此門窗標點，並同步連動彙總明細與請款報價台。
+            </p>
+            <input
+              type="text"
+              autoFocus
+              required
+              value={newCatDraft}
+              onChange={(e) => setNewCatDraft(e.target.value)}
+              placeholder="輸入分類名稱（如：廚房門）"
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-orange-400 focus:outline-none"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNewCatMarkerId(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={!newCatDraft.trim()}
+                className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-400 disabled:opacity-40 text-slate-950 font-extrabold text-xs transition"
+              >
+                確認新增並套用
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

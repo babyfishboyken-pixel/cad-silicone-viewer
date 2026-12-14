@@ -7,42 +7,60 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Tag,
+  Trash2,
+  X,
 } from 'lucide-react';
-import {
-  DOOR_CATEGORIES,
-  type DoorCategory,
-  type MatrixRow,
-  type ScheduleEntry,
+import type {
+  DoorCategory,
+  MatrixRow,
+  ScheduleEntry,
 } from '../types/project';
 import { roundTo } from '../utils/calcEngine';
+import {
+  ADD_CUSTOM_CATEGORY_SENTINEL,
+  DEFAULT_CATEGORY_BADGE_COLORS,
+  getCategoryBadgeClass,
+  isDefaultCategory,
+} from '../utils/categories';
 
 interface ScheduleTabProps {
   scheduleDict: Record<string, ScheduleEntry>;
   matrixRows: MatrixRow[];
+  customCategories: string[];
+  allCategories: DoorCategory[];
+  usedCategories: Set<string>;
   onUpdateEntry: (code: string, patch: Partial<ScheduleEntry>) => void;
   onAddEntry: (entry: ScheduleEntry) => void;
+  onAddCustomCategory: (name: string) => DoorCategory | null;
+  onDeleteCustomCategory: (name: string) => void;
 }
 
-export const CATEGORY_BADGE_COLORS: Record<DoorCategory, string> = {
-  鋁門窗: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
-  廁所木門: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40',
-  房間木門: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
-  玄關大門: 'bg-violet-500/20 text-violet-300 border-violet-500/40',
-  防火門: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
-  工作陽台三合一門: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
-  其他: 'bg-slate-600/30 text-slate-300 border-slate-500/40',
-};
+export const CATEGORY_BADGE_COLORS = DEFAULT_CATEGORY_BADGE_COLORS;
 
 export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   scheduleDict,
   matrixRows,
+  customCategories,
+  allCategories,
+  usedCategories,
   onUpdateEntry,
   onAddEntry,
+  onAddCustomCategory,
+  onDeleteCustomCategory,
 }) => {
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'全部' | DoorCategory>('全部');
   const [expandedCode, setExpandedCode] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
+
+  // Category manager panel & inline dropdown prompt modal
+  const [showCatManager, setShowCatManager] = useState(false);
+  const [newCatInput, setNewCatInput] = useState('');
+  const [catPromptTarget, setCatPromptTarget] = useState<
+    { type: 'entry'; code: string } | { type: 'newForm' } | null
+  >(null);
+  const [catPromptDraft, setCatPromptDraft] = useState('');
 
   const [newCode, setNewCode] = useState('');
   const [newLabel, setNewLabel] = useState('');
@@ -80,6 +98,27 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       })
       .sort((a, b) => a.code.localeCompare(b.code, 'zh-Hant', { numeric: true }));
   }, [scheduleDict, search, categoryFilter]);
+
+  const handleCreateCustomCategoryInline = (e: React.FormEvent) => {
+    e.preventDefault();
+    const added = onAddCustomCategory(newCatInput);
+    if (added) {
+      setNewCatInput('');
+    }
+  };
+
+  const handleConfirmCatPrompt = (e: React.FormEvent) => {
+    e.preventDefault();
+    const added = onAddCustomCategory(catPromptDraft);
+    if (!added) return;
+    if (catPromptTarget?.type === 'entry') {
+      onUpdateEntry(catPromptTarget.code, { category: added });
+    } else if (catPromptTarget?.type === 'newForm') {
+      setNewCat(added);
+    }
+    setCatPromptDraft('');
+    setCatPromptTarget(null);
+  };
 
   const handleCreateEntry = (e: React.FormEvent) => {
     e.preventDefault();
@@ -133,25 +172,119 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           />
         </div>
 
-        {/* Category Filter Pills */}
-        <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-          {(['全部', ...DOOR_CATEGORIES] as const).map((cat) => {
-            const active = categoryFilter === cat;
-            return (
-              <button
-                key={cat}
-                onClick={() => setCategoryFilter(cat)}
-                className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-medium border transition ${
-                  active
-                    ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
-                    : 'bg-slate-950/70 text-slate-400 border-slate-800 hover:text-slate-200'
-                }`}
-              >
-                {cat}
-              </button>
-            );
-          })}
+        {/* Category Filter Pills + Add Custom Category Button */}
+        <div className="flex items-center gap-1.5">
+          <div className="flex-1 min-w-0 flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+            {(['全部', ...allCategories] as const).map((cat) => {
+              const active = categoryFilter === cat;
+              const isCustom = cat !== '全部' && !isDefaultCategory(cat);
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setCategoryFilter(cat)}
+                  className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-medium border transition ${
+                    active
+                      ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
+                      : isCustom
+                        ? `${getCategoryBadgeClass(cat, customCategories)} opacity-85 hover:opacity-100`
+                        : 'bg-slate-950/70 text-slate-400 border-slate-800 hover:text-slate-200'
+                  }`}
+                >
+                  {cat}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowCatManager((v) => !v)}
+            className={`shrink-0 px-2.5 py-1.5 rounded-full text-xs font-bold border inline-flex items-center gap-1 transition mb-1 ${
+              showCatManager
+                ? 'bg-orange-500 text-slate-950 border-orange-300'
+                : 'bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border-orange-500/40'
+            }`}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            新增分類
+          </button>
         </div>
+
+        {/* Inline Custom Category Manager Panel */}
+        {showCatManager && (
+          <div className="rounded-xl bg-slate-950 border border-orange-500/40 p-3.5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-bold text-orange-300 flex items-center gap-1.5">
+                <Tag className="w-3.5 h-3.5" />
+                管理自訂工項分類（同步至標準層明細、請款報價台與雲端存檔）
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCatManager(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white"
+                aria-label="關閉分類管理"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateCustomCategoryInline} className="flex gap-2">
+              <input
+                type="text"
+                value={newCatInput}
+                onChange={(e) => setNewCatInput(e.target.value)}
+                placeholder="輸入新分類名稱（例如：廚房門、儲藏室門）"
+                className="flex-1 min-w-0 rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-orange-400 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!newCatInput.trim()}
+                className="shrink-0 px-3.5 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 disabled:opacity-40 text-slate-950 font-extrabold text-xs transition"
+              >
+                ＋ 新增
+              </button>
+            </form>
+
+            {customCategories.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-800/80">
+                {customCategories.map((cat) => {
+                  const inUse = usedCategories.has(cat);
+                  return (
+                    <span
+                      key={cat}
+                      className={`inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-full text-xs font-semibold border ${getCategoryBadgeClass(
+                        cat,
+                        customCategories
+                      )}`}
+                    >
+                      <span>{cat}</span>
+                      {inUse ? (
+                        <span className="text-[10px] opacity-75 px-1">使用中</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (categoryFilter === cat) setCategoryFilter('全部');
+                            onDeleteCustomCategory(cat);
+                          }}
+                          title={`刪除未使用的自訂分類「${cat}」`}
+                          aria-label={`刪除分類 ${cat}`}
+                          className="p-0.5 rounded-full hover:bg-black/30 transition"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-[11px] text-slate-500">
+                尚未建立自訂分類。新增後可刪除尚未使用的自訂分類；原有 7 個預設分類將永久保留。
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Quick Add Form */}
         {showAddForm && (
@@ -197,14 +330,22 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <select
                 value={newCat}
-                onChange={(e) => setNewCat(e.target.value as DoorCategory)}
+                onChange={(e) => {
+                  if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
+                    setCatPromptDraft('');
+                    setCatPromptTarget({ type: 'newForm' });
+                  } else {
+                    setNewCat(e.target.value as DoorCategory);
+                  }
+                }}
                 className="rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-100"
               >
-                {DOOR_CATEGORIES.map((c) => (
+                {allCategories.map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
                 ))}
+                <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>＋ 新增自訂分類...</option>
               </select>
               <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                 <input
@@ -264,9 +405,10 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                       {entry.code}
                     </span>
                     <span
-                      className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
-                        CATEGORY_BADGE_COLORS[entry.category]
-                      }`}
+                      className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                        entry.category,
+                        customCategories
+                      )}`}
                     >
                       {entry.category}
                     </span>
@@ -398,18 +540,25 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                       </label>
                       <select
                         value={entry.category}
-                        onChange={(e) =>
-                          onUpdateEntry(entry.code, {
-                            category: e.target.value as DoorCategory,
-                          })
-                        }
+                        aria-label={`${entry.code} 工項分類`}
+                        onChange={(e) => {
+                          if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
+                            setCatPromptDraft('');
+                            setCatPromptTarget({ type: 'entry', code: entry.code });
+                          } else {
+                            onUpdateEntry(entry.code, {
+                              category: e.target.value as DoorCategory,
+                            });
+                          }
+                        }}
                         className="w-full h-10 rounded-lg bg-slate-900 border border-slate-700 px-3 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
                       >
-                        {DOOR_CATEGORIES.map((cat) => (
+                        {allCategories.map((cat) => (
                           <option key={cat} value={cat}>
                             {cat}
                           </option>
                         ))}
+                        <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>＋ 新增自訂分類...</option>
                       </select>
                     </div>
 
@@ -456,6 +605,64 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       {entries.length === 0 && (
         <div className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">
           找不到符合條件的門窗編號
+        </div>
+      )}
+
+      {/* Modal: Quick Add Custom Category from Dropdown */}
+      {catPromptTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setCatPromptTarget(null)}
+        >
+          <form
+            onSubmit={handleConfirmCatPrompt}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-orange-500/50 shadow-2xl p-5 space-y-4 safe-bottom"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                <Tag className="w-4 h-4 text-orange-400" />
+                ＋ 新增自訂工項分類
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCatPromptTarget(null)}
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-400">
+              {catPromptTarget.type === 'entry'
+                ? `建立後將立即套用至門窗編號「${catPromptTarget.code}」，並同步連動標準層明細與請款報價台。`
+                : '建立後將立即選用至新門窗表單，並同步至全站分類選單。'}
+            </p>
+            <input
+              type="text"
+              autoFocus
+              required
+              value={catPromptDraft}
+              onChange={(e) => setCatPromptDraft(e.target.value)}
+              placeholder="輸入分類名稱（如：廚房門）"
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-orange-400 focus:outline-none"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCatPromptTarget(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={!catPromptDraft.trim()}
+                className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-400 disabled:opacity-40 text-slate-950 font-extrabold text-xs transition"
+              >
+                確認新增並套用
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

@@ -6,31 +6,32 @@ import {
   EyeOff,
   MapPin,
 } from 'lucide-react';
-import {
-  DOOR_CATEGORIES,
-  type DoorCategory,
-  type FloorMarker,
-  type FloorPlanData,
-  type ScheduleEntry,
+import type {
+  DoorCategory,
+  FloorMarker,
+  FloorPlanData,
+  ScheduleEntry,
 } from '../types/project';
 import {
   getEffectiveMarkerSchedule,
   getEffectiveMarkerUnit,
   roundTo,
 } from '../utils/calcEngine';
+import {
+  ADD_CUSTOM_CATEGORY_SENTINEL,
+  getCategoryBadgeClass,
+} from '../utils/categories';
 import { getUnitColor, isPublicUnit } from '../utils/geometry';
-import { CATEGORY_BADGE_COLORS } from './ScheduleTab';
 
 const SQM_TO_CAI = 10.89;
 
-const CATEGORY_ORDER: DoorCategory[] = [
+const BASE_CATEGORY_ORDER: DoorCategory[] = [
   '鋁門窗',
   '廁所木門',
   '房間木門',
   '玄關大門',
   '工作陽台三合一門',
   '防火門',
-  '其他',
 ];
 
 interface MatrixGroupRow {
@@ -60,6 +61,8 @@ interface FloorMatrixTableProps {
   residentialUnits: string[];
   allUnitsList: string[];
   scheduleDict: Record<string, ScheduleEntry>;
+  customCategories: string[];
+  allCategories: DoorCategory[];
   searchQuery: string;
   highlightedCode: string | null;
   hiddenRowKeys: Set<string>;
@@ -67,6 +70,7 @@ interface FloorMatrixTableProps {
   onToggleCategoryVisibility: (rowKeys: string[], showAll: boolean) => void;
   onHighlightCode: (code: string | null) => void;
   onUpdateMarker: (markerId: string, patch: Partial<FloorMarker>) => void;
+  onRequestNewCategoryForMarker?: (markerId: string) => void;
 }
 
 export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
@@ -74,6 +78,8 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
   residentialUnits,
   allUnitsList,
   scheduleDict,
+  customCategories,
+  allCategories,
   searchQuery,
   highlightedCode,
   hiddenRowKeys,
@@ -81,6 +87,7 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
   onToggleCategoryVisibility,
   onHighlightCode,
   onUpdateMarker,
+  onRequestNewCategoryForMarker,
 }) => {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [expandedRowKey, setExpandedRowKey] = useState<string | null>(null);
@@ -130,9 +137,16 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
         singleM = roundTo(perim3 * sides, 2);
         formulaLabel = sides === 2 ? '(H×2+W)×雙面' : 'H×2+W';
       } else {
+        const isWin = spec.category.includes('窗');
         const sides = spec.need_interior_caulk ? 2 : 1;
-        singleM = roundTo(perim4 * sides, 2);
-        formulaLabel = '(H+W)×2';
+        singleM = roundTo((isWin ? perim4 : perim3) * sides, 2);
+        formulaLabel = isWin
+          ? sides === 2
+            ? '(H+W)×2×雙面'
+            : '(H+W)×2'
+          : sides === 2
+            ? '(H×2+W)×雙面'
+            : 'H×2+W';
       }
 
       const singleCai =
@@ -188,7 +202,19 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
       byCat.set(row.category, list);
     }
 
-    return CATEGORY_ORDER.filter((cat) => (byCat.get(cat)?.length ?? 0) > 0).map((cat) => {
+    const orderedCategories: DoorCategory[] = [
+      ...BASE_CATEGORY_ORDER,
+      ...customCategories,
+      ...Array.from(byCat.keys()).filter(
+        (c) =>
+          !BASE_CATEGORY_ORDER.includes(c) &&
+          c !== '其他' &&
+          !customCategories.includes(c)
+      ),
+      '其他',
+    ];
+
+    return orderedCategories.filter((cat) => (byCat.get(cat)?.length ?? 0) > 0).map((cat) => {
       const rows = (byCat.get(cat) || []).sort((a, b) =>
         a.code.localeCompare(b.code, 'zh-Hant', { numeric: true })
       );
@@ -206,7 +232,7 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
         showCai: cat === '鋁門窗' || cat === '工作陽台三合一門',
       };
     });
-  }, [floor.markers, floor.zones, scheduleDict, searchQuery, floorsMult]);
+  }, [floor.markers, floor.zones, scheduleDict, customCategories, searchQuery, floorsMult]);
 
   const toggleGroup = (cat: string) => {
     setCollapsedGroups((prev) => ({ ...prev, [cat]: !prev[cat] }));
@@ -255,9 +281,10 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                     <ChevronDown className="w-4 h-4 text-sky-400" />
                   )}
                   <span
-                    className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full border ${
-                      CATEGORY_BADGE_COLORS[group.category]
-                    }`}
+                    className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                      group.category,
+                      customCategories
+                    )}`}
                   >
                     {group.category}
                   </span>
@@ -560,18 +587,30 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                                             <select
                                               aria-label="修改工項分類"
                                               value={spec.category}
-                                              onChange={(e) =>
-                                                onUpdateMarker(mk.id, {
-                                                  override_category: e.target.value as DoorCategory,
-                                                })
-                                              }
+                                              onChange={(e) => {
+                                                if (
+                                                  e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL
+                                                ) {
+                                                  onRequestNewCategoryForMarker?.(mk.id);
+                                                } else {
+                                                  onUpdateMarker(mk.id, {
+                                                    override_category: e.target
+                                                      .value as DoorCategory,
+                                                  });
+                                                }
+                                              }}
                                               className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-[11px] text-slate-200 focus:border-sky-400 focus:outline-none"
                                             >
-                                              {DOOR_CATEGORIES.map((c) => (
+                                              {allCategories.map((c) => (
                                                 <option key={c} value={c}>
                                                   {c}
                                                 </option>
                                               ))}
+                                              {onRequestNewCategoryForMarker && (
+                                                <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>
+                                                  ＋ 新增自訂分類...
+                                                </option>
+                                              )}
                                             </select>
 
                                             <button
