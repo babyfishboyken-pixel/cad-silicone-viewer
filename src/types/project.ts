@@ -43,6 +43,12 @@ export interface SpaceLabel {
   y: number;
 }
 
+export interface UnitMarkerLabel {
+  unit: string;
+  x: number;
+  y: number;
+}
+
 export interface FloorMarker {
   id: string;
   code: string;
@@ -96,6 +102,7 @@ export interface FloorPlanData {
   };
   walls: WallSegment[];
   spaces?: SpaceLabel[];
+  unit_markers?: UnitMarkerLabel[];
   markers: FloorMarker[];
   bathrooms: BathroomMarker[];
   zones: ZoneShape[];

@@ -11,6 +11,7 @@ import type {
   SanitaryMode,
   ScheduleEntry,
   SpaceLabel,
+  UnitMarkerLabel,
   WallSegment,
   WorkspaceState,
   ZoneShape,
@@ -267,6 +268,22 @@ function parseFloor(
     })
     .filter((s): s is SpaceLabel => s !== null && s.name !== '');
 
+  // Unit markers (optional in older cloud saves; viewer auto-computes fallback centroids if absent)
+  const rawUnitMarkers = Array.isArray(raw.unit_markers) ? raw.unit_markers : [];
+  const unit_markers: UnitMarkerLabel[] = rawUnitMarkers
+    .map((um) => {
+      const o = asObj(um);
+      if (!o) return null;
+      const unit = String(o.unit ?? o.name ?? o.label ?? '').trim();
+      if (!unit) return null;
+      return {
+        unit,
+        x: num(o.x),
+        y: num(o.y),
+      };
+    })
+    .filter((u): u is UnitMarkerLabel => u !== null);
+
   // Markers
   const rawMarkers = Array.isArray(raw.markers) ? raw.markers : [];
   const markers: FloorMarker[] = rawMarkers
@@ -429,6 +446,7 @@ function parseFloor(
     bounds: { minX, minY, maxX, maxY },
     walls,
     spaces,
+    ...(unit_markers.length > 0 ? { unit_markers } : {}),
     markers,
     bathrooms,
     zones,
@@ -1227,6 +1245,15 @@ export function buildGasSavePayload(
       x: roundTo(s.x, 1),
       y: roundTo(s.y, 1),
     })),
+    ...(fl.unit_markers && fl.unit_markers.length > 0
+      ? {
+          unit_markers: fl.unit_markers.map((u) => ({
+            unit: u.unit,
+            x: roundTo(u.x, 1),
+            y: roundTo(u.y, 1),
+          })),
+        }
+      : {}),
     markers: fl.markers.map((m) => {
       const effUnit = getEffectiveMarkerUnit(m, fl.zones);
       const spec = getEffectiveMarkerSchedule(m, state.schedule_dict);

@@ -1106,6 +1106,7 @@ export function App() {
             onAddUnit={handleAddUnit}
             onUpdateUnitsList={handleUpdateUnitsList}
             onAddCustomCategory={handleAddCustomCategory}
+            onAddScheduleEntry={handleAddScheduleEntry}
             onChangeStdFloors={(n) =>
               handleUpdateStandardFloor((prev) => ({ ...prev, multiplier: n }))
             }
@@ -1205,6 +1206,7 @@ export function App() {
               onAddUnit={handleAddUnit}
               onUpdateUnitsList={handleUpdateUnitsList}
               onAddCustomCategory={handleAddCustomCategory}
+              onAddScheduleEntry={handleAddScheduleEntry}
               headerBadge={`非標準層 ×${inspectedFloor.multiplier}`}
               onCloseModal={() => {
                 setInspectFloorId(null);
