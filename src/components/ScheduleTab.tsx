@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ChevronDown,
-  ChevronUp,
+  ChevronRight,
   Eye,
   EyeOff,
   MapPin,
@@ -456,275 +456,334 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
         )}
       </div>
 
-      {/* Dictionary Cards Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        {entries.map((entry) => {
-          const isOpen = expandedCode === entry.code;
-          const usage = usageByCode[entry.code] || {
-            totalQty: 0,
-            ignoredQty: 0,
-            activeQty: 0,
-            totalM: 0,
-            cai: 0,
-          };
-          const singlePerim = roundTo(2 * (entry.width + entry.height), 2);
-          const singleCai = roundTo(entry.width * entry.height * 10.89, 1);
+      {/* Expandable Dictionary Matrix Table */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden shadow-lg shadow-slate-950/40">
+        {entries.length === 0 ? (
+          <div className="p-10 text-center text-sm text-slate-500">
+            找不到符合條件的門窗編號
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-xs min-w-[500px] sm:min-w-0">
+              <thead>
+                <tr className="bg-slate-900/95 border-b border-slate-800 text-[11px] font-semibold text-slate-400">
+                  <th className="sticky left-0 z-10 bg-slate-900 px-3 py-2.5 text-left whitespace-nowrap border-r border-slate-800/70">
+                    編號 / 尺寸
+                  </th>
+                  <th className="px-2.5 py-2.5 text-left whitespace-nowrap">工項分類</th>
+                  <th className="px-2.5 py-2.5 text-left whitespace-nowrap">全案 / 忽略 / 實際</th>
+                  <th className="px-3 py-2.5 text-right whitespace-nowrap">總米數 / 才數</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {entries.map((entry) => {
+                  const isOpen = expandedCode === entry.code;
+                  const usage = usageByCode[entry.code] || {
+                    totalQty: 0,
+                    ignoredQty: 0,
+                    activeQty: 0,
+                    totalM: 0,
+                    cai: 0,
+                  };
+                  const singlePerim = roundTo(2 * (entry.width + entry.height), 2);
+                  const singleCai = roundTo(entry.width * entry.height * 10.89, 1);
+                  const showCai =
+                    entry.category === '鋁門窗' || entry.category === '工作陽台三合一門';
 
-          return (
-            <div
-              key={entry.code}
-              className={`rounded-2xl border transition overflow-hidden ${
-                isOpen
-                  ? 'bg-slate-900 border-sky-500/60 shadow-lg shadow-sky-950/30'
-                  : 'bg-slate-900/75 border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              {/* Card Summary Row */}
-              <button
-                type="button"
-                onClick={() => setExpandedCode(isOpen ? null : entry.code)}
-                className="w-full text-left px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono text-base font-extrabold text-white tracking-tight">
-                      {entry.code}
-                    </span>
-                    <span
-                      className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
-                        entry.category,
-                        customCategories
-                      )}`}
-                    >
-                      {entry.category}
-                    </span>
-                    {entry.need_interior_caulk && (
-                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/30">
-                        含室內側
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="text-xs text-slate-400 truncate">
-                    {entry.label || '未命名門窗'} · 寬{' '}
-                    <span className="text-slate-200 font-semibold">{entry.width.toFixed(2)}m</span> × 高{' '}
-                    <span className="text-slate-200 font-semibold">{entry.height.toFixed(2)}m</span>
-                  </div>
-
-                  <div className="flex items-center gap-3 text-[11px] text-slate-400">
-                    <span>
-                      矽膠 <strong className="text-sky-300">{usage.totalM.toLocaleString()} M</strong>
-                    </span>
-                    {(entry.category === '鋁門窗' || entry.category === '工作陽台三合一門') && (
-                      <span>
-                        面積 <strong className="text-amber-300">{usage.cai.toLocaleString()} 才</strong>
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="shrink-0 p-2 rounded-xl bg-slate-800/70 text-slate-400">
-                  {isOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                </div>
-              </button>
-
-              {/* Clickable Count Pills: 全案 X / 忽略 Y / 實際總數 Z */}
-              <div className="px-4 pb-3.5 pt-0.5 flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setDetailModal({ code: entry.code, filter: 'all' })}
-                  aria-label={`${entry.code} 全案明細`}
-                  className="px-2.5 py-1 rounded-full bg-slate-950/90 hover:bg-slate-800 border border-slate-700/90 text-[11px] font-semibold text-slate-200 inline-flex items-center gap-1 transition"
-                >
-                  <span className="text-slate-400">全案</span>
-                  <strong className="font-mono text-white">{usage.totalQty}</strong>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailModal({ code: entry.code, filter: 'ignored' })}
-                  aria-label={`${entry.code} 忽略明細`}
-                  className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold inline-flex items-center gap-1 transition ${
-                    usage.ignoredQty > 0
-                      ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/50 text-rose-200'
-                      : 'bg-slate-950/50 hover:bg-slate-900 border-slate-800 text-slate-500'
-                  }`}
-                >
-                  <span>忽略</span>
-                  <strong className="font-mono">{usage.ignoredQty}</strong>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailModal({ code: entry.code, filter: 'active' })}
-                  aria-label={`${entry.code} 實際總數明細`}
-                  className="px-2.5 py-1 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200 inline-flex items-center gap-1 transition"
-                >
-                  <span>實際總數</span>
-                  <strong className="font-mono text-emerald-300">{usage.activeQty}</strong>
-                </button>
-              </div>
-
-              {/* Inline Expanded Editor */}
-              {isOpen && (
-                <div className="px-4 pb-4 pt-3 border-t border-slate-800/90 bg-slate-950/60 space-y-3.5">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="text-[11px] font-medium text-slate-400">寬度 Width (m)</label>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateEntry(entry.code, {
-                              width: Math.max(0.1, roundTo(entry.width - 0.05, 2)),
-                            })
-                          }
-                          className="w-9 h-10 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
-                        >
-                          -
-                        </button>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0.05"
-                          value={entry.width}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            if (Number.isFinite(val) && val > 0) {
-                              onUpdateEntry(entry.code, { width: val });
-                            }
-                          }}
-                          className="w-full h-10 text-center rounded-lg bg-slate-900 border border-slate-700 text-sm font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateEntry(entry.code, {
-                              width: roundTo(entry.width + 0.05, 2),
-                            })
-                          }
-                          className="w-9 h-10 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
-                        >
-                          +
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-[11px] font-medium text-slate-400">高度 Height (m)</label>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateEntry(entry.code, {
-                              height: Math.max(0.1, roundTo(entry.height - 0.05, 2)),
-                            })
-                          }
-                          className="w-9 h-10 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
-                        >
-                          -
-                        </button>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0.05"
-                          value={entry.height}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            if (Number.isFinite(val) && val > 0) {
-                              onUpdateEntry(entry.code, { height: val });
-                            }
-                          }}
-                          className="w-full h-10 text-center rounded-lg bg-slate-900 border border-slate-700 text-sm font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateEntry(entry.code, {
-                              height: roundTo(entry.height + 0.05, 2),
-                            })
-                          }
-                          className="w-9 h-10 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
-                        >
-                          +
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="text-[11px] font-medium text-slate-400 flex items-center gap-1">
-                        <SlidersHorizontal className="w-3 h-3" />
-                        工項分類
-                      </label>
-                      <select
-                        value={entry.category}
-                        aria-label={`${entry.code} 工項分類`}
-                        onChange={(e) => {
-                          if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
-                            setCatPromptDraft('');
-                            setCatPromptTarget({ type: 'entry', code: entry.code });
-                          } else {
-                            onUpdateEntry(entry.code, {
-                              category: e.target.value as DoorCategory,
-                            });
-                          }
-                        }}
-                        className="w-full h-10 rounded-lg bg-slate-900 border border-slate-700 px-3 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
-                      >
-                        {allCategories.map((cat) => (
-                          <option key={cat} value={cat}>
-                            {cat}
-                          </option>
-                        ))}
-                        <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>＋ 新增自訂分類...</option>
-                      </select>
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-[11px] font-medium text-slate-400">室內側施作規則</label>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateEntry(entry.code, {
-                            need_interior_caulk: !entry.need_interior_caulk,
-                          })
-                        }
-                        className={`w-full h-10 rounded-lg border px-3 flex items-center justify-between text-xs font-semibold transition ${
-                          entry.need_interior_caulk
-                            ? 'bg-teal-500/15 border-teal-500/50 text-teal-200'
-                            : 'bg-slate-900 border-slate-700 text-slate-400'
+                  return (
+                    <React.Fragment key={entry.code}>
+                      <tr
+                        onClick={() => setExpandedCode(isOpen ? null : entry.code)}
+                        className={`cursor-pointer transition ${
+                          isOpen
+                            ? 'bg-sky-950/35'
+                            : 'hover:bg-slate-900/70'
                         }`}
                       >
-                        <span>施作室內側矽利康</span>
-                        <span
-                          className={`w-9 h-5 rounded-full p-0.5 transition flex items-center ${
-                            entry.need_interior_caulk
-                              ? 'bg-teal-400 justify-end'
-                              : 'bg-slate-700 justify-start'
+                        {/* 編號 / 尺寸 (sticky left) */}
+                        <td
+                          className={`sticky left-0 z-10 px-3 py-2.5 border-r border-slate-800/70 ${
+                            isOpen ? 'bg-slate-900' : 'bg-slate-950/95'
                           }`}
                         >
-                          <span className="w-4 h-4 rounded-full bg-slate-950 block shadow" />
-                        </span>
-                      </button>
-                    </div>
-                  </div>
+                          <div className="flex items-start gap-1.5 min-w-[112px] max-w-[155px] sm:max-w-[200px]">
+                            <span className="mt-0.5 text-slate-400 shrink-0">
+                              {isOpen ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-sky-400" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              )}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="font-mono text-sm font-extrabold text-white leading-tight">
+                                {entry.code}
+                              </div>
+                              <div className="text-[10px] text-slate-400 font-mono whitespace-nowrap mt-0.5">
+                                {entry.width.toFixed(2)}×{entry.height.toFixed(2)}m
+                                {entry.label ? (
+                                  <span className="font-sans text-slate-500 ml-1 truncate inline-block align-bottom max-w-[78px] sm:max-w-[115px]">
+                                    {entry.label}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
 
-                  <div className="flex items-center justify-between text-[11px] text-slate-400 bg-slate-900/90 rounded-lg px-3 py-2 border border-slate-800">
-                    <span>單樘四邊周長：{singlePerim} M</span>
-                    <span>單樘面積：{singleCai} 才</span>
-                  </div>
-                </div>
-              )}
-            </div>
-          );
-        })}
+                        {/* 工項分類 */}
+                        <td className="px-2.5 py-2.5 whitespace-nowrap">
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                                entry.category,
+                                customCategories
+                              )}`}
+                            >
+                              {entry.category}
+                            </span>
+                            {entry.need_interior_caulk && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/30">
+                                室內側
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* 全案 / 忽略 / 實際 (Clickable Pills) */}
+                        <td className="px-2.5 py-2.5 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDetailModal({ code: entry.code, filter: 'all' });
+                              }}
+                              aria-label={`${entry.code} 全案明細`}
+                              className="px-2 py-0.5 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-700/90 text-[10px] font-semibold text-slate-200 inline-flex items-center gap-1 transition"
+                            >
+                              <span className="text-slate-400">全案</span>
+                              <strong className="font-mono text-white">{usage.totalQty}</strong>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDetailModal({ code: entry.code, filter: 'ignored' });
+                              }}
+                              aria-label={`${entry.code} 忽略明細`}
+                              className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold inline-flex items-center gap-1 transition ${
+                                usage.ignoredQty > 0
+                                  ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/50 text-rose-200'
+                                  : 'bg-slate-950/60 hover:bg-slate-900 border-slate-800 text-slate-500'
+                              }`}
+                            >
+                              <span>忽略</span>
+                              <strong className="font-mono">{usage.ignoredQty}</strong>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDetailModal({ code: entry.code, filter: 'active' });
+                              }}
+                              aria-label={`${entry.code} 實際總數明細`}
+                              className="px-2 py-0.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[10px] font-semibold text-emerald-200 inline-flex items-center gap-1 transition"
+                            >
+                              <span>實際</span>
+                              <strong className="font-mono text-emerald-300">{usage.activeQty}</strong>
+                            </button>
+                          </div>
+                        </td>
+
+                        {/* 總米數 / 才數 */}
+                        <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                          <div className="font-bold text-sky-300">
+                            {usage.totalM.toLocaleString()} M
+                          </div>
+                          {showCai && (
+                            <div className="text-[10px] text-amber-300/90 mt-0.5">
+                              {usage.cai.toLocaleString()} 才
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+
+                      {/* Inline Expanded Editor Row */}
+                      {isOpen && (
+                        <tr className="bg-slate-900/95">
+                          <td colSpan={4} className="p-0 border-t border-sky-500/30">
+                            <div className="sticky left-0 max-w-[calc(100vw-2rem)] sm:max-w-none px-3.5 py-3.5 space-y-3 bg-slate-900/95">
+                              <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+                                <div className="space-y-1">
+                                  <label className="text-[11px] font-medium text-slate-400">
+                                    寬度 Width (m)
+                                  </label>
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateEntry(entry.code, {
+                                          width: Math.max(0.1, roundTo(entry.width - 0.05, 2)),
+                                        })
+                                      }
+                                      className="w-8 h-9 shrink-0 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
+                                    >
+                                      -
+                                    </button>
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      min="0.05"
+                                      value={entry.width}
+                                      onChange={(e) => {
+                                        const val = parseFloat(e.target.value);
+                                        if (Number.isFinite(val) && val > 0) {
+                                          onUpdateEntry(entry.code, { width: val });
+                                        }
+                                      }}
+                                      className="w-full min-w-0 h-9 text-center rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateEntry(entry.code, {
+                                          width: roundTo(entry.width + 0.05, 2),
+                                        })
+                                      }
+                                      className="w-8 h-9 shrink-0 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="space-y-1">
+                                  <label className="text-[11px] font-medium text-slate-400">
+                                    高度 Height (m)
+                                  </label>
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateEntry(entry.code, {
+                                          height: Math.max(0.1, roundTo(entry.height - 0.05, 2)),
+                                        })
+                                      }
+                                      className="w-8 h-9 shrink-0 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
+                                    >
+                                      -
+                                    </button>
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      min="0.05"
+                                      value={entry.height}
+                                      onChange={(e) => {
+                                        const val = parseFloat(e.target.value);
+                                        if (Number.isFinite(val) && val > 0) {
+                                          onUpdateEntry(entry.code, { height: val });
+                                        }
+                                      }}
+                                      className="w-full min-w-0 h-9 text-center rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateEntry(entry.code, {
+                                          height: roundTo(entry.height + 0.05, 2),
+                                        })
+                                      }
+                                      className="w-8 h-9 shrink-0 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
+                                <div className="space-y-1">
+                                  <label className="text-[11px] font-medium text-slate-400 flex items-center gap-1">
+                                    <SlidersHorizontal className="w-3 h-3" />
+                                    工項分類
+                                  </label>
+                                  <select
+                                    value={entry.category}
+                                    aria-label={`${entry.code} 工項分類`}
+                                    onChange={(e) => {
+                                      if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
+                                        setCatPromptDraft('');
+                                        setCatPromptTarget({ type: 'entry', code: entry.code });
+                                      } else {
+                                        onUpdateEntry(entry.code, {
+                                          category: e.target.value as DoorCategory,
+                                        });
+                                      }
+                                    }}
+                                    className="w-full h-9 rounded-lg bg-slate-950 border border-slate-700 px-3 text-xs sm:text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
+                                  >
+                                    {allCategories.map((cat) => (
+                                      <option key={cat} value={cat}>
+                                        {cat}
+                                      </option>
+                                    ))}
+                                    <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>
+                                      ＋ 新增自訂分類...
+                                    </option>
+                                  </select>
+                                </div>
+
+                                <div className="space-y-1">
+                                  <label className="text-[11px] font-medium text-slate-400">
+                                    室內側施作規則
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateEntry(entry.code, {
+                                        need_interior_caulk: !entry.need_interior_caulk,
+                                      })
+                                    }
+                                    className={`w-full h-9 rounded-lg border px-3 flex items-center justify-between text-xs font-semibold transition ${
+                                      entry.need_interior_caulk
+                                        ? 'bg-teal-500/15 border-teal-500/50 text-teal-200'
+                                        : 'bg-slate-950 border-slate-700 text-slate-400'
+                                    }`}
+                                  >
+                                    <span>施作室內側矽利康</span>
+                                    <span
+                                      className={`w-9 h-5 rounded-full p-0.5 transition flex items-center ${
+                                        entry.need_interior_caulk
+                                          ? 'bg-teal-400 justify-end'
+                                          : 'bg-slate-700 justify-start'
+                                      }`}
+                                    >
+                                      <span className="w-4 h-4 rounded-full bg-slate-950 block shadow" />
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between text-[11px] text-slate-400 bg-slate-950/90 rounded-lg px-3 py-1.5 border border-slate-800">
+                                <span>
+                                  單樘四邊周長：<strong className="font-mono text-slate-200">{singlePerim} M</strong>
+                                </span>
+                                <span>
+                                  單樘面積：<strong className="font-mono text-amber-300">{singleCai} 才</strong>
+                                </span>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
-
-      {entries.length === 0 && (
-        <div className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">
-          找不到符合條件的門窗編號
-        </div>
-      )}
 
       {/* Modal: Per-Code Distribution Detail (全案 / 忽略 / 實際總數) */}
       {detailModal && (() => {

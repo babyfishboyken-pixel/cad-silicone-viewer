@@ -49,42 +49,42 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
   }, [floors]);
 
   return (
-    <div className="space-y-4 pb-6">
-      {/* Header Summary */}
-      <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3">
+    <div className="space-y-3 pb-6">
+      {/* Compact Header Summary */}
+      <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 sm:p-3.5 flex flex-wrap items-center justify-between gap-2.5">
         <div>
-          <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
+          <h2 className="text-sm sm:text-base font-bold text-slate-100 flex items-center gap-2">
             <Building2 className="w-4 h-4 text-sky-400" />
             非標準層管理
           </h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            獨立控制 1F、夾層、地下室與屋突層是否併入總表，並可點入個別樓層微調 2D 圖與門窗標點
+          <p className="text-[11px] text-slate-400 mt-0.5">
+            已啟用樓層自動置頂；可調整層數、設為標準層或點入微調 2D 圖
           </p>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          <div className="px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs flex items-center gap-1.5">
-            <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400 shrink-0" />
-            <span className="text-amber-200/80">目前標準層：</span>
-            <strong className="text-amber-200 truncate max-w-[180px] sm:max-w-[260px]">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <div className="px-2.5 py-1 rounded-xl bg-amber-500/10 border border-amber-500/35 text-[11px] flex items-center gap-1">
+            <Star className="w-3 h-3 text-amber-400 fill-amber-400 shrink-0" />
+            <span className="text-amber-200/80">標準層：</span>
+            <strong className="text-amber-200 truncate max-w-[150px] sm:max-w-[240px]">
               {standardFloorName}
             </strong>
             <span className="font-mono text-amber-300 font-bold">×{standardFloorMultiplier}</span>
           </div>
-          <div className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs">
-            <span className="text-slate-400">已啟用 </span>
-            <strong className="text-emerald-400">{activeCount}</strong>
-            <span className="text-slate-500"> / {floors.length} 組</span>
+          <div className="px-2.5 py-1 rounded-xl bg-slate-950 border border-slate-800 text-[11px]">
+            <span className="text-slate-400">啟用 </span>
+            <strong className="text-emerald-400 font-mono">{activeCount}</strong>
+            <span className="text-slate-500 font-mono">/{floors.length}</span>
           </div>
-          <div className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs">
+          <div className="px-2.5 py-1 rounded-xl bg-slate-950 border border-slate-800 text-[11px]">
             <span className="text-slate-400">合計 </span>
-            <strong className="text-sky-400">{totalLayers}</strong>
+            <strong className="text-sky-400 font-mono">{totalLayers}</strong>
             <span className="text-slate-500"> 層</span>
           </div>
         </div>
       </div>
 
-      {/* Non-Standard Floor Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+      {/* Compact Non-Standard Floor Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
         {sortedFloors.map((floor) => {
           const activeMarkers = floor.markers.filter((m) => !m.ignored);
           let alumM = 0;
@@ -102,31 +102,33 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
           return (
             <div
               key={floor.id}
-              className={`rounded-2xl border p-4 space-y-3.5 transition ${
+              className={`rounded-xl border p-3 space-y-2 transition ${
                 floor.enabled
-                  ? 'bg-slate-900 border-sky-500/40 shadow-md shadow-sky-950/20'
-                  : 'bg-slate-900/50 border-slate-800/80 opacity-80'
+                  ? 'bg-slate-900 border-sky-500/40 shadow-sm shadow-sky-950/20'
+                  : 'bg-slate-900/50 border-slate-800/80 opacity-75'
               }`}
             >
               {/* Top Row: Title & Toggle */}
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h3 className="text-sm font-bold text-white">{floor.name}</h3>
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <h3 className="text-[13px] font-bold text-white leading-snug">{floor.name}</h3>
                     {floor.is_duplicate_standard && (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                        <AlertTriangle className="w-3 h-3" />
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                        <AlertTriangle className="w-2.5 h-2.5" />
                         重複標準層
                       </span>
                     )}
                     {floor.enabled && !floor.is_duplicate_standard && (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                        <CheckCircle2 className="w-3 h-3" />
-                        已併入總表
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                        <CheckCircle2 className="w-2.5 h-2.5" />
+                        已併入
                       </span>
                     )}
                   </div>
-                  {floor.hint && <p className="text-xs text-slate-400">{floor.hint}</p>}
+                  {floor.hint && (
+                    <p className="text-[11px] text-slate-400 truncate">{floor.hint}</p>
+                  )}
                 </div>
 
                 <button
@@ -135,7 +137,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                   role="switch"
                   aria-checked={floor.enabled}
                   aria-label={`切換 ${floor.name} 併入總表`}
-                  className={`shrink-0 w-12 h-7 rounded-full p-1 transition flex items-center ${
+                  className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center ${
                     floor.enabled ? 'bg-sky-500 justify-end' : 'bg-slate-700 justify-start'
                   }`}
                 >
@@ -143,73 +145,67 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                 </button>
               </div>
 
-              {/* Metrics Grid */}
-              <div className="grid grid-cols-3 gap-2 text-center">
-                <div className="rounded-xl bg-slate-950/80 border border-slate-800/90 py-2 px-1">
-                  <div className="text-[10px] text-slate-500">單層門窗</div>
-                  <div className="text-sm font-bold text-slate-100 mt-0.5">
-                    {activeMarkers.length} 樘
-                  </div>
-                </div>
-                <div className="rounded-xl bg-slate-950/80 border border-slate-800/90 py-2 px-1">
-                  <div className="text-[10px] text-slate-500">單層鋁窗</div>
-                  <div className="text-sm font-bold text-sky-300 mt-0.5">
-                    {roundTo(alumM, 1)} M
-                  </div>
-                </div>
-                <div className="rounded-xl bg-slate-950/80 border border-slate-800/90 py-2 px-1">
-                  <div className="text-[10px] text-slate-500">防火門 / 浴廁</div>
-                  <div className="text-sm font-bold text-slate-200 mt-0.5">
-                    {fireCnt} / {activeBaths}
-                  </div>
-                </div>
+              {/* Compact Single-Line Info Strip */}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2.5 py-1 rounded-lg bg-slate-950/75 border border-slate-800/80 text-[11px] text-slate-400">
+                <span className="whitespace-nowrap">
+                  門窗 <strong className="font-mono text-slate-100">{activeMarkers.length}</strong> 樘
+                </span>
+                <span className="text-slate-700">·</span>
+                <span className="whitespace-nowrap">
+                  鋁窗 <strong className="font-mono text-sky-300">{roundTo(alumM, 1)}</strong> M
+                </span>
+                <span className="text-slate-700">·</span>
+                <span className="whitespace-nowrap">
+                  防火門 <strong className="font-mono text-slate-200">{fireCnt}</strong> / 浴廁{' '}
+                  <strong className="font-mono text-cyan-300">{activeBaths}</strong>
+                </span>
               </div>
 
-              {/* Multiplier Stepper & Action Buttons */}
-              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-800/80">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs text-slate-400">樓層乘數</span>
-                  <div className="flex items-center rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
+              {/* Compact Bottom Action Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] text-slate-400">層數</span>
+                  <div className="flex items-center rounded-lg bg-slate-950 border border-slate-800 overflow-hidden">
                     <button
                       type="button"
                       onClick={() =>
                         onChangeMultiplier(floor.id, Math.max(1, floor.multiplier - 1))
                       }
-                      className="w-8 h-8 flex items-center justify-center text-slate-300 hover:bg-slate-800 active:bg-slate-700"
+                      className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800 active:bg-slate-700"
                       aria-label="減少乘數"
                     >
-                      <Minus className="w-3.5 h-3.5" />
+                      <Minus className="w-3 h-3" />
                     </button>
-                    <span className="w-9 text-center font-mono text-sm font-bold text-white">
+                    <span className="w-8 text-center font-mono text-xs font-bold text-white">
                       ×{floor.multiplier}
                     </span>
                     <button
                       type="button"
                       onClick={() => onChangeMultiplier(floor.id, floor.multiplier + 1)}
-                      className="w-8 h-8 flex items-center justify-center text-slate-300 hover:bg-slate-800 active:bg-slate-700"
+                      className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800 active:bg-slate-700"
                       aria-label="增加乘數"
                     >
-                      <Plus className="w-3.5 h-3.5" />
+                      <Plus className="w-3 h-3" />
                     </button>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 w-full sm:w-auto">
+                <div className="flex items-center gap-1.5 flex-1 sm:flex-initial justify-end">
                   <button
                     type="button"
                     onClick={() => onSetAsStandardFloor(floor.id)}
-                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 active:scale-[0.99] text-amber-300 text-xs font-bold border border-amber-500/40 whitespace-nowrap transition"
+                    className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 active:scale-[0.99] text-amber-300 text-[11px] font-bold border border-amber-500/40 whitespace-nowrap transition"
                   >
-                    <Star className="w-3.5 h-3.5 fill-amber-400/80" />
+                    <Star className="w-3 h-3 fill-amber-400/80 shrink-0" />
                     ⭐ 設為標準層
                   </button>
 
                   <button
                     type="button"
                     onClick={() => onInspectFloor(floor.id)}
-                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-semibold border border-slate-700 whitespace-nowrap transition"
+                    className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] font-semibold border border-slate-700 whitespace-nowrap transition"
                   >
-                    <MapIcon className="w-3.5 h-3.5" />
+                    <MapIcon className="w-3 h-3 shrink-0" />
                     2D 圖與微調
                   </button>
                 </div>

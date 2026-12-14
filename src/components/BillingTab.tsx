@@ -186,7 +186,10 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             ${summary.self_total.toLocaleString()}
           </div>
           <div className="text-[11px] text-slate-400 mt-1 flex items-center justify-between">
-            <span>標準層 {space_bases.standard_floors}F · {space_bases.total_units} 戶 · {space_bases.total_baths} 浴</span>
+            <span>
+              標準層 {space_bases.standard_floors}F · {space_bases.total_units} 戶 ·{' '}
+              {space_bases.total_baths} 浴 · {space_bases.total_kitchens} 廚
+            </span>
           </div>
         </div>
 
@@ -264,91 +267,140 @@ export const BillingTab: React.FC<BillingTabProps> = ({
       </div>
 
       {/* ================================================================ */}
-      {/* SUB-TAB 1: 📊 報價總覽                                           */}
+      {/* SUB-TAB 1: 📊 報價總覽 (High-Density Engineering Matrix Table)   */}
       {/* ================================================================ */}
       {subTab === 'overview' && (
         <>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {enabledItems.map((item) => {
-              const row = computedMap.get(item.id);
-              if (!row) return null;
+          {enabledItems.length > 0 ? (
+            <div className="rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden shadow-lg shadow-slate-950/30">
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
+                      <th className="sticky left-0 z-10 bg-slate-900 text-left py-2.5 pl-3.5 pr-2.5 font-bold text-slate-200 border-r border-slate-800/80 min-w-[168px] sm:min-w-[230px]">
+                        工項名稱
+                      </th>
+                      <th className="py-2.5 px-2.5 text-right font-semibold text-slate-300">
+                        實作數量
+                      </th>
+                      <th className="py-2.5 px-2.5 text-right font-semibold text-slate-300">
+                        單價
+                      </th>
+                      <th className="py-2.5 pl-2.5 pr-3.5 text-right font-bold text-emerald-300">
+                        小計金額
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/75">
+                    {enabledItems.map((item) => {
+                      const row = computedMap.get(item.id);
+                      if (!row) return null;
 
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => openEditor(item)}
-                  className="text-left rounded-2xl p-4 border bg-slate-900/90 border-slate-800 hover:border-sky-500/60 active:scale-[0.995] transition flex flex-col justify-between gap-3"
-                >
-                  <div className="space-y-1.5 w-full">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="font-bold text-sm text-white leading-snug flex items-center gap-1.5 flex-wrap">
-                        <span>{item.name}</span>
-                        {item.kind === 'cad_custom_category' && item.custom_category_name && (
-                          <span
-                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
-                              item.custom_category_name,
-                              customCategories
-                            )}`}
-                          >
-                            自訂分類 ·{' '}
-                            {computed.cad_metrics.custom_category_metrics?.[
-                              item.custom_category_name
-                            ]?.qty ?? 0}{' '}
-                            樘
-                          </span>
-                        )}
-                        {item.manual_qty_override != null && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                            手動固定
-                          </span>
-                        )}
-                      </div>
-                      <span className="shrink-0 text-[10px] px-2 py-0.5 rounded-full bg-slate-950 border border-slate-800 text-slate-400">
-                        {item.category_group}
-                      </span>
-                    </div>
+                      return (
+                        <tr
+                          key={item.id}
+                          onClick={() => openEditor(item)}
+                          className="group cursor-pointer hover:bg-sky-500/10 active:bg-sky-500/15 transition"
+                        >
+                          {/* Column 1: 工項名稱 (Sticky Left) */}
+                          <td className="sticky left-0 z-10 bg-slate-950 group-hover:bg-[#0d1c2e] py-2.5 pl-3.5 pr-2.5 border-r border-slate-800/80 transition">
+                            <div className="space-y-0.5 max-w-[210px] sm:max-w-[340px]">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-bold text-slate-100 text-xs sm:text-[13px] leading-snug">
+                                  {item.name}
+                                </span>
+                                <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400 whitespace-nowrap">
+                                  {item.category_group}
+                                </span>
+                                {item.kind === 'cad_custom_category' &&
+                                  item.custom_category_name && (
+                                    <span
+                                      className={`text-[9.5px] font-bold px-1.5 py-0.5 rounded-full border whitespace-nowrap ${getCategoryBadgeClass(
+                                        item.custom_category_name,
+                                        customCategories
+                                      )}`}
+                                    >
+                                      {computed.cad_metrics.custom_category_metrics?.[
+                                        item.custom_category_name
+                                      ]?.qty ?? 0}{' '}
+                                      樘
+                                    </span>
+                                  )}
+                                {item.manual_qty_override != null && (
+                                  <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 whitespace-nowrap">
+                                    手動
+                                  </span>
+                                )}
+                              </div>
+                              {item.note && (
+                                <div className="text-[10.5px] text-slate-400 truncate">
+                                  {item.note}
+                                </div>
+                              )}
+                            </div>
+                          </td>
 
-                    <div className="flex items-baseline justify-between gap-2 pt-1">
-                      <div className="text-xs text-slate-400 flex items-center gap-2 flex-wrap">
-                        <span>
-                          <strong className="text-slate-100 font-mono text-sm">
-                            {row.effective_qty.toLocaleString()}
-                          </strong>{' '}
-                          {row.unit}
-                        </span>
-                        {row.loss_factor !== 1 && (
-                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-sky-300 font-mono">
-                            損耗×{row.loss_factor}
-                          </span>
-                        )}
-                        <span className="text-slate-500">×</span>
-                        <span className="font-mono text-slate-300">
-                          ${row.unit_price.toLocaleString()}/{row.unit}
-                        </span>
-                      </div>
+                          {/* Column 2: 實作數量 */}
+                          <td className="py-2.5 px-2.5 text-right font-mono whitespace-nowrap align-middle">
+                            <div className="font-bold text-slate-100">
+                              {row.effective_qty.toLocaleString()}{' '}
+                              <span className="text-[10.5px] font-sans text-slate-400">
+                                {row.unit}
+                              </span>
+                            </div>
+                            {row.loss_factor !== 1 && (
+                              <div className="text-[10px] text-sky-300/80">
+                                損耗×{row.loss_factor}
+                              </div>
+                            )}
+                          </td>
 
-                      <div className="font-mono text-lg font-extrabold text-emerald-300 shrink-0">
-                        ${row.amount.toLocaleString()}
-                      </div>
-                    </div>
-                  </div>
+                          {/* Column 3: 單價 */}
+                          <td className="py-2.5 px-2.5 text-right font-mono text-slate-300 whitespace-nowrap align-middle">
+                            ${row.unit_price.toLocaleString()}
+                          </td>
 
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80 text-[11px] text-slate-400 w-full">
-                    <span className="truncate">
-                      {item.note ? `備註：${item.note}` : '點擊編輯資料來源、單價與備註'}
-                    </span>
-                    <span className="shrink-0 text-sky-400/80 inline-flex items-center gap-1 text-[10px] font-semibold">
-                      <Pencil className="w-3 h-3" />
-                      編輯
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          {enabledItems.length === 0 && (
+                          {/* Column 4: 小計金額 */}
+                          <td className="py-2.5 pl-2.5 pr-3.5 text-right font-mono whitespace-nowrap align-middle">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <span className="text-sm font-extrabold text-emerald-300">
+                                ${row.amount.toLocaleString()}
+                              </span>
+                              <Pencil className="w-3 h-3 text-slate-600 group-hover:text-sky-400 transition shrink-0" />
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot className="border-t-2 border-slate-700/90 bg-slate-900/95">
+                    <tr>
+                      <td
+                        colSpan={3}
+                        className="py-2.5 px-3.5 text-right text-xs font-bold text-slate-300 whitespace-nowrap"
+                      >
+                        未稅總計（共 {enabledItems.length} 項）
+                      </td>
+                      <td className="py-2.5 pl-2.5 pr-3.5 text-right font-mono text-base font-extrabold text-emerald-300 whitespace-nowrap">
+                        ${summary.self_total.toLocaleString()}
+                      </td>
+                    </tr>
+                    <tr className="border-t border-slate-800/90 bg-slate-950/90">
+                      <td
+                        colSpan={3}
+                        className="py-2.5 px-3.5 text-right text-xs font-extrabold text-sky-200 whitespace-nowrap"
+                      >
+                        含稅總計（5% 營業稅 ${summary.self_tax_5pct.toLocaleString()}）
+                      </td>
+                      <td className="py-2.5 pl-2.5 pr-3.5 text-right font-mono text-base font-extrabold text-white whitespace-nowrap">
+                        ${summary.self_total_with_tax.toLocaleString()}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          ) : (
             <div className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">
               目前尚未啟用任何請款工項
             </div>

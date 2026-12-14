@@ -275,170 +275,222 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
         )}
       </div>
 
-      {/* Equipment & Non-Window Items Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-        {equipmentItems.map((item) => {
-          const preview = evaluateBillingItem(item, space_bases, formula_scope, cad_metrics);
-          const isExpanded = expandedItemId === item.id;
-          const isManualOverride = item.manual_qty_override != null;
+      {/* Equipment & Non-Window Items — High-Density Matrix Table */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden shadow-lg shadow-slate-950/30">
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-xs">
+            <thead>
+              <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
+                <th className="py-2.5 pl-3 pr-2 text-center font-bold text-slate-300 w-14">
+                  啟用
+                </th>
+                <th className="py-2.5 px-2 text-left font-bold text-slate-200 min-w-[148px] sm:min-w-[220px]">
+                  品項名稱 / 基準
+                </th>
+                <th className="py-2.5 px-2 text-center font-semibold text-slate-300">
+                  數量調整
+                </th>
+                <th className="py-2.5 pl-2 pr-3 text-right font-semibold text-slate-300">
+                  單位 / 操作
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/75">
+              {equipmentItems.map((item) => {
+                const preview = evaluateBillingItem(item, space_bases, formula_scope, cad_metrics);
+                const isExpanded = expandedItemId === item.id;
+                const isManualOverride = item.manual_qty_override != null;
 
-          return (
-            <div
-              key={item.id}
-              className={`rounded-2xl border transition overflow-hidden ${
-                item.enabled
-                  ? 'bg-slate-900 border-slate-700/90 shadow-md shadow-slate-950/30'
-                  : 'bg-slate-900/45 border-slate-800/80 opacity-70'
-              }`}
-            >
-              {/* Card Top Row */}
-              <div className="p-4 space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-sm font-bold text-white leading-snug">{item.name}</h3>
-                      {isManualOverride && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                          手動覆寫
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-xs text-slate-400 flex items-center gap-2 flex-wrap">
-                      <span>
-                        實作{' '}
-                        <strong className="font-mono text-slate-100 text-sm">
-                          {preview.effective_qty.toLocaleString()}
-                        </strong>{' '}
-                        {item.unit}
-                      </span>
-                      <span className="text-slate-600">×</span>
-                      <span className="font-mono text-slate-300">
-                        ${item.unit_price.toLocaleString()}/{item.unit}
-                      </span>
-                      <span className="text-slate-600">=</span>
-                      <strong
-                        className={`font-mono text-sm font-extrabold ${
-                          item.enabled ? 'text-emerald-300' : 'text-slate-500'
-                        }`}
-                      >
-                        ${preview.amount.toLocaleString()}
-                      </strong>
-                    </div>
-                  </div>
+                const basisLabel = isManualOverride
+                  ? '手動指定'
+                  : item.kind === 'exhaust_hood'
+                    ? '排煙罩配料'
+                    : item.kind === 'toilet_base' || item.kind === 'undermount_basin'
+                      ? item.sanitary_config?.mode === 'all_dry'
+                        ? '依總浴廁數'
+                        : item.sanitary_config?.mode === 'master_only'
+                          ? '依總戶數'
+                          : item.sanitary_config?.mode === 'per_unit'
+                            ? '各戶自訂'
+                            : '手動指定'
+                      : item.link_mode === 'per_bath'
+                        ? '依總浴廁數'
+                        : item.link_mode === 'per_unit'
+                          ? '依總戶數'
+                          : item.link_mode === 'per_kitchen'
+                            ? '依總廚房數'
+                            : item.link_mode === 'per_floor'
+                              ? '依總樓層數'
+                              : '手動指定';
 
-                  {/* Enable / Disable Toggle Switch */}
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={item.enabled}
-                    aria-label={`啟用或停用 ${item.name}`}
-                    onClick={() => onUpdateBillingItem({ ...item, enabled: !item.enabled })}
-                    className={`shrink-0 w-12 h-7 rounded-full p-1 transition flex items-center ${
-                      item.enabled ? 'bg-sky-500 justify-end' : 'bg-slate-700 justify-start'
-                    }`}
-                  >
-                    <span className="w-5 h-5 rounded-full bg-white shadow block" />
-                  </button>
-                </div>
-
-                {/* Quick Controls Strip: Direct Quantity Override / Price / Expand Detail */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] text-slate-400">數量</span>
-                    <div className="flex items-center rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
-                      <button
-                        type="button"
-                        aria-label={`減少 ${item.name} 數量`}
-                        onClick={() => {
-                          const next = Math.max(0, Math.round(preview.raw_qty) - 1);
-                          onUpdateBillingItem({ ...item, manual_qty_override: next });
-                        }}
-                        className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800"
-                      >
-                        <Minus className="w-3.5 h-3.5" />
-                      </button>
-                      <input
-                        type="number"
-                        min="0"
-                        step="1"
-                        aria-label={`${item.name} 數量輸入`}
-                        value={isManualOverride ? item.manual_qty_override ?? 0 : preview.raw_qty}
-                        onChange={(e) => {
-                          const raw = e.target.value;
-                          if (raw === '') {
-                            onUpdateBillingItem({ ...item, manual_qty_override: null });
-                          } else {
-                            onUpdateBillingItem({
-                              ...item,
-                              manual_qty_override: Math.max(0, Number(raw) || 0),
-                            });
-                          }
-                        }}
-                        className="w-16 h-7 text-center bg-transparent text-xs font-mono font-bold text-white focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        aria-label={`增加 ${item.name} 數量`}
-                        onClick={() => {
-                          const next = Math.round(preview.raw_qty) + 1;
-                          onUpdateBillingItem({ ...item, manual_qty_override: next });
-                        }}
-                        className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    {isManualOverride && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateBillingItem({ ...item, manual_qty_override: null })
-                        }
-                        title="還原自動連動計算"
-                        className="p-1.5 rounded-lg bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setExpandedItemId(isExpanded ? null : item.id)}
-                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                return (
+                  <React.Fragment key={item.id}>
+                    <tr
+                      className={`transition ${
+                        !item.enabled
+                          ? 'opacity-45 bg-slate-950/40'
+                          : isExpanded
+                            ? 'bg-sky-500/10'
+                            : 'hover:bg-slate-900/70'
+                      }`}
                     >
-                      {isExpanded ? (
-                        <>
-                          <ChevronUp className="w-3.5 h-3.5" />
-                          收合細項
-                        </>
-                      ) : (
-                        <>
-                          <ChevronDown className="w-3.5 h-3.5" />
-                          配料與單價
-                        </>
-                      )}
-                    </button>
+                      {/* Col 1: 啟用 Toggle */}
+                      <td className="py-2.5 pl-3 pr-2 text-center align-middle">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={item.enabled}
+                          aria-label={`啟用或停用 ${item.name}`}
+                          onClick={() => onUpdateBillingItem({ ...item, enabled: !item.enabled })}
+                          className={`mx-auto w-10 h-5.5 rounded-full p-0.5 transition flex items-center ${
+                            item.enabled ? 'bg-sky-500 justify-end' : 'bg-slate-700 justify-start'
+                          }`}
+                        >
+                          <span className="w-4.5 h-4.5 rounded-full bg-white shadow block" />
+                        </button>
+                      </td>
 
-                    {item.kind === 'block' && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteBillingItem(item.id)}
-                        aria-label={`刪除 ${item.name}`}
-                        className="p-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 transition"
-                        title="移除此設備品項"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
+                      {/* Col 2: 品項名稱 / 基準 */}
+                      <td className="py-2.5 px-2 align-middle">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedItemId(isExpanded ? null : item.id)}
+                          className="text-left group space-y-0.5 max-w-[180px] sm:max-w-[290px]"
+                        >
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold text-slate-100 group-hover:text-sky-300 transition leading-snug">
+                              {item.name}
+                            </span>
+                            {isManualOverride && (
+                              <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 whitespace-nowrap">
+                                手動覆寫
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10.5px] text-slate-400 flex items-center gap-1.5 flex-wrap">
+                            <span className="px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 text-slate-300">
+                              {basisLabel}
+                            </span>
+                            <span className="font-mono text-slate-400">
+                              ${item.unit_price.toLocaleString()}
+                            </span>
+                            <span className="text-slate-600">·</span>
+                            <span
+                              className={`font-mono font-bold ${
+                                item.enabled ? 'text-emerald-300' : 'text-slate-500'
+                              }`}
+                            >
+                              ${preview.amount.toLocaleString()}
+                            </span>
+                          </div>
+                        </button>
+                      </td>
 
-              {/* Expanded Configuration Drawer Inline */}
-              {isExpanded && (
-                <div className="px-4 pb-4 pt-3 border-t border-slate-800 bg-slate-950/70 space-y-3.5">
+                      {/* Col 3: 數量調整 (- [input] +) */}
+                      <td className="py-2.5 px-2 text-center align-middle whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <div className="inline-flex items-center rounded-lg bg-slate-900 border border-slate-700/90 overflow-hidden">
+                            <button
+                              type="button"
+                              aria-label={`減少 ${item.name} 數量`}
+                              onClick={() => {
+                                const next = Math.max(0, Math.round(preview.raw_qty) - 1);
+                                onUpdateBillingItem({ ...item, manual_qty_override: next });
+                              }}
+                              className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <input
+                              type="number"
+                              min="0"
+                              step="1"
+                              aria-label={`${item.name} 數量輸入`}
+                              value={isManualOverride ? item.manual_qty_override ?? 0 : preview.raw_qty}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                if (raw === '') {
+                                  onUpdateBillingItem({ ...item, manual_qty_override: null });
+                                } else {
+                                  onUpdateBillingItem({
+                                    ...item,
+                                    manual_qty_override: Math.max(0, Number(raw) || 0),
+                                  });
+                                }
+                              }}
+                              className="w-14 h-7 text-center bg-transparent text-xs font-mono font-bold text-white focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              aria-label={`增加 ${item.name} 數量`}
+                              onClick={() => {
+                                const next = Math.round(preview.raw_qty) + 1;
+                                onUpdateBillingItem({ ...item, manual_qty_override: next });
+                              }}
+                              className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          </div>
+                          {isManualOverride && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateBillingItem({ ...item, manual_qty_override: null })
+                              }
+                              title="還原自動連動計算"
+                              aria-label={`還原 ${item.name} 自動數量`}
+                              className="p-1.5 rounded-lg bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+
+                      {/* Col 4: 單位 / 操作 */}
+                      <td className="py-2.5 pl-2 pr-3 text-right align-middle whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-[11px] font-semibold text-slate-300">
+                            {item.unit}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedItemId(isExpanded ? null : item.id)}
+                            aria-label={`展開或收合 ${item.name} 細項`}
+                            className={`p-1.5 rounded-lg border text-[11px] transition ${
+                              isExpanded
+                                ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                                : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-sky-300'
+                            }`}
+                            title={isExpanded ? '收合配料與單價' : '展開配料與單價'}
+                          >
+                            {isExpanded ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          {item.kind === 'block' && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteBillingItem(item.id)}
+                              aria-label={`刪除 ${item.name}`}
+                              className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 transition"
+                              title="移除此設備品項"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+
+                    {/* Expanded Configuration Row Inline */}
+                    {isExpanded && (
+                      <tr className="bg-slate-900/95">
+                        <td colSpan={4} className="px-3.5 py-3.5">
+                          <div className="space-y-3">
                   <div className="grid grid-cols-3 gap-2">
                     <div className="space-y-1">
                       <label className="text-[11px] text-slate-400">單價 ($)</label>
@@ -751,11 +803,16 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                     placeholder="輸入施工備註（選填）..."
                     className="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-600 focus:border-sky-400 focus:outline-none"
                   />
-                </div>
-              )}
-            </div>
-          );
-        })}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       {/* Equipment & Blocks Library Drawer */}
