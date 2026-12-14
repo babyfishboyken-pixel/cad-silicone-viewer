@@ -90,6 +90,8 @@ export interface FloorPlanData {
   is_duplicate_standard?: boolean;
   hint?: string;
   y_up?: boolean; // true for CAD coordinates (Y increases upward), false for SVG screen coords
+  bath_count_override?: number | null; // optional manual total bath count for this floor
+  bath_unit_overrides?: Record<string, number>; // optional per-unit bath counts override for this floor
   bounds: {
     minX: number;
     minY: number;

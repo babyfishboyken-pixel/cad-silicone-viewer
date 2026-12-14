@@ -62,6 +62,9 @@ interface FloorMatrixTableProps {
   scheduleDict: Record<string, ScheduleEntry>;
   searchQuery: string;
   highlightedCode: string | null;
+  hiddenRowKeys: Set<string>;
+  onToggleRowVisibility: (rowKey: string) => void;
+  onToggleCategoryVisibility: (rowKeys: string[], showAll: boolean) => void;
   onHighlightCode: (code: string | null) => void;
   onUpdateMarker: (markerId: string, patch: Partial<FloorMarker>) => void;
 }
@@ -73,6 +76,9 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
   scheduleDict,
   searchQuery,
   highlightedCode,
+  hiddenRowKeys,
+  onToggleRowVisibility,
+  onToggleCategoryVisibility,
   onHighlightCode,
   onUpdateMarker,
 }) => {
@@ -220,63 +226,111 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
     <div className="space-y-3">
       {groupedData.map((group) => {
         const collapsed = Boolean(collapsedGroups[group.category]);
+        const groupRowKeys = group.rows.map((r) => r.key);
+        const hiddenCount = groupRowKeys.filter((k) => hiddenRowKeys.has(k)).length;
+        const visibleCount = groupRowKeys.length - hiddenCount;
+        const visState: 'all' | 'partial' | 'none' =
+          hiddenCount === 0
+            ? 'all'
+            : visibleCount === 0
+              ? 'none'
+              : 'partial';
+
         return (
           <div
             key={group.category}
             className="rounded-2xl border border-slate-800 bg-slate-950/75 overflow-hidden"
           >
-            {/* Category Group Header Bar */}
-            <button
-              type="button"
-              onClick={() => toggleGroup(group.category)}
-              className="w-full px-3.5 py-2.5 bg-slate-900/95 hover:bg-slate-800/80 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-left transition"
-            >
-              <div className="flex items-center gap-2">
-                {collapsed ? (
-                  <ChevronRight className="w-4 h-4 text-slate-400" />
-                ) : (
-                  <ChevronDown className="w-4 h-4 text-sky-400" />
-                )}
-                <span
-                  className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full border ${
-                    CATEGORY_BADGE_COLORS[group.category]
-                  }`}
-                >
-                  {group.category}
-                </span>
-                <span className="text-[11px] text-slate-400">{group.rows.length} 種編號</span>
-              </div>
+            {/* Category Group Header Bar with Independent Eye Master Toggle */}
+            <div className="px-3.5 py-2 bg-slate-900/95 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => toggleGroup(group.category)}
+                className="flex-1 min-w-0 flex flex-wrap items-center justify-between gap-2 text-left hover:opacity-90 transition py-0.5"
+              >
+                <div className="flex items-center gap-2">
+                  {collapsed ? (
+                    <ChevronRight className="w-4 h-4 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-sky-400" />
+                  )}
+                  <span
+                    className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full border ${
+                      CATEGORY_BADGE_COLORS[group.category]
+                    }`}
+                  >
+                    {group.category}
+                  </span>
+                  <span className="text-[11px] text-slate-400">{group.rows.length} 種編號</span>
+                </div>
 
-              <div className="text-xs font-semibold text-slate-300 flex items-center gap-1.5 flex-wrap">
-                <span>
-                  每層 <strong className="text-white font-mono">{group.sumPerFloor}</strong> 處
-                </span>
-                <span className="text-slate-600">・</span>
-                <span>
-                  共 <strong className="text-sky-300 font-mono">{group.sumTotal}</strong> 處
-                </span>
-                <span className="text-slate-600">・</span>
-                <span>
-                  小計{' '}
-                  <strong className="text-emerald-300 font-mono">
-                    {group.sumM.toLocaleString()}
-                  </strong>{' '}
-                  米
-                </span>
-                {group.showCai && (
-                  <>
-                    <span className="text-slate-600">/</span>
-                    <span>
-                      拆紙{' '}
-                      <strong className="text-amber-300 font-mono">
-                        {group.sumCai.toLocaleString()}
-                      </strong>{' '}
-                      才
-                    </span>
-                  </>
+                <div className="text-xs font-semibold text-slate-300 flex items-center gap-1.5 flex-wrap">
+                  <span>
+                    每層 <strong className="text-white font-mono">{group.sumPerFloor}</strong> 處
+                  </span>
+                  <span className="text-slate-600">・</span>
+                  <span>
+                    共 <strong className="text-sky-300 font-mono">{group.sumTotal}</strong> 處
+                  </span>
+                  <span className="text-slate-600">・</span>
+                  <span>
+                    小計{' '}
+                    <strong className="text-emerald-300 font-mono">
+                      {group.sumM.toLocaleString()}
+                    </strong>{' '}
+                    米
+                  </span>
+                  {group.showCai && (
+                    <>
+                      <span className="text-slate-600">/</span>
+                      <span>
+                        拆紙{' '}
+                        <strong className="text-amber-300 font-mono">
+                          {group.sumCai.toLocaleString()}
+                        </strong>{' '}
+                        才
+                      </span>
+                    </>
+                  )}
+                </div>
+              </button>
+
+              {/* Category-level 2D Visibility Master Switch (stops propagation) */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  // If all visible -> hide all; if partially hidden or all hidden -> show all
+                  onToggleCategoryVisibility(groupRowKeys, visState !== 'all');
+                }}
+                aria-label={`${group.category} 2D 圖面顯示總開關`}
+                title={
+                  visState === 'all'
+                    ? `點擊隱藏全部「${group.category}」圖面標點`
+                    : `點擊顯示全部「${group.category}」圖面標點`
+                }
+                className={`shrink-0 px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 transition ${
+                  visState === 'all'
+                    ? 'bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/40 text-sky-300'
+                    : visState === 'partial'
+                      ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/45 text-amber-300'
+                      : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-500'
+                }`}
+              >
+                {visState === 'none' ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" />
                 )}
-              </div>
-            </button>
+                <span>
+                  {visState === 'all'
+                    ? '全顯示'
+                    : visState === 'partial'
+                      ? `部分 (${visibleCount}/${groupRowKeys.length})`
+                      : '全隱藏'}
+                </span>
+              </button>
+            </div>
 
             {/* Scrollable Matrix Table */}
             {!collapsed && (
@@ -315,6 +369,7 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                     {group.rows.map((row) => {
                       const isExpanded = expandedRowKey === row.key;
                       const isHl = highlightedCode === row.code;
+                      const isRowHidden = hiddenRowKeys.has(row.key);
 
                       return (
                         <React.Fragment key={row.key}>
@@ -325,18 +380,48 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                               onHighlightCode(nextExpanded ? row.code : null);
                             }}
                             className={`cursor-pointer transition ${
-                              isHl || isExpanded
-                                ? 'bg-sky-500/15 hover:bg-sky-500/20'
-                                : 'hover:bg-slate-900/70'
+                              isRowHidden
+                                ? 'opacity-50 hover:opacity-80'
+                                : isHl || isExpanded
+                                  ? 'bg-sky-500/15 hover:bg-sky-500/20'
+                                  : 'hover:bg-slate-900/70'
                             }`}
                           >
-                            {/* Frozen Left Column: Code & Dimensions */}
+                            {/* Frozen Left Column: Per-Code Eye Toggle + Code & Dimensions */}
                             <td
-                              className={`sticky left-0 z-10 py-2.5 pl-3 pr-2.5 border-r border-slate-800/90 ${
+                              className={`sticky left-0 z-10 py-2.5 pl-2.5 pr-2.5 border-r border-slate-800/90 ${
                                 isHl || isExpanded ? 'bg-[#0e2238]' : 'bg-slate-950'
                               }`}
                             >
                               <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onToggleRowVisibility(row.key);
+                                  }}
+                                  aria-label={
+                                    isRowHidden
+                                      ? `顯示 ${row.code} 圖面標點`
+                                      : `隱藏 ${row.code} 圖面標點`
+                                  }
+                                  title={
+                                    isRowHidden
+                                      ? `在 2D 圖上顯示 ${row.code}`
+                                      : `在 2D 圖上隱藏 ${row.code}`
+                                  }
+                                  className={`p-1 rounded-lg transition shrink-0 ${
+                                    isRowHidden
+                                      ? 'text-slate-600 hover:text-slate-300 bg-slate-900'
+                                      : 'text-sky-400 hover:bg-sky-500/15'
+                                  }`}
+                                >
+                                  {isRowHidden ? (
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
                                 {isExpanded ? (
                                   <ChevronDown className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                                 ) : (
@@ -344,7 +429,9 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                                 )}
                                 <div className="min-w-0">
                                   <div className="font-mono font-extrabold text-white text-xs flex items-center gap-1">
-                                    <span>{row.code}</span>
+                                    <span className={isRowHidden ? 'line-through text-slate-400' : ''}>
+                                      {row.code}
+                                    </span>
                                     {row.ignoredCount > 0 && (
                                       <span className="text-[10px] text-rose-400 font-normal">
                                         (略{row.ignoredCount})

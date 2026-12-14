@@ -42,6 +42,7 @@ import {
   type ZoneShape,
 } from '../types/project';
 import {
+  computeFloorBathStats,
   getEffectiveBathroomUnit,
   getEffectiveMarkerSchedule,
   getEffectiveMarkerUnit,
@@ -92,8 +93,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [fullscreen, setFullscreen] = useState(false);
   const [showZones, setShowZones] = useState(true);
   const [showAxisLines, setShowAxisLines] = useState(false);
+  const [highlightBaths, setHighlightBaths] = useState(false);
+  const [bathAdjustOpen, setBathAdjustOpen] = useState(false);
   const [showDeletedBaths, setShowDeletedBaths] = useState(false);
   const [detailViewMode, setDetailViewMode] = useState<DetailViewMode>('matrix');
+  const [hiddenRowKeys, setHiddenRowKeys] = useState<Set<string>>(() => new Set());
 
   // Unit manager modal & manually added units tracker
   const [unitManagerOpen, setUnitManagerOpen] = useState(false);
@@ -122,6 +126,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     zones: ZoneShape[];
     markers: FloorMarker[];
     bathrooms: BathroomMarker[];
+    bath_count_override?: number | null;
+    bath_unit_overrides?: Record<string, number>;
   }
   const MAX_HISTORY = 30;
   const [undoStack, setUndoStack] = useState<FloorHistorySnapshot[]>([]);
@@ -132,6 +138,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       zones: structuredClone(floor.zones),
       markers: structuredClone(floor.markers),
       bathrooms: structuredClone(floor.bathrooms),
+      bath_count_override: floor.bath_count_override,
+      bath_unit_overrides: floor.bath_unit_overrides
+        ? { ...floor.bath_unit_overrides }
+        : undefined,
     };
     setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), snap]);
     setRedoStack([]);
@@ -145,6 +155,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       zones: structuredClone(floor.zones),
       markers: structuredClone(floor.markers),
       bathrooms: structuredClone(floor.bathrooms),
+      bath_count_override: floor.bath_count_override,
+      bath_unit_overrides: floor.bath_unit_overrides
+        ? { ...floor.bath_unit_overrides }
+        : undefined,
     };
     setUndoStack((prev) => prev.slice(0, -1));
     setRedoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), curSnap]);
@@ -154,6 +168,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       zones: prevSnap.zones,
       markers: prevSnap.markers,
       bathrooms: prevSnap.bathrooms,
+      bath_count_override: prevSnap.bath_count_override,
+      bath_unit_overrides: prevSnap.bath_unit_overrides,
     }));
   };
 
@@ -164,6 +180,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       zones: structuredClone(floor.zones),
       markers: structuredClone(floor.markers),
       bathrooms: structuredClone(floor.bathrooms),
+      bath_count_override: floor.bath_count_override,
+      bath_unit_overrides: floor.bath_unit_overrides
+        ? { ...floor.bath_unit_overrides }
+        : undefined,
     };
     setRedoStack((prev) => prev.slice(0, -1));
     setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), curSnap]);
@@ -173,6 +193,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       zones: nextSnap.zones,
       markers: nextSnap.markers,
       bathrooms: nextSnap.bathrooms,
+      bath_count_override: nextSnap.bath_count_override,
+      bath_unit_overrides: nextSnap.bath_unit_overrides,
     }));
   };
 
@@ -236,16 +258,37 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<Point2D>({ x: 0, y: 0 });
 
-  // Reset pan/zoom & history when switching floors or loading a new project
+  // Reset pan/zoom, visibility & history when switching floors or loading a new project
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setPolyPoints([]);
     setRectDraft(null);
     setSelectedZoneId(null);
+    setHiddenRowKeys(new Set());
     setUndoStack([]);
     setRedoStack([]);
   }, [floor.id, bounds.minX, bounds.maxX, bounds.minY, bounds.maxY]);
+
+  const toggleRowVisibility = (rowKey: string) => {
+    setHiddenRowKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
+  };
+
+  const toggleCategoryVisibility = (rowKeys: string[], showAll: boolean) => {
+    setHiddenRowKeys((prev) => {
+      const next = new Set(prev);
+      for (const k of rowKeys) {
+        if (showAll) next.delete(k);
+        else next.add(k);
+      }
+      return next;
+    });
+  };
 
   // Drawing states
   const [rectDraft, setRectDraft] = useState<{ start: Point2D; current: Point2D } | null>(null);
@@ -398,9 +441,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     [floor.zones, selectedZoneId]
   );
 
-  // Pointer handlers on SVG
+  // Pointer handlers on SVG (only capture pointer during active drag/rect so clicks on child <g> markers/baths/zones always fire!)
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (pointersRef.current.size === 2) {
@@ -430,6 +472,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         moved: false,
       };
     } else if (toolMode === 'rect') {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
       const wPt = clientToWorld(e.clientX, e.clientY);
       gestureRef.current = {
         type: 'rect',
@@ -481,8 +528,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         e.clientX - gestureRef.current.startCenter.x,
         e.clientY - gestureRef.current.startCenter.y
       );
-      if (distPx > 6) {
+      if (distPx > 6 && !gestureRef.current.moved) {
         gestureRef.current.moved = true;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
       }
       if (gestureRef.current.moved) {
         const curW = vbWidth / zoom;
@@ -617,13 +669,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     [floor.bathrooms]
   );
 
-  // Sanity check counts for this floor
-  const activeBathsCount = floor.bathrooms.filter((b) => !b.deleted).length;
-  const activeToiletDoorsCount = floor.markers.filter((m) => {
-    if (m.ignored) return false;
-    return getEffectiveMarkerSchedule(m, scheduleDict).category === '廁所木門';
-  }).length;
+  // Sanity check counts for this floor (respecting ignored baths & manual bath overrides)
+  const floorBathStats = useMemo(
+    () => computeFloorBathStats(floor, scheduleDict, unitsList),
+    [floor, scheduleDict, unitsList]
+  );
+  const activeBathsCount = floorBathStats.bathsPerFloor;
+  const activeToiletDoorsCount = floorBathStats.toiletDoorsPerFloor;
   const bathParityMatch = activeBathsCount === activeToiletDoorsCount;
+  const hasManualBathOverride =
+    floor.bath_count_override != null ||
+    (floor.bath_unit_overrides != null && Object.keys(floor.bath_unit_overrides).length > 0);
+  const detectedActiveBathsRaw = floor.bathrooms.filter((b) => !b.deleted).length;
 
   const updateMarker = (markerId: string, patch: Partial<FloorMarker>) => {
     commitFloorChange((prev) => ({
@@ -633,9 +690,69 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   };
 
   const updateBath = (bathId: string, patch: Partial<BathroomMarker>) => {
+    commitFloorChange((prev) => {
+      const target = prev.bathrooms.find((b) => b.id === bathId);
+      const nextUnitOverrides = prev.bath_unit_overrides
+        ? { ...prev.bath_unit_overrides }
+        : undefined;
+      // Clear per-unit override for the affected unit so ignoring/restoring updates immediately
+      if (target && nextUnitOverrides) {
+        const effU = getEffectiveBathroomUnit(target, prev.zones);
+        delete nextUnitOverrides[effU];
+        if (patch.override_unit) delete nextUnitOverrides[patch.override_unit];
+      }
+      return {
+        ...prev,
+        bath_count_override: patch.deleted !== undefined ? null : prev.bath_count_override,
+        bath_unit_overrides:
+          nextUnitOverrides && Object.keys(nextUnitOverrides).length > 0
+            ? nextUnitOverrides
+            : undefined,
+        bathrooms: prev.bathrooms.map((b) => (b.id === bathId ? { ...b, ...patch } : b)),
+      };
+    });
+  };
+
+  const handleSetFloorBathTotalOverride = (nextTotal: number | null) => {
     commitFloorChange((prev) => ({
       ...prev,
-      bathrooms: prev.bathrooms.map((b) => (b.id === bathId ? { ...b, ...patch } : b)),
+      bath_count_override: nextTotal == null ? null : Math.max(0, Math.round(nextTotal)),
+    }));
+  };
+
+  const handleSetUnitBathOverride = (unit: string, nextCount: number) => {
+    const cleanCount = Math.max(0, Math.round(nextCount));
+    commitFloorChange((prev) => ({
+      ...prev,
+      bath_count_override: null,
+      bath_unit_overrides: {
+        ...(prev.bath_unit_overrides || {}),
+        [unit]: cleanCount,
+      },
+    }));
+  };
+
+  const handleAlignBathsToToiletDoors = () => {
+    const nextMap: Record<string, number> = {};
+    for (const u of Object.keys(floorBathStats.unitBathDistribution)) {
+      nextMap[u] = floorBathStats.toiletDoorsByUnit[u] ?? 0;
+    }
+    for (const [u, cnt] of Object.entries(floorBathStats.toiletDoorsByUnit)) {
+      nextMap[u] = cnt;
+    }
+    commitFloorChange((prev) => ({
+      ...prev,
+      bath_count_override: null,
+      bath_unit_overrides: nextMap,
+    }));
+  };
+
+  const handleResetBathOverrides = () => {
+    commitFloorChange((prev) => ({
+      ...prev,
+      bath_count_override: null,
+      bath_unit_overrides: undefined,
+      bathrooms: prev.bathrooms.map((b) => ({ ...b, deleted: false })),
     }));
   };
 
@@ -895,18 +1012,34 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   </span>
                 </div>
               )}
-              {/* Parity Verification Light */}
-              <div
-                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold ${
-                  bathParityMatch
-                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                    : 'bg-amber-500/15 border-amber-500/45 text-amber-300'
+              {/* Clickable Parity Verification Light -> One-click enables Bath Highlight Mode */}
+              <button
+                type="button"
+                onClick={() => {
+                  setToolMode('browse');
+                  setHighlightBaths((prev) => !prev);
+                }}
+                title="點擊一鍵在 2D 平面圖高亮所有偵測浴廁座標"
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition active:scale-[0.99] ${
+                  highlightBaths
+                    ? 'bg-amber-400 text-slate-950 border-amber-200 shadow-lg shadow-amber-950/40'
+                    : bathParityMatch
+                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                      : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/45 text-amber-300'
                 }`}
               >
                 {bathParityMatch ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <CheckCircle2
+                    className={`w-4 h-4 shrink-0 ${
+                      highlightBaths ? 'text-slate-950' : 'text-emerald-400'
+                    }`}
+                  />
                 ) : (
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <AlertTriangle
+                    className={`w-4 h-4 shrink-0 ${
+                      highlightBaths ? 'text-slate-950' : 'text-amber-400'
+                    }`}
+                  />
                 )}
                 <span>
                   浴廁 {activeBathsCount} 間 vs. 廁所木門 {activeToiletDoorsCount} 樘
@@ -916,7 +1049,31 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     ? '核對一致'
                     : `差 ${Math.abs(activeBathsCount - activeToiletDoorsCount)}`}
                 </span>
-              </div>
+                {hasManualBathOverride && (
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded font-extrabold ${
+                      highlightBaths
+                        ? 'bg-slate-950/20 text-slate-950'
+                        : 'bg-sky-500/20 text-sky-300'
+                    }`}
+                  >
+                    已手動調整
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setBathAdjustOpen((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition ${
+                  bathAdjustOpen
+                    ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                    : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-300'
+                }`}
+              >
+                <Pencil className="w-3.5 h-3.5 text-amber-400" />
+                調整浴廁數
+              </button>
             </div>
 
             {/* Standard Floor Count Stepper */}
@@ -947,6 +1104,108 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </div>
             )}
           </div>
+
+          {/* Expandable Manual Bath Count & Per-Unit Adjuster Panel */}
+          {bathAdjustOpen && (
+            <div className="rounded-xl bg-slate-950/90 border border-amber-500/35 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-amber-300">
+                  ✏️ 指定本層實際浴廁數（即時連動總浴廁基數與請款報價台）
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleAlignBathsToToiletDoors}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs transition"
+                  >
+                    ⚡ 以廁所木門數為準一鍵對齊（設為 {activeToiletDoorsCount} 間）
+                  </button>
+                  {(hasManualBathOverride || deletedBathsCount > 0) && (
+                    <button
+                      type="button"
+                      onClick={handleResetBathOverrides}
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      還原自動偵測
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-800">
+                <div className="flex items-center gap-2 text-xs text-slate-300">
+                  <span>本層實際浴廁總數</span>
+                  <div className="flex items-center rounded-xl bg-slate-900 border border-slate-700 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => handleSetFloorBathTotalOverride(Math.max(0, activeBathsCount - 1))}
+                      className="w-8 h-8 flex items-center justify-center text-slate-200 hover:bg-slate-800"
+                      aria-label="減少本層實際浴廁總數"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="px-3 font-mono text-sm font-extrabold text-amber-300">
+                      {activeBathsCount} 間
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleSetFloorBathTotalOverride(activeBathsCount + 1)}
+                      className="w-8 h-8 flex items-center justify-center text-slate-200 hover:bg-slate-800"
+                      aria-label="增加本層實際浴廁總數"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    （圖面有效標記：{detectedActiveBathsRaw} 間）
+                  </span>
+                </div>
+              </div>
+
+              {/* Per-Unit Bath Count Micro-Steppers */}
+              {Object.keys(floorBathStats.unitBathDistribution).length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                  <div className="text-[11px] text-slate-400">各戶浴廁數微調：</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(floorBathStats.unitBathDistribution)
+                      .sort(([a], [b]) => a.localeCompare(b, 'zh-Hant', { numeric: true }))
+                      .map(([u, cnt]) => (
+                        <div
+                          key={u}
+                          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-xl bg-slate-900 border border-slate-800 text-xs"
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ backgroundColor: getUnitColor(u) }}
+                          />
+                          <span className="font-mono font-bold text-slate-200">{u}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleSetUnitBathOverride(u, Math.max(0, cnt - 1))}
+                            className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center"
+                            aria-label={`減少 ${u} 浴廁數`}
+                          >
+                            -
+                          </button>
+                          <span className="font-mono font-bold text-cyan-300 min-w-[16px] text-center">
+                            {cnt}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleSetUnitBathOverride(u, cnt + 1)}
+                            className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center"
+                            aria-label={`增加 ${u} 浴廁數`}
+                          >
+                            +
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Per-unit bathroom distribution pills */}
           {floor.is_standard && (
@@ -1087,6 +1346,24 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   <span className="hidden sm:inline">重做</span>
                 </button>
               </div>
+
+              {/* One-Click Bath Highlight Mode Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  setToolMode('browse');
+                  setHighlightBaths((v) => !v);
+                }}
+                className={`px-2.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1 transition ${
+                  highlightBaths
+                    ? 'bg-amber-400 text-slate-950 border-amber-200 shadow'
+                    : 'bg-slate-950 border-slate-800 text-amber-300 hover:border-amber-500/50'
+                }`}
+                title="一鍵高亮顯示圖面上所有系統偵測到的浴廁座標，點擊可忽略誤判"
+              >
+                <span>🚽</span>
+                <span>顯示浴廁 ({activeBathsCount})</span>
+              </button>
 
               <button
                 type="button"
@@ -1528,14 +1805,34 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </g>
               )}
 
-              {/* Cyan Bathroom Markers */}
+              {/* Bathroom Markers (High-contrast pulsing amber/orange when highlightBaths ON) */}
               {floor.bathrooms.map((b) => {
-                if (b.deleted && !showDeletedBaths) return null;
+                if (b.deleted && !showDeletedBaths && !highlightBaths) return null;
                 const effUnit = getEffectiveBathroomUnit(b, floor.zones);
                 const isSelected = selectedBathId === b.id;
                 const isDraftGlow = draftHighlightIds.bathIds.has(b.id);
                 const scaleInv = unitScale / Math.sqrt(zoom);
-                const r = (isSelected || isDraftGlow ? 16 : 13) * scaleInv;
+                const r = (isSelected || isDraftGlow || highlightBaths ? 16.5 : 13) * scaleInv;
+
+                const fillCol = b.deleted
+                  ? '#475569'
+                  : highlightBaths
+                    ? '#f59e0b'
+                    : '#0891b2';
+                const strokeCol = isSelected
+                  ? '#ffffff'
+                  : isDraftGlow
+                    ? '#fde047'
+                    : highlightBaths
+                      ? b.deleted
+                        ? '#94a3b8'
+                        : '#fef08a'
+                      : '#67e8f9';
+                const textCol = b.deleted
+                  ? '#cbd5e1'
+                  : highlightBaths
+                    ? '#0f172a'
+                    : '#ecfeff';
 
                 return (
                   <g
@@ -1545,10 +1842,31 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       if (toolMode !== 'browse' || gestureRef.current.moved) return;
                       ev.stopPropagation();
                       setSelectedMarkerId(null);
+                      setSelectedZoneId(null);
                       setSelectedBathId(b.id);
                     }}
                     className={toolMode === 'browse' ? 'cursor-pointer' : 'pointer-events-none'}
+                    opacity={b.deleted ? 0.42 : 1}
                   >
+                    {/* High-visibility amber/orange pulsing halo in Bath Highlight Mode */}
+                    {highlightBaths && !b.deleted && (
+                      <>
+                        <circle
+                          r={r * 2.15}
+                          fill="#f97316"
+                          fillOpacity={0.22}
+                          stroke="#fbbf24"
+                          strokeWidth={2 * scaleInv}
+                          strokeDasharray={`${4 * scaleInv} ${3 * scaleInv}`}
+                        />
+                        <circle
+                          r={r * 1.5}
+                          fill="#fbbf24"
+                          fillOpacity={0.32}
+                          className="animate-pulse"
+                        />
+                      </>
+                    )}
                     {isDraftGlow && (
                       <circle
                         r={r * 1.6}
@@ -1564,28 +1882,28 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       width={r * 2}
                       height={r * 1.44}
                       rx={r * 0.45}
-                      fill={b.deleted ? '#475569' : '#0891b2'}
-                      fillOpacity={b.deleted ? 0.55 : 0.92}
-                      stroke={isSelected ? '#ffffff' : isDraftGlow ? '#fde047' : '#67e8f9'}
-                      strokeWidth={(isSelected || isDraftGlow ? 2.6 : 1.4) * scaleInv}
+                      fill={fillCol}
+                      fillOpacity={b.deleted ? 0.55 : 0.96}
+                      stroke={strokeCol}
+                      strokeWidth={(isSelected || isDraftGlow || highlightBaths ? 2.6 : 1.4) * scaleInv}
                     />
                     <text
                       y={1 * scaleInv}
                       textAnchor="middle"
                       dominantBaseline="central"
-                      fill="#ecfeff"
+                      fill={textCol}
                       fontSize={9.5 * scaleInv}
-                      fontWeight="800"
+                      fontWeight="900"
                       textDecoration={b.deleted ? 'line-through' : undefined}
                     >
                       {b.label}
                     </text>
                     <text
-                      y={r * 1.25}
+                      y={r * 1.28}
                       textAnchor="middle"
-                      fill={getUnitColor(effUnit)}
-                      fontSize={7.5 * scaleInv}
-                      fontWeight="700"
+                      fill={highlightBaths && !b.deleted ? '#fde047' : getUnitColor(effUnit)}
+                      fontSize={7.8 * scaleInv}
+                      fontWeight="800"
                     >
                       {effUnit}
                     </text>
@@ -1593,8 +1911,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 );
               })}
 
-              {/* Door & Window Markers */}
+              {/* Door & Window Markers (Respecting category & per-code visibility eye toggles) */}
               {floor.markers.map((m) => {
+                const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+                const rowKey = `${spec.category}__${m.code}`;
+                if (hiddenRowKeys.has(rowKey)) return null;
+
                 const effUnit = getEffectiveMarkerUnit(m, floor.zones);
                 const unitCol = getUnitColor(effUnit);
                 const isSelected = selectedMarkerId === m.id;
@@ -1675,14 +1997,27 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </button>
             </div>
 
-            {/* Mode Helper Badge (Top Left) */}
-            <div className="absolute top-3 left-3 pointer-events-none flex items-center gap-1.5">
-              <span className="px-2.5 py-1 rounded-lg bg-slate-950/85 border border-slate-800 text-[11px] font-semibold text-slate-300 backdrop-blur">
-                {toolMode === 'browse' && '🖐️ 單指平移 · 雙指縮放 · 點選標點或已畫框線編輯'}
-                {toolMode === 'rect' && `⬜ 拖曳框選歸入「${targetUnit}」`}
-                {toolMode === 'polygon' &&
-                  `⬠ 點擊放頂點歸入「${targetUnit}」(${polyPoints.length} 點)`}
+            {/* Mode Helper & Visibility Status Badges (Top Left) */}
+            <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5 max-w-[78%]">
+              <span className="pointer-events-none px-2.5 py-1 rounded-lg bg-slate-950/85 border border-slate-800 text-[11px] font-semibold text-slate-300 backdrop-blur">
+                {highlightBaths
+                  ? '🚽 顯示浴廁模式：點擊亮黃標記可「忽略誤判」或切換戶別'
+                  : toolMode === 'browse'
+                    ? '🖐️ 單指平移 · 雙指縮放 · 點選標點或已畫框線編輯'
+                    : toolMode === 'rect'
+                      ? `⬜ 拖曳框選歸入「${targetUnit}」`
+                      : `⬠ 點擊放頂點歸入「${targetUnit}」(${polyPoints.length} 點)`}
               </span>
+              {hiddenRowKeys.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setHiddenRowKeys(new Set())}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-[11px] font-bold text-amber-200 backdrop-blur flex items-center gap-1"
+                >
+                  <Eye className="w-3 h-3" />
+                  已隱藏 {hiddenRowKeys.size} 種編號（點此全顯示）
+                </button>
+              )}
             </div>
 
             {/* Selected Drawn Zone Floating Action Bar */}
@@ -1841,6 +2176,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 scheduleDict={scheduleDict}
                 searchQuery={summarySearch}
                 highlightedCode={highlightedCode}
+                hiddenRowKeys={hiddenRowKeys}
+                onToggleRowVisibility={toggleRowVisibility}
+                onToggleCategoryVisibility={toggleCategoryVisibility}
                 onHighlightCode={setHighlightedCode}
                 onUpdateMarker={updateMarker}
               />
@@ -1848,21 +2186,43 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {summaryCards.map((card) => {
                   const isHl = highlightedCode === card.code;
+                  const cardRowKey = `${card.category}__${card.code}`;
+                  const isHidden = hiddenRowKeys.has(cardRowKey);
                   return (
-                    <button
+                    <div
                       key={card.code}
-                      type="button"
                       onClick={() =>
                         setHighlightedCode((prev) => (prev === card.code ? null : card.code))
                       }
-                      className={`w-full text-left rounded-xl p-3 border transition ${
-                        isHl
-                          ? 'bg-sky-500/15 border-sky-400 shadow-md shadow-sky-950/40'
-                          : 'bg-slate-950/70 border-slate-800/90 hover:border-slate-700'
+                      className={`w-full text-left rounded-xl p-3 border transition cursor-pointer ${
+                        isHidden
+                          ? 'bg-slate-950/40 border-slate-800/60 opacity-55'
+                          : isHl
+                            ? 'bg-sky-500/15 border-sky-400 shadow-md shadow-sky-950/40'
+                            : 'bg-slate-950/70 border-slate-800/90 hover:border-slate-700'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleRowVisibility(cardRowKey);
+                            }}
+                            className={`p-1 rounded-lg transition ${
+                              isHidden
+                                ? 'text-slate-500 bg-slate-900'
+                                : 'text-sky-400 hover:bg-sky-500/15'
+                            }`}
+                            title={isHidden ? `顯示 ${card.code}` : `隱藏 ${card.code}`}
+                          >
+                            {isHidden ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
                           <span className="font-mono text-sm font-extrabold text-white">
                             {card.code}
                           </span>
@@ -1899,7 +2259,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                             </span>
                           ))}
                       </div>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
@@ -2312,12 +2672,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 {selectedBath.deleted ? (
                   <>
                     <RotateCcw className="w-4 h-4" />
-                    復原此浴廁標記
+                    ↩️ 還原此浴廁（納入計算）
                   </>
                 ) : (
                   <>
                     <Trash2 className="w-4 h-4" />
-                    刪除此誤判浴廁
+                    🚫 忽略此誤判浴廁
                   </>
                 )}
               </button>

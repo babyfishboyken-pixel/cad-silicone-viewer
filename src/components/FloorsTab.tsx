@@ -9,7 +9,7 @@ import {
   Star,
 } from 'lucide-react';
 import type { FloorPlanData, ScheduleEntry } from '../types/project';
-import { getEffectiveMarkerSchedule, roundTo } from '../utils/calcEngine';
+import { computeFloorBathStats, getEffectiveMarkerSchedule, roundTo } from '../utils/calcEngine';
 
 interface FloorsTabProps {
   standardFloorName: string;
@@ -84,7 +84,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
               fireCnt += 1;
             }
           }
-          const activeBaths = floor.bathrooms.filter((b) => !b.deleted).length;
+          const activeBaths = computeFloorBathStats(floor, scheduleDict, []).bathsPerFloor;
 
           return (
             <div

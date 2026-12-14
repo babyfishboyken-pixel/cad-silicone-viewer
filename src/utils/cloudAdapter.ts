@@ -388,6 +388,15 @@ function parseFloor(
           ? '與標準層圖面重複，預設關閉以避免重複算量'
           : undefined,
     y_up: raw.y_up !== undefined ? Boolean(raw.y_up) : isDesktopV2,
+    bath_count_override:
+      raw.bath_count_override != null && Number.isFinite(Number(raw.bath_count_override))
+        ? Number(raw.bath_count_override)
+        : null,
+    bath_unit_overrides: asObj(raw.bath_unit_overrides)
+      ? Object.fromEntries(
+          Object.entries(asObj(raw.bath_unit_overrides)!).map(([k, v]) => [k, num(v, 0)])
+        )
+      : undefined,
     bounds: { minX, minY, maxX, maxY },
     walls,
     spaces,
@@ -1103,6 +1112,10 @@ export function buildGasSavePayload(
     included: fl.enabled,
     floor_count: fl.is_standard ? space_bases.standard_floors : fl.multiplier,
     y_up: Boolean(fl.y_up),
+    ...(fl.bath_count_override != null ? { bath_count_override: fl.bath_count_override } : {}),
+    ...(fl.bath_unit_overrides && Object.keys(fl.bath_unit_overrides).length > 0
+      ? { bath_unit_overrides: fl.bath_unit_overrides }
+      : {}),
     units: state.units_list,
     bounds: fl.bounds,
     walls: fl.walls.map((w): [number, number, number, number] => [

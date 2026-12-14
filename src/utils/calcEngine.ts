@@ -68,6 +68,88 @@ export function getEffectiveMarkerSchedule(
   };
 }
 
+export function computeFloorBathStats(
+  floor: FloorPlanData,
+  scheduleDict: Record<string, ScheduleEntry>,
+  unitsList: string[]
+): {
+  bathsPerFloor: number;
+  autoBathsPerFloor: number;
+  unitBathDistribution: Record<string, number>;
+  residentialUnitsSet: Set<string>;
+  toiletDoorsPerFloor: number;
+  toiletDoorsByUnit: Record<string, number>;
+} {
+  const autoByUnit: Record<string, number> = {};
+  const residentialUnitsSet = new Set<string>();
+  const toiletDoorsByUnit: Record<string, number> = {};
+
+  let autoBathsPerFloor = 0;
+  for (const bath of floor.bathrooms) {
+    if (bath.deleted) continue;
+    autoBathsPerFloor += 1;
+    const effUnit = getEffectiveBathroomUnit(bath, floor.zones);
+    if (!isPublicUnit(effUnit)) {
+      residentialUnitsSet.add(effUnit);
+    }
+    autoByUnit[effUnit] = (autoByUnit[effUnit] ?? 0) + 1;
+  }
+
+  let toiletDoorsPerFloor = 0;
+  for (const marker of floor.markers) {
+    if (marker.ignored) continue;
+    const effUnit = getEffectiveMarkerUnit(marker, floor.zones);
+    if (!isPublicUnit(effUnit)) {
+      residentialUnitsSet.add(effUnit);
+      if (autoByUnit[effUnit] === undefined) {
+        autoByUnit[effUnit] = 0;
+      }
+    }
+    const spec = getEffectiveMarkerSchedule(marker, scheduleDict);
+    if (spec.category === '廁所木門') {
+      toiletDoorsPerFloor += 1;
+      toiletDoorsByUnit[effUnit] = (toiletDoorsByUnit[effUnit] ?? 0) + 1;
+    }
+  }
+
+  if (residentialUnitsSet.size === 0) {
+    for (const u of unitsList) {
+      if (!isPublicUnit(u)) {
+        residentialUnitsSet.add(u);
+        autoByUnit[u] = 0;
+      }
+    }
+  }
+
+  const unitOverrides = floor.bath_unit_overrides ?? {};
+  const unitBathDistribution: Record<string, number> = { ...autoByUnit };
+  for (const [u, v] of Object.entries(unitOverrides)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      unitBathDistribution[u] = Math.round(v);
+    }
+  }
+
+  const sumFromUnits = Object.values(unitBathDistribution).reduce(
+    (acc, v) => acc + (Number(v) || 0),
+    0
+  );
+  const hasUnitOverrides = Object.keys(unitOverrides).length > 0;
+  const baseBaths = hasUnitOverrides ? sumFromUnits : autoBathsPerFloor;
+  const bathsPerFloor =
+    floor.bath_count_override != null && Number.isFinite(floor.bath_count_override)
+      ? Math.max(0, Math.round(floor.bath_count_override))
+      : baseBaths;
+
+  return {
+    bathsPerFloor,
+    autoBathsPerFloor,
+    unitBathDistribution,
+    residentialUnitsSet,
+    toiletDoorsPerFloor,
+    toiletDoorsByUnit,
+  };
+}
+
 /**
  * Pure frontend calculation engine mirroring the desktop CAD silicone estimator.
  */
@@ -83,54 +165,25 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     }
   }
 
-  // 1. Standard floor unit & bathroom distribution
-  const unitBathDistribution: Record<string, number> = {};
-  const residentialUnitsSet = new Set<string>();
+  // 1. Standard floor unit & bathroom distribution (respecting ignored baths & manual bath overrides)
+  const stdBathStats = computeFloorBathStats(
+    stdFloor,
+    state.schedule_dict,
+    state.units_list
+  );
+  const {
+    bathsPerFloor: bathsPerStdFloor,
+    unitBathDistribution,
+    residentialUnitsSet,
+    toiletDoorsPerFloor: toiletDoorsPerStdFloor,
+  } = stdBathStats;
 
-  let bathsPerStdFloor = 0;
-  for (const bath of stdFloor.bathrooms) {
-    if (bath.deleted) continue;
-    bathsPerStdFloor += 1;
-    const effUnit = getEffectiveBathroomUnit(bath, stdFloor.zones);
-    if (!isPublicUnit(effUnit)) {
-      residentialUnitsSet.add(effUnit);
-    }
-    unitBathDistribution[effUnit] = (unitBathDistribution[effUnit] ?? 0) + 1;
-  }
-
-  // Count toilet wood doors on standard floor for sanity check
-  let toiletDoorsPerStdFloor = 0;
-  for (const marker of stdFloor.markers) {
-    if (marker.ignored) continue;
-    const effUnit = getEffectiveMarkerUnit(marker, stdFloor.zones);
-    if (!isPublicUnit(effUnit)) {
-      residentialUnitsSet.add(effUnit);
-      if (unitBathDistribution[effUnit] === undefined) {
-        unitBathDistribution[effUnit] = 0;
-      }
-    }
-    const spec = getEffectiveMarkerSchedule(marker, state.schedule_dict);
-    if (spec.category === '廁所木門') {
-      toiletDoorsPerStdFloor += 1;
-    }
-  }
-
-  // Fallback if standard floor has no markers/baths yet
-  if (residentialUnitsSet.size === 0) {
-    for (const u of state.units_list) {
-      if (!isPublicUnit(u)) {
-        residentialUnitsSet.add(u);
-        unitBathDistribution[u] = 0;
-      }
-    }
-  }
-
-  // Non-standard extra bathrooms (if any)
+  // Non-standard extra bathrooms (respecting deleted & manual overrides)
   let nonStdTotalBaths = 0;
   for (const fl of state.non_standard_floors) {
     if (!fl.enabled || fl.multiplier <= 0) continue;
-    const activeBaths = fl.bathrooms.filter((b) => !b.deleted).length;
-    nonStdTotalBaths += activeBaths * fl.multiplier;
+    const flStats = computeFloorBathStats(fl, state.schedule_dict, state.units_list);
+    nonStdTotalBaths += flStats.bathsPerFloor * fl.multiplier;
   }
 
   const autoStdFloors = stdFloor.enabled ? Math.max(0, stdFloor.multiplier) : 0;
