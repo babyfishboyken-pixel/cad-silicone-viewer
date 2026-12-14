@@ -341,20 +341,20 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                     ? 'bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/40 text-sky-300'
                     : visState === 'partial'
                       ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/45 text-amber-300'
-                      : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-500'
+                      : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-400'
                 }`}
               >
-                {visState === 'none' ? (
+                {visState === 'all' ? (
                   <EyeOff className="w-3.5 h-3.5" />
                 ) : (
                   <Eye className="w-3.5 h-3.5" />
                 )}
                 <span>
                   {visState === 'all'
-                    ? '全顯示'
+                    ? '隱藏'
                     : visState === 'partial'
-                      ? `部分 (${visibleCount}/${groupRowKeys.length})`
-                      : '全隱藏'}
+                      ? `顯示 (${visibleCount}/${groupRowKeys.length})`
+                      : '顯示'}
                 </span>
               </button>
             </div>
