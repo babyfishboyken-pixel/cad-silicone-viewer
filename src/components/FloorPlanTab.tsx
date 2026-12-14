@@ -888,7 +888,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5 flex-wrap">
               {floor.is_standard && (
-                <h2 className="text-base font-extrabold text-white tracking-tight">標準層</h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-base font-extrabold text-white tracking-tight">標準層</h2>
+                  <span className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-semibold text-sky-300">
+                    {floor.name}
+                  </span>
+                </div>
               )}
               {/* Parity Verification Light */}
               <div

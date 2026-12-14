@@ -6,24 +6,31 @@ import {
   Map as MapIcon,
   Minus,
   Plus,
+  Star,
 } from 'lucide-react';
 import type { FloorPlanData, ScheduleEntry } from '../types/project';
 import { getEffectiveMarkerSchedule, roundTo } from '../utils/calcEngine';
 
 interface FloorsTabProps {
+  standardFloorName: string;
+  standardFloorMultiplier: number;
   floors: FloorPlanData[];
   scheduleDict: Record<string, ScheduleEntry>;
   onToggleFloor: (floorId: string, enabled: boolean) => void;
   onChangeMultiplier: (floorId: string, multiplier: number) => void;
   onInspectFloor: (floorId: string) => void;
+  onSetAsStandardFloor: (floorId: string) => void;
 }
 
 export const FloorsTab: React.FC<FloorsTabProps> = ({
+  standardFloorName,
+  standardFloorMultiplier,
   floors,
   scheduleDict,
   onToggleFloor,
   onChangeMultiplier,
   onInspectFloor,
+  onSetAsStandardFloor,
 }) => {
   const activeCount = floors.filter((f) => f.enabled).length;
   const totalLayers = floors.reduce((sum, f) => sum + (f.enabled ? f.multiplier : 0), 0);
@@ -41,7 +48,15 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
             獨立控制 1F、夾層、地下室與屋突層是否併入總表，並可點入個別樓層微調 2D 圖與門窗標點
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs flex items-center gap-1.5">
+            <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400 shrink-0" />
+            <span className="text-amber-200/80">目前標準層：</span>
+            <strong className="text-amber-200 truncate max-w-[180px] sm:max-w-[260px]">
+              {standardFloorName}
+            </strong>
+            <span className="font-mono text-amber-300 font-bold">×{standardFloorMultiplier}</span>
+          </div>
           <div className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs">
             <span className="text-slate-400">已啟用 </span>
             <strong className="text-emerald-400">{activeCount}</strong>
@@ -137,8 +152,8 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                 </div>
               </div>
 
-              {/* Multiplier Stepper & 2D Map Button */}
-              <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800/80">
+              {/* Multiplier Stepper & Action Buttons */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-800/80">
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-slate-400">樓層乘數</span>
                   <div className="flex items-center rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
@@ -166,14 +181,25 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => onInspectFloor(floor.id)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-semibold border border-slate-700 transition"
-                >
-                  <MapIcon className="w-3.5 h-3.5" />
-                  2D 圖與微調
-                </button>
+                <div className="flex items-center gap-2 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={() => onSetAsStandardFloor(floor.id)}
+                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 active:scale-[0.99] text-amber-300 text-xs font-bold border border-amber-500/40 whitespace-nowrap transition"
+                  >
+                    <Star className="w-3.5 h-3.5 fill-amber-400/80" />
+                    ⭐ 設為標準層
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onInspectFloor(floor.id)}
+                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-semibold border border-slate-700 whitespace-nowrap transition"
+                  >
+                    <MapIcon className="w-3.5 h-3.5" />
+                    2D 圖與微調
+                  </button>
+                </div>
               </div>
             </div>
           );

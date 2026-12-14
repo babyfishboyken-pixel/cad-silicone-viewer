@@ -492,6 +492,57 @@ export function App() {
     }));
   };
 
+  // Atomically promote a non-standard floor to standard_floor and demote previous standard_floor
+  const handleSetAsStandardFloor = (floorId: string) => {
+    const targetFloor = workspace.non_standard_floors.find((fl) => fl.id === floorId);
+    if (!targetFloor) return;
+
+    mutateWorkspace((prev) => {
+      const target = prev.non_standard_floors.find((fl) => fl.id === floorId);
+      if (!target) return prev;
+
+      const demotedStd: FloorPlanData = {
+        ...prev.standard_floor,
+        is_standard: false,
+      };
+      const promotedStd: FloorPlanData = {
+        ...target,
+        is_standard: true,
+        is_duplicate_standard: false,
+        enabled: true,
+      };
+
+      const remainingNonStd = prev.non_standard_floors.filter((fl) => fl.id !== floorId);
+      const nextNonStd = [demotedStd, ...remainingNonStd];
+
+      // Ensure units referenced on the newly promoted standard floor exist in units_list
+      const unitSet = new Set(prev.units_list);
+      for (const m of promotedStd.markers) {
+        if (m.unit) unitSet.add(m.unit);
+        if (m.override_unit) unitSet.add(m.override_unit);
+      }
+      for (const b of promotedStd.bathrooms) {
+        if (b.unit) unitSet.add(b.unit);
+        if (b.override_unit) unitSet.add(b.override_unit);
+      }
+      for (const z of promotedStd.zones) {
+        if (z.unit) unitSet.add(z.unit);
+      }
+
+      return {
+        ...prev,
+        units_list: Array.from(unitSet),
+        standard_floor: promotedStd,
+        non_standard_floors: nextNonStd,
+      };
+    });
+
+    if (inspectFloorId === floorId) {
+      setInspectFloorId(null);
+    }
+    showToast('success', `⭐ 已將「${targetFloor.name}」設為標準層`);
+  };
+
   const handleUpdateUnitsList = (nextUnits: string[]) => {
     mutateWorkspace((prev) => ({
       ...prev,
@@ -991,6 +1042,8 @@ export function App() {
 
         {activeTab === 'floors' && (
           <FloorsTab
+            standardFloorName={workspace.standard_floor.name}
+            standardFloorMultiplier={workspace.standard_floor.multiplier}
             floors={workspace.non_standard_floors}
             scheduleDict={workspace.schedule_dict}
             onToggleFloor={(id, enabled) =>
@@ -1000,6 +1053,7 @@ export function App() {
               handleUpdateNonStandardFloor(id, (prev) => ({ ...prev, multiplier }))
             }
             onInspectFloor={(id) => setInspectFloorId(id)}
+            onSetAsStandardFloor={handleSetAsStandardFloor}
           />
         )}
 
