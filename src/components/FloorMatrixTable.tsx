@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -86,7 +86,24 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
   onLongPressEditMarker,
 }) => {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const validResidentialSet = useMemo(() => new Set(residentialUnits), [residentialUnits]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const block = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      e.preventDefault();
+    };
+    el.addEventListener('selectstart', block);
+    el.addEventListener('contextmenu', block);
+    return () => {
+      el.removeEventListener('selectstart', block);
+      el.removeEventListener('contextmenu', block);
+    };
+  }, []);
 
   const { pressingKey, bindLongPress } = useLongPressManager<MatrixGroupRow>((row) => {
     const firstActive = row.markers.find((m) => !m.ignored) || row.markers[0];
@@ -246,10 +263,14 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
   }
 
   return (
-    <div className="space-y-3">
+    <div
+      ref={containerRef}
+      onContextMenu={(e) => e.preventDefault()}
+      className="no-select-touch space-y-3"
+    >
       <div className="text-[11px] text-slate-400 px-1 flex items-center justify-between gap-2 flex-wrap">
         <span>
-          💡 單擊列於上方 2D 圖高亮；<strong className="text-sky-300">長按 0.45 秒（或電腦雙擊）</strong>編輯歸戶、分類與請款品項
+          💡 單擊列跳轉上方 2D 圖高亮；<strong className="text-sky-300">長按 0.45 秒（或電腦雙擊）</strong>跳轉圖面展開訊息泡泡編輯
         </span>
       </div>
       {groupedData.map((group) => {
@@ -400,7 +421,7 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                       const isRowHidden = hiddenRowKeys.has(row.key);
                       const isPressing = pressingKey === row.key;
                       const lpHandlers = bindLongPress(row.key, row, () => {
-                        onHighlightCode(isHl ? null : row.code);
+                        onHighlightCode(row.code);
                       });
 
                       return (

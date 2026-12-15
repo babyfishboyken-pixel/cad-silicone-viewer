@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Calculator,
@@ -38,7 +38,12 @@ import {
   PERIMETER_MODE_LABELS,
   PERIMETER_MODE_SHORT_LABELS,
 } from '../utils/quoteAllocations';
-import { useLongPressManager } from '../utils/useLongPress';
+import { AnchoredSpeechBubble } from './AnchoredSpeechBubble';
+import {
+  clearBrowserSelection,
+  useLongPressManager,
+  type LongPressAnchor,
+} from '../utils/useLongPress';
 
 export interface AllocationRuleUpdateParams {
   billingItemId: string;
@@ -90,7 +95,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   const [pendingSwitchTemplate, setPendingSwitchTemplate] = useState<QuoteTemplate | null>(null);
   const [syncingPriceToTemplate, setSyncingPriceToTemplate] = useState(false);
 
-  // Long-press Multiplier & Formula Modal State (for CAD detail sheet rows)
+  // Long-press Multiplier & Formula Anchored Speech-Bubble State (for CAD detail sheet rows)
   const [ruleModal, setRuleModal] = useState<{
     billingItemId: string;
     billingItemName: string;
@@ -98,7 +103,26 @@ export const BillingTab: React.FC<BillingTabProps> = ({
     row: AllocationMatrixRow;
     nextPerimeterMode: PerimeterMode;
     nextMultiplier: number;
+    anchorX: number;
+    anchorY: number;
   } | null>(null);
+  const detailTableWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = detailTableWrapRef.current;
+    if (!el) return;
+    const block = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      e.preventDefault();
+    };
+    el.addEventListener('selectstart', block);
+    el.addEventListener('contextmenu', block);
+    return () => {
+      el.removeEventListener('selectstart', block);
+      el.removeEventListener('contextmenu', block);
+    };
+  }, [activeSheetTab]);
 
   const activeQuoteTemplate = useMemo(
     () => quoteTemplates.find((t) => t.id === activeQuoteTemplateId) || null,
@@ -135,8 +159,26 @@ export const BillingTab: React.FC<BillingTabProps> = ({
     activeDetailItem ? computed.item_sheets[activeDetailItem.id] || null : null;
 
   const { pressingKey: pressingRuleRowKey, bindLongPress: bindRuleLongPress } =
-    useLongPressManager<AllocationMatrixRow>((row) => {
+    useLongPressManager<AllocationMatrixRow>((row, anchor: LongPressAnchor) => {
       if (!activeDetailItem || !activeDetailSheet) return;
+      clearBrowserSelection();
+      const fallbackX =
+        anchor.rect != null
+          ? anchor.rect.left + Math.min(anchor.rect.width * 0.5, 190)
+          : typeof window !== 'undefined'
+            ? window.innerWidth / 2
+            : 200;
+      const fallbackY =
+        anchor.rect != null ? anchor.rect.top + anchor.rect.height / 2 : 300;
+      const anchorX =
+        Number.isFinite(anchor.clientX) && anchor.clientX > 0 ? anchor.clientX : fallbackX;
+      const anchorY =
+        anchor.rect != null
+          ? anchor.rect.top + anchor.rect.height / 2
+          : Number.isFinite(anchor.clientY) && anchor.clientY > 0
+            ? anchor.clientY
+            : fallbackY;
+
       setRuleModal({
         billingItemId: activeDetailItem.id,
         billingItemName: activeDetailItem.name,
@@ -144,6 +186,8 @@ export const BillingTab: React.FC<BillingTabProps> = ({
         row,
         nextPerimeterMode: row.perimeterMode,
         nextMultiplier: row.multiplier,
+        anchorX,
+        anchorY,
       });
     });
 
@@ -620,9 +664,13 @@ export const BillingTab: React.FC<BillingTabProps> = ({
           {/* CAD Door/Window Allocation Matrix Table */}
           {!activeDetailSheet.isEquipment ? (
             activeDetailSheet.cadRows.length > 0 ? (
-              <div className="space-y-2">
+              <div
+                ref={detailTableWrapRef}
+                onContextMenu={(e) => e.preventDefault()}
+                className="no-select-touch space-y-2"
+              >
                 <div className="text-[11px] text-slate-400 px-1">
-                  💡 <strong className="text-sky-300">長按任一列 0.45 秒（或電腦雙擊）</strong>調整該門窗的「施作次數」與「計算公式」
+                  💡 <strong className="text-sky-300">長按任一列 0.45 秒（或電腦雙擊）</strong>展開訊息泡泡調整「施作次數」與「計算公式」
                 </div>
                 <div className="rounded-2xl border border-slate-800 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
                   <div className="overflow-x-auto">
@@ -1552,7 +1600,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
       )}
 
       {/* ================================================================ */}
-      {/* LONG-PRESS MODAL: ADJUST MULTIPLIER & PERIMETER FORMULA          */}
+      {/* LONG-PRESS ANCHORED SPEECH-BUBBLE: MULTIPLIER & FORMULA          */}
       {/* ================================================================ */}
       {ruleModal && (() => {
         const previewSingle = computeSingleAllocationMeasure(
@@ -1567,169 +1615,169 @@ export const BillingTab: React.FC<BillingTabProps> = ({
         const modes: PerimeterMode[] = ['four_sides', 'three_sides', 'area_cai', 'count'];
 
         return (
-          <div
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-            onClick={() => setRuleModal(null)}
+          <AnchoredSpeechBubble
+            anchorX={ruleModal.anchorX}
+            anchorY={ruleModal.anchorY}
+            offsetY={16}
+            preferredWidth={320}
+            accent={ruleModal.row.isPerMarkerOverride ? 'amber' : 'sky'}
+            onClose={() => setRuleModal(null)}
           >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-sky-500/50 shadow-2xl p-5 space-y-4 safe-bottom"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 space-y-1">
-                  <div className="text-[11px] font-bold text-sky-400">
-                    調整次數與計算公式 · {ruleModal.billingItemName}
-                  </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono text-base font-extrabold text-white">
-                      {ruleModal.row.code}
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-[10.5px] font-bold text-sky-400 truncate">
+                  調整次數與計算公式 · {ruleModal.billingItemName}
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-mono text-sm font-extrabold text-white">
+                    {ruleModal.row.code}
+                  </span>
+                  {ruleModal.row.isPerMarkerOverride && (
+                    <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                      局部客製
                     </span>
-                    {ruleModal.row.isPerMarkerOverride && (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                        局部客製標點
-                      </span>
-                    )}
-                    <span
-                      className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
-                        ruleModal.row.category,
-                        customCategories
-                      )}`}
-                    >
-                      {ruleModal.row.category}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 font-mono">
-                    寬 {ruleModal.row.width.toFixed(2)}m × 高 {ruleModal.row.height.toFixed(2)}m · 總數{' '}
-                    {ruleModal.row.totalQty} 處
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setRuleModal(null)}
-                  className="p-1.5 rounded-xl bg-slate-800 text-slate-400 hover:text-white shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* 1. Multiplier Selector */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-200">施作次數 (multiplier)</label>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setRuleModal({ ...ruleModal, nextMultiplier: 1 })}
-                    className={`py-2.5 px-2 rounded-xl border text-xs font-extrabold transition ${
-                      ruleModal.nextMultiplier === 1
-                        ? 'bg-sky-500 text-slate-950 border-sky-400 shadow'
-                        : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
-                    }`}
+                  )}
+                  <span
+                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                      ruleModal.row.category,
+                      customCategories
+                    )}`}
                   >
-                    ×1（單面）
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRuleModal({ ...ruleModal, nextMultiplier: 2 })}
-                    className={`py-2.5 px-2 rounded-xl border text-xs font-extrabold transition ${
-                      ruleModal.nextMultiplier === 2
-                        ? 'bg-amber-400 text-slate-950 border-amber-300 shadow'
-                        : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
-                    }`}
-                  >
-                    ×2（雙面）
-                  </button>
-                  <div className="flex items-center rounded-xl bg-slate-950 border border-slate-700 px-2">
-                    <span className="text-[11px] text-slate-400 mr-1">×</span>
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      aria-label="自訂施作次數"
-                      value={ruleModal.nextMultiplier}
-                      onChange={(e) => {
-                        const v = parseFloat(e.target.value);
-                        if (Number.isFinite(v) && v >= 0) {
-                          setRuleModal({ ...ruleModal, nextMultiplier: v });
-                        }
-                      }}
-                      className="w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none"
-                    />
-                  </div>
+                    {ruleModal.row.category}
+                  </span>
+                </div>
+                <div className="text-[10.5px] text-slate-400 font-mono">
+                  寬 {ruleModal.row.width.toFixed(2)}m × 高 {ruleModal.row.height.toFixed(2)}m ·{' '}
+                  {ruleModal.row.totalQty} 處
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => setRuleModal(null)}
+                aria-label="關閉次數與公式泡泡"
+                className="p-1 rounded-lg bg-slate-800 text-slate-400 hover:text-white shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
 
-              {/* 2. Perimeter Formula Selector */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-200">計算公式 (perimeterMode)</label>
-                <div className="grid grid-cols-1 gap-1.5">
-                  {modes.map((m) => {
-                    const active = ruleModal.nextPerimeterMode === m;
-                    const singleVal = computeSingleAllocationMeasure(
-                      ruleModal.row.width,
-                      ruleModal.row.height,
-                      m
-                    );
-                    return (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setRuleModal({ ...ruleModal, nextPerimeterMode: m })}
-                        className={`px-3 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between transition ${
-                          active
-                            ? 'bg-sky-500/20 border-sky-400 text-sky-100'
-                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
-                        }`}
-                      >
-                        <span>{PERIMETER_MODE_LABELS[m]}</span>
-                        <span className="font-mono text-sky-300">單次 {singleVal}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Live Formula Subtotal Preview */}
-              <div className="rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 flex items-center justify-between text-xs">
-                <span className="text-slate-400 font-mono">
-                  {previewSingle} × {ruleModal.nextMultiplier}次 × {ruleModal.row.totalQty}處
-                </span>
-                <span className="font-mono text-sm font-extrabold text-emerald-300">
-                  ＝ {previewTotal.toLocaleString()} {ruleModal.billingItemUnit}
-                </span>
-              </div>
-
-              {/* Actions */}
-              <div className="grid grid-cols-2 gap-2.5">
+            {/* 1. Multiplier Selector */}
+            <div className="space-y-1">
+              <label className="text-[11px] font-bold text-slate-200">施作次數</label>
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setRuleModal(null)}
-                  className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+                  onClick={() => setRuleModal({ ...ruleModal, nextMultiplier: 1 })}
+                  className={`py-2 px-1.5 rounded-xl border text-[11px] font-extrabold transition ${
+                    ruleModal.nextMultiplier === 1
+                      ? 'bg-sky-500 text-slate-950 border-sky-400 shadow'
+                      : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+                  }`}
                 >
-                  取消
+                  ×1（單面）
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    onUpdateAllocationRule({
-                      billingItemId: ruleModal.billingItemId,
-                      billingItemName: ruleModal.billingItemName,
-                      code: ruleModal.row.code,
-                      isPerMarkerOverride: Boolean(ruleModal.row.isPerMarkerOverride),
-                      overrideMarkerIds: ruleModal.row.overrideMarkerIds,
-                      oldPerimeterMode: ruleModal.row.perimeterMode,
-                      oldMultiplier: ruleModal.row.multiplier,
-                      nextPerimeterMode: ruleModal.nextPerimeterMode,
-                      nextMultiplier: ruleModal.nextMultiplier,
-                    });
-                    setRuleModal(null);
-                  }}
-                  className="py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold"
+                  onClick={() => setRuleModal({ ...ruleModal, nextMultiplier: 2 })}
+                  className={`py-2 px-1.5 rounded-xl border text-[11px] font-extrabold transition ${
+                    ruleModal.nextMultiplier === 2
+                      ? 'bg-amber-400 text-slate-950 border-amber-300 shadow'
+                      : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+                  }`}
                 >
-                  套用並即時重算
+                  ×2（雙面）
                 </button>
+                <div className="flex items-center rounded-xl bg-slate-950 border border-slate-700 px-2">
+                  <span className="text-[11px] text-slate-400 mr-1">×</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    aria-label="自訂施作次數"
+                    value={ruleModal.nextMultiplier}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
+                      if (Number.isFinite(v) && v >= 0) {
+                        setRuleModal({ ...ruleModal, nextMultiplier: v });
+                      }
+                    }}
+                    className="w-full bg-transparent text-center font-mono text-xs font-bold text-white focus:outline-none"
+                  />
+                </div>
               </div>
             </div>
-          </div>
+
+            {/* 2. Perimeter Formula Selector */}
+            <div className="space-y-1">
+              <label className="text-[11px] font-bold text-slate-200">計算公式</label>
+              <div className="grid grid-cols-1 gap-1">
+                {modes.map((m) => {
+                  const active = ruleModal.nextPerimeterMode === m;
+                  const singleVal = computeSingleAllocationMeasure(
+                    ruleModal.row.width,
+                    ruleModal.row.height,
+                    m
+                  );
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setRuleModal({ ...ruleModal, nextPerimeterMode: m })}
+                      className={`px-2.5 py-2 rounded-lg border text-[11px] font-bold flex items-center justify-between transition ${
+                        active
+                          ? 'bg-sky-500/20 border-sky-400 text-sky-100'
+                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <span>{PERIMETER_MODE_LABELS[m]}</span>
+                      <span className="font-mono text-sky-300">單次 {singleVal}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Live Formula Subtotal Preview */}
+            <div className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 flex items-center justify-between text-[11px]">
+              <span className="text-slate-400 font-mono">
+                {previewSingle} × {ruleModal.nextMultiplier}次 × {ruleModal.row.totalQty}處
+              </span>
+              <span className="font-mono text-xs font-extrabold text-emerald-300">
+                ＝ {previewTotal.toLocaleString()} {ruleModal.billingItemUnit}
+              </span>
+            </div>
+
+            {/* Actions */}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setRuleModal(null)}
+                className="py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateAllocationRule({
+                    billingItemId: ruleModal.billingItemId,
+                    billingItemName: ruleModal.billingItemName,
+                    code: ruleModal.row.code,
+                    isPerMarkerOverride: Boolean(ruleModal.row.isPerMarkerOverride),
+                    overrideMarkerIds: ruleModal.row.overrideMarkerIds,
+                    oldPerimeterMode: ruleModal.row.perimeterMode,
+                    oldMultiplier: ruleModal.row.multiplier,
+                    nextPerimeterMode: ruleModal.nextPerimeterMode,
+                    nextMultiplier: ruleModal.nextMultiplier,
+                  });
+                  setRuleModal(null);
+                }}
+                className="py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold"
+              >
+                套用並即時重算
+              </button>
+            </div>
+          </AnchoredSpeechBubble>
         );
       })()}
 

@@ -4,7 +4,7 @@
   html,
   body,
   #root {
-    height: 100%;
+    min-height: 100%;
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
   }
@@ -22,17 +22,44 @@
   padding-top: env(safe-area-inset-top);
 }
 
-/* Prevent mobile long-press text selection & iOS callout on interactive long-press targets */
-.no-select-touch {
-  user-select: none;
-  -webkit-user-select: none;
-  -webkit-touch-callout: none;
+/* Prevent mobile long-press text selection & iOS/Android Chrome callout on interactive long-press targets */
+.no-select-touch,
+.no-select-touch *:not(input):not(textarea) {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  -webkit-touch-callout: none !important;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.no-select-touch svg text,
+.no-select-touch svg tspan {
+  pointer-events: none !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
 }
 
 .long-press-ring {
-  outline: 2px solid rgba(56, 189, 248, 0.85);
+  outline: 2px solid rgba(56, 189, 248, 0.9);
   outline-offset: -2px;
-  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45), 0 0 14px rgba(56, 189, 248, 0.25);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45), 0 0 14px rgba(56, 189, 248, 0.28);
+}
+
+@keyframes markerTargetPulse {
+  0%,
+  100% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(1.22);
+  }
+}
+
+.marker-target-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: markerTargetPulse 1.25s ease-in-out infinite;
 }
 
 /* Custom sleek scrollbars for dark engineering UI */

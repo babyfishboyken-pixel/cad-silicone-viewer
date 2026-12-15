@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -26,18 +26,19 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type {
-  BathroomMarker,
-  BillingItemConfig,
-  ComputedSpaceBases,
-  DoorCategory,
-  FloorMarker,
-  FloorPlanData,
-  Point2D,
-  QuoteAllocation,
-  ScheduleEntry,
-  WallSegment,
-  ZoneShape,
+import {
+  DEFAULT_DOOR_CATEGORIES,
+  type BathroomMarker,
+  type BillingItemConfig,
+  type ComputedSpaceBases,
+  type DoorCategory,
+  type FloorMarker,
+  type FloorPlanData,
+  type Point2D,
+  type QuoteAllocation,
+  type ScheduleEntry,
+  type WallSegment,
+  type ZoneShape,
 } from '../types/project';
 import {
   computeFloorBathStats,
@@ -55,6 +56,7 @@ import {
   rectToPolygon,
   resolveUnitFromZones,
 } from '../utils/geometry';
+import { AnchoredSpeechBubble } from './AnchoredSpeechBubble';
 import { FloorMatrixTable } from './FloorMatrixTable';
 import { QuoteAllocationsEditor } from './QuoteAllocationsEditor';
 import {
@@ -62,7 +64,7 @@ import {
   isMarkerInWetSpace,
   isScheduleEntryWetZone,
 } from '../utils/quoteAllocations';
-import { useLongPressManager } from '../utils/useLongPress';
+import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPress';
 
 type ToolMode = 'browse' | 'rect' | 'polygon' | 'add_marker';
 type SpaceCategoryKey = 'bath' | 'kitchen' | 'living' | 'bedroom' | 'balcony' | 'public';
@@ -197,11 +199,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     }
   }, [initialHighlightCode]);
 
-  // Selected entity for quick-edit bottom drawer or floating zone bar
+  // Selected entity for anchored speech-bubble popover or floating zone bar
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null);
   const [markerEditScope, setMarkerEditScope] = useState<'code' | 'single'>('code');
   const [selectedBathId, setSelectedBathId] = useState<string | null>(null);
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
+  const [anchorTick, setAnchorTick] = useState(0);
+  const canvasContainerRef = useRef<HTMLDivElement | null>(null);
+  const capturedPointerIdsRef = useRef<Set<number>>(new Set());
 
   // Quick-add custom category modal triggered from marker category dropdown
   const [newCatMarkerId, setNewCatMarkerId] = useState<string | null>(null);
@@ -651,6 +656,119 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setAddMarkerDraft(null);
   };
 
+  // Unified hard reset for all 2D canvas pointer/touch/drag/pinch states (prevents ghost-pointer lockup!)
+  const resetCanvasInteractionState = useCallback(() => {
+    const svg = svgRef.current;
+    if (svg) {
+      for (const pid of capturedPointerIdsRef.current) {
+        try {
+          if (typeof svg.hasPointerCapture === 'function' && svg.hasPointerCapture(pid)) {
+            svg.releasePointerCapture(pid);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    capturedPointerIdsRef.current.clear();
+    pointersRef.current.clear();
+    gestureRef.current = {
+      type: 'none',
+      startPan: { x: 0, y: 0 },
+      startZoom: 1,
+      startCenter: { x: 0, y: 0 },
+      startDist: 1,
+      moved: false,
+    };
+    resetTapGuard();
+    setRectDraft(null);
+    clearBrowserSelection();
+  }, []);
+
+  // Global window pointer/touch/blur safety net: prevents ghost pointers if finger lifts outside SVG or over popover
+  useEffect(() => {
+    const onWinPointerEnd = (e: PointerEvent) => {
+      const svg = svgRef.current;
+      if (capturedPointerIdsRef.current.has(e.pointerId)) {
+        capturedPointerIdsRef.current.delete(e.pointerId);
+        try {
+          if (svg && typeof svg.hasPointerCapture === 'function' && svg.hasPointerCapture(e.pointerId)) {
+            svg.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (pointersRef.current.has(e.pointerId)) {
+        pointersRef.current.delete(e.pointerId);
+        if (pointersRef.current.size === 0) {
+          gestureRef.current.type = 'none';
+          gestureRef.current.moved = false;
+          resetTapGuard();
+          setRectDraft(null);
+        }
+      }
+    };
+
+    const onWinTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length === 0) {
+        pointersRef.current.clear();
+        capturedPointerIdsRef.current.clear();
+        gestureRef.current.type = 'none';
+        gestureRef.current.moved = false;
+        resetTapGuard();
+        setRectDraft(null);
+      }
+    };
+
+    const onWinBlur = () => {
+      resetCanvasInteractionState();
+    };
+
+    window.addEventListener('pointerup', onWinPointerEnd, { passive: true });
+    window.addEventListener('pointercancel', onWinPointerEnd, { passive: true });
+    window.addEventListener('touchend', onWinTouchEnd, { passive: true });
+    window.addEventListener('touchcancel', onWinTouchEnd, { passive: true });
+    window.addEventListener('blur', onWinBlur);
+
+    return () => {
+      window.removeEventListener('pointerup', onWinPointerEnd);
+      window.removeEventListener('pointercancel', onWinPointerEnd);
+      window.removeEventListener('touchend', onWinTouchEnd);
+      window.removeEventListener('touchcancel', onWinTouchEnd);
+      window.removeEventListener('blur', onWinBlur);
+    };
+  }, [resetCanvasInteractionState]);
+
+  // Block native selectstart / contextmenu on 2D canvas container for Android Chrome long-press hygiene
+  useEffect(() => {
+    const el = canvasContainerRef.current;
+    if (!el) return;
+    const blockSelect = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      e.preventDefault();
+    };
+    el.addEventListener('selectstart', blockSelect);
+    el.addEventListener('contextmenu', blockSelect);
+    return () => {
+      el.removeEventListener('selectstart', blockSelect);
+      el.removeEventListener('contextmenu', blockSelect);
+    };
+  }, []);
+
+  // Keep anchored speech-bubble coordinates synced on page scroll / resize while open
+  useEffect(() => {
+    if (!selectedMarkerId) return;
+    const bump = () => setAnchorTick((t) => t + 1);
+    window.addEventListener('scroll', bump, { passive: true, capture: true });
+    window.addEventListener('resize', bump);
+    return () => {
+      window.removeEventListener('scroll', bump, true);
+      window.removeEventListener('resize', bump);
+    };
+  }, [selectedMarkerId]);
+
   // Native touch guard: arm multi-touch protection immediately if 2+ fingers touch the screen
   const handleTouchStartOrMove = (e: React.TouchEvent<SVGSVGElement>) => {
     if (e.touches.length >= 2) {
@@ -665,9 +783,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   };
 
   const handleTouchEnd = (e: React.TouchEvent<SVGSVGElement>) => {
-    if (e.touches.length === 0 && pointersRef.current.size === 0) {
+    if (e.touches.length === 0) {
+      pointersRef.current.clear();
+      gestureRef.current.type = 'none';
       resetTapGuard();
     }
+  };
+
+  const handleTouchCancel = () => {
+    resetCanvasInteractionState();
   };
 
   // Pointer handlers on SVG (only capture pointer during active drag/rect so clicks on child <g> markers/baths/zones always fire!)
@@ -724,6 +848,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     } else if (toolMode === 'rect') {
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
+        capturedPointerIdsRef.current.add(e.pointerId);
       } catch {
         // ignore
       }
@@ -801,6 +926,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         gestureRef.current.moved = true;
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
+          capturedPointerIdsRef.current.add(e.pointerId);
         } catch {
           // ignore
         }
@@ -887,13 +1013,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     }
   };
 
-  const handlePointerCancel = (e: React.PointerEvent<SVGSVGElement>) => {
-    pointersRef.current.delete(e.pointerId);
-    setRectDraft(null);
-    if (pointersRef.current.size === 0) {
-      gestureRef.current.type = 'none';
-      resetTapGuard();
-    }
+  const handlePointerCancel = () => {
+    resetCanvasInteractionState();
   };
 
   useEffect(() => {
@@ -914,6 +1035,34 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const curMinX = paddedBounds.minX + (vbWidth - curW) / 2 - pan.x;
   const curMinY = paddedBounds.minY + (vbHeight - curH) / 2 - pan.y;
 
+  // Convert a world CAD coordinate to live viewport pixel coordinates for AnchoredSpeechBubble
+  const worldToClient = (wx: number, wy: number): { x: number; y: number } | null => {
+    const svg = svgRef.current;
+    if (!svg) return null;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const svgY = toSvgY(wy);
+    const scale = Math.min(rect.width / curW, rect.height / curH);
+    const renderedW = curW * scale;
+    const renderedH = curH * scale;
+    const offsetX = (rect.width - renderedW) / 2;
+    const offsetY = (rect.height - renderedH) / 2;
+    return {
+      x: rect.left + offsetX + (wx - curMinX) * scale,
+      y: rect.top + offsetY + (svgY - curMinY) * scale,
+    };
+  };
+
+  // Gently pan the 2D canvas so a target world point sits comfortably in view (targetRelY=0.34 leaves room below for speech bubble)
+  const panToWorldPoint = (wx: number, wy: number, targetRelY = 0.34) => {
+    const svgY = toSvgY(wy);
+    const baseCenterX = paddedBounds.minX + vbWidth / 2;
+    const baseCenterY = paddedBounds.minY + vbHeight / 2;
+    const nextPanX = baseCenterX - wx;
+    const nextPanY = baseCenterY - svgY + (targetRelY - 0.5) * curH;
+    setPan({ x: nextPanX, y: nextPanY });
+  };
+
   // Compute all unique category__code row keys & category groupings on this floor for Left Rail 👁️ 門窗顯示 popover
   const { allFloorRowKeys, floorDoorCategoryGroups } = useMemo(() => {
     const keys = new Set<string>();
@@ -927,21 +1076,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       byCat.set(spec.category, set);
     }
 
-    const baseOrder: DoorCategory[] = [
-      '鋁門窗',
-      '廁所木門',
-      '房間木門',
-      '玄關大門',
-      '工作陽台三合一門',
-      '防火門',
-    ];
+    const baseOrder: DoorCategory[] = [...DEFAULT_DOOR_CATEGORIES];
     const orderedCats: DoorCategory[] = [
       ...baseOrder,
       ...customCategories,
       ...Array.from(byCat.keys()).filter(
-        (c) => !baseOrder.includes(c) && c !== '其他' && !customCategories.includes(c)
+        (c) => !baseOrder.includes(c) && !customCategories.includes(c)
       ),
-      '其他',
     ];
 
     const groups = orderedCats
@@ -1174,17 +1315,171 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     return stats;
   }, [floor.markers, floor.bathrooms, floor.zones]);
 
+  // Keep anchored speech-bubble aligned while scrolling or resizing
+  useEffect(() => {
+    if (!selectedMarkerId) return;
+    let rafId: number | null = null;
+    const onScrollOrResize = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        setAnchorTick((t) => t + 1);
+      });
+    };
+    window.addEventListener('scroll', onScrollOrResize, { capture: true, passive: true });
+    window.addEventListener('resize', onScrollOrResize, { passive: true });
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', onScrollOrResize, { capture: true });
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [selectedMarkerId]);
+
+  const scrollCanvasIntoView = useCallback((withAnchorRefresh = false) => {
+    const performScroll = (behavior: ScrollBehavior) => {
+      const el = canvasContainerRef.current;
+      if (!el) return;
+
+      // 1. Check if embedded inside a scrollable modal container (e.g. NonStandardFloor modal)
+      let parent: HTMLElement | null = el.parentElement;
+      while (parent && parent !== document.body && parent !== document.documentElement) {
+        const oy = window.getComputedStyle(parent).overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && parent.scrollHeight > parent.clientHeight + 4) {
+          const pRect = parent.getBoundingClientRect();
+          const eRect = el.getBoundingClientRect();
+          const targetTop = Math.max(
+            0,
+            parent.scrollTop +
+              (eRect.top - pRect.top) -
+              Math.max(16, (parent.clientHeight - eRect.height) / 2)
+          );
+          parent.scrollTo({ top: targetTop, behavior });
+          return;
+        }
+        parent = parent.parentElement;
+      }
+
+      // 2. Otherwise scroll the document viewport directly (avoids Chromium overflow-x-clip + scrollIntoView quirks)
+      const rect = el.getBoundingClientRect();
+      const curScrollY =
+        window.scrollY ||
+        window.pageYOffset ||
+        document.documentElement.scrollTop ||
+        document.body.scrollTop ||
+        0;
+      const stickyHeaderH = 104;
+      const availH = Math.max(220, window.innerHeight - stickyHeaderH);
+      const centeredOffset = stickyHeaderH + Math.max(8, (availH - rect.height) / 2);
+      const targetTop = Math.max(0, Math.round(curScrollY + rect.top - centeredOffset));
+      window.scrollTo({ top: targetTop, behavior });
+    };
+
+    // Trigger after React commits layout changes (e.g. mounting 取消高亮 badge)
+    window.setTimeout(() => {
+      performScroll('smooth');
+      if (withAnchorRefresh) {
+        setAnchorTick((t) => t + 1);
+      }
+    }, 30);
+
+    // Safety retry if browser pointerup / wheel momentum cancelled the initial smooth scroll
+    window.setTimeout(() => {
+      const el = canvasContainerRef.current;
+      if (el) {
+        const r = el.getBoundingClientRect();
+        if (r.top < 20 || r.top > window.innerHeight - 120) {
+          performScroll('smooth');
+        }
+      }
+      if (withAnchorRefresh) {
+        setAnchorTick((t) => t + 1);
+      }
+    }, 260);
+
+    if (withAnchorRefresh) {
+      window.setTimeout(() => setAnchorTick((t) => t + 1), 520);
+      window.setTimeout(() => setAnchorTick((t) => t + 1), 780);
+    }
+  }, []);
+
+  const openMarkerSpeechBubble = (
+    marker: FloorMarker,
+    preferredScope?: 'code' | 'single',
+    shouldScrollToCanvas = false
+  ) => {
+    resetCanvasInteractionState();
+    setSelectedBathId(null);
+    setSelectedZoneId(null);
+    setHighlightedCode(marker.code);
+
+    // Ensure the marker's category/code is visible on 2D map if it was previously hidden
+    const spec = getEffectiveMarkerSchedule(marker, scheduleDict);
+    const rk = `${spec.category}__${marker.code}`;
+    if (hiddenRowKeys.has(rk)) {
+      setHiddenRowKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(rk);
+        return next;
+      });
+    }
+
+    // Gently pan so the target marker sits nicely in upper-middle of canvas with room for the speech bubble
+    panToWorldPoint(marker.x, marker.y, 0.34);
+
+    if (shouldScrollToCanvas) {
+      scrollCanvasIntoView(true);
+    } else {
+      window.requestAnimationFrame(() => setAnchorTick((t) => t + 1));
+    }
+
+    setSelectedMarkerId(marker.id);
+    setMarkerEditScope(
+      preferredScope ??
+        (Array.isArray(marker.override_quote_allocations) ? 'single' : 'code')
+    );
+  };
+
   // Anti-accidental 450ms long-press (or desktop double-click) for 2D SVG markers
   const {
     pressingKey: pressingMarkerId,
     bindLongPress: bindMarkerLongPress,
+    cancelLongPress: cancelMarkerLongPress,
   } = useLongPressManager<FloorMarker>(
     (m) => {
-      setSelectedBathId(null);
-      setSelectedMarkerId(m.id);
+      openMarkerSpeechBubble(m, undefined, false);
     },
     { enabled: toolMode === 'browse' }
   );
+
+  const closeMarkerSpeechBubble = useCallback(() => {
+    setSelectedMarkerId(null);
+    cancelMarkerLongPress();
+    resetCanvasInteractionState();
+  }, [cancelMarkerLongPress, resetCanvasInteractionState]);
+
+  const handleSelectCodeFromSummary = (code: string | null) => {
+    setHighlightedCode(code);
+    if (!code) return;
+
+    const matching = floor.markers.filter((m) => m.code === code && !m.ignored);
+    const targets = matching.length > 0 ? matching : floor.markers.filter((m) => m.code === code);
+    if (targets.length > 0) {
+      // Ensure this code is visible if it was previously hidden
+      const firstSpec = getEffectiveMarkerSchedule(targets[0], scheduleDict);
+      const rk = `${firstSpec.category}__${code}`;
+      if (hiddenRowKeys.has(rk)) {
+        setHiddenRowKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(rk);
+          return next;
+        });
+      }
+      const avgX = targets.reduce((s, m) => s + m.x, 0) / targets.length;
+      const avgY = targets.reduce((s, m) => s + m.y, 0) / targets.length;
+      panToWorldPoint(avgX, avgY, 0.5);
+    }
+    scrollCanvasIntoView(false);
+  };
 
   // Prioritized units list: STRICTLY respects unitsList minus deletedUnits (never resurrects removed units!)
   const { prioritizedUnits, activeResidentialUnits, removableEmptyUnits } = useMemo(() => {
@@ -1769,7 +2064,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
           {/* 2D SVG Architectural Canvas */}
           <div
-            className={`relative rounded-2xl bg-[#070d19] border border-slate-800 overflow-hidden select-none ${
+            ref={canvasContainerRef}
+            onContextMenu={(e) => e.preventDefault()}
+            className={`no-select-touch relative rounded-2xl bg-[#070d19] border border-slate-800 overflow-hidden select-none ${
               fullscreen ? 'flex-1 min-h-0' : 'h-[430px] sm:h-[520px] lg:h-[600px]'
             }`}
           >
@@ -1780,13 +2077,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               onTouchStart={handleTouchStartOrMove}
               onTouchMove={handleTouchStartOrMove}
               onTouchEnd={handleTouchEnd}
-              onTouchCancel={handleTouchEnd}
+              onTouchCancel={handleTouchCancel}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerCancel}
+              onContextMenu={(e) => e.preventDefault()}
               style={{ touchAction: 'none' }}
-              className={`w-full h-full ${
+              className={`no-select-touch w-full h-full ${
                 toolMode === 'browse' ? 'cursor-grab active:cursor-grabbing' : 'cursor-crosshair'
               }`}
             >
@@ -2197,12 +2495,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   >
                     {(isCodeHighlighted || isDraftGlow || isSelected || isPressing) && (
                       <circle
-                        r={r * (isPressing ? 1.95 : 1.65)}
-                        fill={isDraftGlow ? '#fde047' : '#38bdf8'}
-                        fillOpacity={isPressing ? 0.45 : 0.32}
-                        stroke={isDraftGlow ? '#fde047' : '#38bdf8'}
-                        strokeWidth={(isPressing ? 2.6 : 1.6) * scaleInv}
-                        className={isPressing ? 'animate-pulse' : undefined}
+                        r={r * (isSelected ? 2.15 : isPressing ? 1.95 : 1.65)}
+                        fill={isDraftGlow ? '#fde047' : isSelected ? '#38bdf8' : '#38bdf8'}
+                        fillOpacity={isSelected ? 0.35 : isPressing ? 0.45 : 0.28}
+                        stroke={isDraftGlow ? '#fde047' : isSelected ? '#7dd3fc' : '#38bdf8'}
+                        strokeWidth={(isSelected || isPressing ? 2.8 : 1.6) * scaleInv}
+                        className={isSelected || isPressing ? 'marker-target-pulse' : undefined}
                       />
                     )}
                     <circle
@@ -2219,6 +2517,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       fontSize={8.2 * scaleInv}
                       fontWeight="800"
                       fontFamily="monospace"
+                      style={{ pointerEvents: 'none', userSelect: 'none' }}
                     >
                       {m.code}
                     </text>
@@ -2844,7 +3143,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
         {/* BOTTOM: Full-width Door & Window Summary (Matrix Table Only; top Hide-All moved to Left Rail 👁️ 門窗顯示) */}
         {!fullscreen && (
-          <div className="min-w-0 rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3">
+          <div
+            style={{ overflowAnchor: 'none' }}
+            className="min-w-0 rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex items-center gap-2.5">
                 <h3 className="text-sm font-bold text-slate-100">本層門窗彙總明細</h3>
@@ -2886,11 +3188,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               hiddenRowKeys={hiddenRowKeys}
               onToggleRowVisibility={toggleRowVisibility}
               onToggleCategoryVisibility={toggleCategoryVisibility}
-              onHighlightCode={setHighlightedCode}
+              onHighlightCode={handleSelectCodeFromSummary}
               onLongPressEditMarker={(markerId, scope) => {
-                setSelectedBathId(null);
-                setSelectedMarkerId(markerId);
-                setMarkerEditScope(scope);
+                const mk = floor.markers.find((m) => m.id === markerId);
+                if (mk) {
+                  openMarkerSpeechBubble(mk, scope, true);
+                }
               }}
             />
           </div>
@@ -3086,270 +3389,261 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         </div>
       )}
 
-      {/* Quick-Edit Bottom Drawer for Selected Door/Window Marker */}
-      {selectedMarker && (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-[2px]"
-          onClick={() => setSelectedMarkerId(null)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-t-3xl bg-slate-900 border-t border-x border-slate-700 p-4 sm:p-5 space-y-3.5 shadow-2xl safe-bottom"
-          >
-            {(() => {
-              const effUnit = getEffectiveMarkerUnit(selectedMarker, floor.zones);
-              const spec = getEffectiveMarkerSchedule(selectedMarker, scheduleDict);
-              const dictEntry = scheduleDict[selectedMarker.code];
-              const hasSingleOverride = Array.isArray(selectedMarker.override_quote_allocations);
-              const activeAllocations: QuoteAllocation[] =
-                markerEditScope === 'single'
-                  ? selectedMarker.override_quote_allocations ?? dictEntry?.quoteAllocations ?? []
-                  : dictEntry?.quoteAllocations ?? [];
+      {/* Anchored Speech-Bubble Popover for Selected Door/Window Marker (No dark full-screen backdrop!) */}
+      {selectedMarker && (() => {
+        void anchorTick;
+        const anchorPt = worldToClient(selectedMarker.x, selectedMarker.y) ?? {
+          x: typeof window !== 'undefined' ? window.innerWidth / 2 : 200,
+          y: 260,
+        };
+        const effUnit = getEffectiveMarkerUnit(selectedMarker, floor.zones);
+        const spec = getEffectiveMarkerSchedule(selectedMarker, scheduleDict);
+        const dictEntry = scheduleDict[selectedMarker.code];
+        const hasSingleOverride = Array.isArray(selectedMarker.override_quote_allocations);
+        const activeAllocations: QuoteAllocation[] =
+          markerEditScope === 'single'
+            ? selectedMarker.override_quote_allocations ?? dictEntry?.quoteAllocations ?? []
+            : dictEntry?.quoteAllocations ?? [];
 
-              const handleAllocationsChange = (nextAllocs: QuoteAllocation[]) => {
-                if (markerEditScope === 'single' || !onUpdateScheduleEntry) {
-                  updateMarker(selectedMarker.id, {
-                    override_quote_allocations: nextAllocs,
-                  });
-                } else {
-                  onUpdateScheduleEntry(selectedMarker.code, {
-                    quoteAllocations: nextAllocs,
-                  });
-                  if (hasSingleOverride) {
+        const handleAllocationsChange = (nextAllocs: QuoteAllocation[]) => {
+          if (markerEditScope === 'single' || !onUpdateScheduleEntry) {
+            updateMarker(selectedMarker.id, {
+              override_quote_allocations: nextAllocs,
+            });
+          } else {
+            onUpdateScheduleEntry(selectedMarker.code, {
+              quoteAllocations: nextAllocs,
+            });
+            if (hasSingleOverride) {
+              updateMarker(selectedMarker.id, {
+                override_quote_allocations: undefined,
+              });
+            }
+          }
+        };
+
+        return (
+          <AnchoredSpeechBubble
+            anchorX={anchorPt.x}
+            anchorY={anchorPt.y}
+            offsetY={20}
+            preferredWidth={324}
+            accent={markerEditScope === 'single' ? 'amber' : 'sky'}
+            onClose={closeMarkerSpeechBubble}
+          >
+            {/* Compact Header */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="px-2 py-0.5 rounded-lg bg-sky-500/20 text-sky-300 font-mono text-sm font-extrabold border border-sky-500/40 shrink-0">
+                  {selectedMarker.code}
+                </span>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white truncate flex items-center gap-1">
+                    <span className="truncate">{spec.category}</span>
+                    {hasSingleOverride && (
+                      <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
+                        客製
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] text-slate-400 font-mono">
+                    {spec.width.toFixed(2)}×{spec.height.toFixed(2)}m · {effUnit}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeMarkerSpeechBubble}
+                aria-label="關閉編輯泡泡"
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Dual-Scope Toggle: 套用全案所有 [編號] vs 僅修改此位置 */}
+            <div className="rounded-xl bg-slate-950 border border-slate-800 p-0.5 grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                onClick={() => setMarkerEditScope('code')}
+                className={`py-1.5 px-2 rounded-lg text-[11px] font-extrabold transition ${
+                  markerEditScope === 'code'
+                    ? 'bg-sky-500 text-slate-950 shadow'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                套用全案所有 {selectedMarker.code}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMarkerEditScope('single')}
+                className={`py-1.5 px-2 rounded-lg text-[11px] font-extrabold transition ${
+                  markerEditScope === 'single'
+                    ? 'bg-amber-400 text-slate-950 shadow'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                僅修改此位置
+              </button>
+            </div>
+
+            {markerEditScope === 'single' && hasSingleOverride && (
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-500/10 border border-amber-500/35 px-2.5 py-1 text-[10.5px] text-amber-200">
+                <span>本位置獨立計價</span>
+                <button
+                  type="button"
+                  onClick={() => {
                     updateMarker(selectedMarker.id, {
                       override_quote_allocations: undefined,
                     });
+                    setMarkerEditScope('code');
+                  }}
+                  className="shrink-0 px-2 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 font-bold"
+                >
+                  恢復跟隨全案
+                </button>
+              </div>
+            )}
+
+            {/* 1. 歸戶 (Unit Assignment) */}
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold text-slate-300">歸戶</label>
+              <div className="flex flex-wrap gap-1">
+                {prioritizedUnits.map((u) => {
+                  const active = effUnit === u;
+                  return (
+                    <button
+                      key={u}
+                      type="button"
+                      onClick={() => updateMarker(selectedMarker.id, { override_unit: u })}
+                      className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition ${
+                        active
+                          ? 'bg-sky-500 text-slate-950 border-sky-300'
+                          : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+                      }`}
+                    >
+                      {u}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 2. 分類 (12 Physical Categories) */}
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold text-slate-300">分類</label>
+              <select
+                aria-label="修改分類"
+                value={spec.category}
+                onChange={(e) => {
+                  if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
+                    setNewCatDraft('');
+                    setNewCatMarkerId(selectedMarker.id);
+                  } else {
+                    const nextCat = e.target.value as DoorCategory;
+                    const wet =
+                      markerEditScope === 'single'
+                        ? isMarkerInWetSpace(selectedMarker, floor)
+                        : dictEntry
+                          ? isScheduleEntryWetZone(dictEntry)
+                          : false;
+                    const nextAllocs = buildDefaultAllocationsForCategory(nextCat, billingItems, {
+                      isWetZone: wet,
+                      codePrefix:
+                        markerEditScope === 'single'
+                          ? `m_${selectedMarker.id}`
+                          : `alloc_${selectedMarker.code}`,
+                    });
+                    if (markerEditScope === 'code' && onUpdateScheduleEntry) {
+                      onUpdateScheduleEntry(selectedMarker.code, {
+                        category: nextCat,
+                        quoteAllocations: nextAllocs,
+                      });
+                      if (selectedMarker.override_category) {
+                        updateMarker(selectedMarker.id, {
+                          override_category: undefined,
+                          override_quote_allocations: undefined,
+                        });
+                      }
+                    } else {
+                      updateMarker(selectedMarker.id, {
+                        override_category: nextCat,
+                        override_quote_allocations: nextAllocs,
+                      });
+                    }
                   }
+                }}
+                className="w-full h-8 rounded-lg bg-slate-950 border border-slate-700 px-2.5 text-xs text-slate-100"
+              >
+                {allCategories.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+                {onAddCustomCategory && (
+                  <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>＋ 新增自訂分類...</option>
+                )}
+              </select>
+            </div>
+
+            {/* 3. 請款品項 (Items ONLY — multiplier & formula edited in 請款報價台) */}
+            <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-2.5 space-y-1.5">
+              <QuoteAllocationsEditor
+                mode="items_only"
+                allocations={activeAllocations}
+                width={spec.width}
+                height={spec.height}
+                category={spec.category}
+                billingItems={billingItems}
+                onChange={handleAllocationsChange}
+                title={
+                  markerEditScope === 'single'
+                    ? `本位置（${effUnit}）掛載請款品項`
+                    : `全案 ${selectedMarker.code} 掛載請款品項`
                 }
-              };
+              />
+              <div className="text-[10px] text-slate-500">
+                💡 次數與計算公式請於「請款報價台」各分頁長按調整
+              </div>
+            </div>
 
-              return (
-                <>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="px-3 py-1 rounded-xl bg-sky-500/20 text-sky-300 font-mono text-base font-extrabold border border-sky-500/40 shrink-0">
-                        {selectedMarker.code}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="text-sm font-bold text-white truncate flex items-center gap-1.5">
-                          <span className="truncate">{dictEntry?.label || '門窗標點快修'}</span>
-                          {hasSingleOverride && (
-                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
-                              本位置客製
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs text-slate-400">
-                          {spec.width.toFixed(2)}m × {spec.height.toFixed(2)}m · {spec.category}
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedMarkerId(null)}
-                      className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white shrink-0"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
+            {/* Ignore Toggle & Done */}
+            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() =>
+                  updateMarker(selectedMarker.id, { ignored: !selectedMarker.ignored })
+                }
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition ${
+                  selectedMarker.ignored
+                    ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                    : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                }`}
+              >
+                {selectedMarker.ignored ? (
+                  <>
+                    <Eye className="w-3.5 h-3.5" />
+                    取消忽略
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="w-3.5 h-3.5" />
+                    標記忽略
+                  </>
+                )}
+              </button>
 
-                  {/* Dual-Scope Edit Toggle: 套用全案所有 [編號] vs 僅修改此位置 */}
-                  <div className="rounded-xl bg-slate-950 border border-slate-800 p-1 grid grid-cols-2 gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setMarkerEditScope('code')}
-                      className={`py-2 px-2.5 rounded-lg text-xs font-extrabold transition ${
-                        markerEditScope === 'code'
-                          ? 'bg-sky-500 text-slate-950 shadow'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      套用全案所有 {selectedMarker.code}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMarkerEditScope('single')}
-                      className={`py-2 px-2.5 rounded-lg text-xs font-extrabold transition ${
-                        markerEditScope === 'single'
-                          ? 'bg-amber-400 text-slate-950 shadow'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      僅修改此位置
-                    </button>
-                  </div>
-
-                  {markerEditScope === 'single' && hasSingleOverride && (
-                    <div className="flex items-center justify-between gap-2 rounded-xl bg-amber-500/10 border border-amber-500/35 px-3 py-1.5 text-[11px] text-amber-200">
-                      <span>此座標已啟用獨立計價掛載，不受全案 {selectedMarker.code} 變動影響</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          updateMarker(selectedMarker.id, {
-                            override_quote_allocations: undefined,
-                          });
-                          setMarkerEditScope('code');
-                        }}
-                        className="shrink-0 px-2 py-0.5 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 font-bold"
-                      >
-                        恢復跟隨全案
-                      </button>
-                    </div>
-                  )}
-
-                  {/* 3. Multi-Quote Item Allocations (Items ONLY — multiplier & formula edited in 請款報價台) */}
-                  <div className="rounded-2xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
-                    <QuoteAllocationsEditor
-                      mode="items_only"
-                      allocations={activeAllocations}
-                      width={spec.width}
-                      height={spec.height}
-                      category={spec.category}
-                      billingItems={billingItems}
-                      onChange={handleAllocationsChange}
-                      title={
-                        markerEditScope === 'single'
-                          ? `本位置（${effUnit}）掛載請款品項`
-                          : `全案 ${selectedMarker.code} 掛載請款品項`
-                      }
-                    />
-                    <div className="text-[10.5px] text-slate-500">
-                      💡 施作次數與計算公式請於「請款報價台」各分頁明細列長按調整
-                    </div>
-                  </div>
-
-                  {/* 1-Second Unit Assignment Pills */}
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-slate-300">
-                      所屬戶別（點一下立即改戶）
-                    </label>
-                    <div className="flex flex-wrap gap-1.5">
-                      {prioritizedUnits.map((u) => {
-                        const active = effUnit === u;
-                        return (
-                          <button
-                            key={u}
-                            type="button"
-                            onClick={() => updateMarker(selectedMarker.id, { override_unit: u })}
-                            className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border transition ${
-                              active
-                                ? 'bg-sky-500 text-slate-950 border-sky-300'
-                                : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
-                            }`}
-                          >
-                            {u}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Physical Category Selector */}
-                  <div className="space-y-1">
-                    <label className="text-xs font-semibold text-slate-300">
-                      {markerEditScope === 'single'
-                        ? '本位置物理分類覆寫'
-                        : `全案 ${selectedMarker.code} 物理分類`}
-                    </label>
-                    <select
-                      value={spec.category}
-                      onChange={(e) => {
-                        if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
-                          setNewCatDraft('');
-                          setNewCatMarkerId(selectedMarker.id);
-                        } else {
-                          const nextCat = e.target.value as DoorCategory;
-                          const wet =
-                            markerEditScope === 'single'
-                              ? isMarkerInWetSpace(selectedMarker, floor)
-                              : dictEntry
-                                ? isScheduleEntryWetZone(dictEntry)
-                                : false;
-                          const nextAllocs = buildDefaultAllocationsForCategory(
-                            nextCat,
-                            billingItems,
-                            {
-                              isWetZone: wet,
-                              codePrefix:
-                                markerEditScope === 'single'
-                                  ? `m_${selectedMarker.id}`
-                                  : `alloc_${selectedMarker.code}`,
-                            }
-                          );
-                          if (markerEditScope === 'code' && onUpdateScheduleEntry) {
-                            onUpdateScheduleEntry(selectedMarker.code, {
-                              category: nextCat,
-                              quoteAllocations: nextAllocs,
-                            });
-                            if (selectedMarker.override_category) {
-                              updateMarker(selectedMarker.id, {
-                                override_category: undefined,
-                                override_quote_allocations: undefined,
-                              });
-                            }
-                          } else {
-                            updateMarker(selectedMarker.id, {
-                              override_category: nextCat,
-                              override_quote_allocations: nextAllocs,
-                            });
-                          }
-                        }
-                      }}
-                      className="w-full h-9 rounded-xl bg-slate-950 border border-slate-700 px-3 text-xs text-slate-100"
-                    >
-                      {allCategories.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                      {onAddCustomCategory && (
-                        <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>
-                          ＋ 新增自訂分類...
-                        </option>
-                      )}
-                    </select>
-                  </div>
-
-                  {/* Ignore Toggle & Done */}
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateMarker(selectedMarker.id, { ignored: !selectedMarker.ignored })
-                      }
-                      className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition ${
-                        selectedMarker.ignored
-                          ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
-                          : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                      }`}
-                    >
-                      {selectedMarker.ignored ? (
-                        <>
-                          <Eye className="w-4 h-4" />
-                          取消忽略（納入算量）
-                        </>
-                      ) : (
-                        <>
-                          <EyeOff className="w-4 h-4" />
-                          標記忽略（不計入）
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setSelectedMarkerId(null)}
-                      className="px-6 py-2 rounded-xl bg-sky-500 text-slate-950 font-extrabold text-xs"
-                    >
-                      完成
-                    </button>
-                  </div>
-                </>
-              );
-            })()}
-          </div>
-        </div>
-      )}
+              <button
+                type="button"
+                onClick={closeMarkerSpeechBubble}
+                className="px-4 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-extrabold text-xs"
+              >
+                完成
+              </button>
+            </div>
+          </AnchoredSpeechBubble>
+        );
+      })()}
 
       {/* Quick-Edit Bottom Drawer for Selected Bathroom Marker */}
       {selectedBath && (
