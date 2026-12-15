@@ -6,7 +6,9 @@ import type {
   DoorCategory,
   FloorMarker,
   FloorPlanData,
+  PerimeterMode,
   Point2D,
+  QuoteAllocation,
   ResponsibilityStatus,
   SanitaryMode,
   ScheduleEntry,
@@ -28,6 +30,7 @@ import {
   syncCustomCategoriesAndBilling,
 } from './categories';
 import { isPublicUnit } from './geometry';
+import { applyDefaultAllocationsToWorkspace } from './quoteAllocations';
 
 // =========================================================================
 // Category mapping between desktop cad-silicone-calc (English roles) & viewer (Chinese DoorCategory)
@@ -207,6 +210,34 @@ function parseWall(w: unknown): WallSegment | null {
   return null;
 }
 
+function parseQuoteAllocations(raw: unknown): QuoteAllocation[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed: QuoteAllocation[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const o = asObj(raw[i]);
+    if (!o) continue;
+    const quoteItemId = String(o.quoteItemId ?? '').trim();
+    const quoteItemName = String(o.quoteItemName ?? '').trim();
+    if (!quoteItemId && !quoteItemName) continue;
+    const rawMode = String(o.perimeterMode ?? 'four_sides');
+    const perimeterMode: PerimeterMode =
+      rawMode === 'four_sides' ||
+      rawMode === 'three_sides' ||
+      rawMode === 'area_cai' ||
+      rawMode === 'count'
+        ? rawMode
+        : 'four_sides';
+    parsed.push({
+      id: String(o.id ?? `alloc_${i + 1}`),
+      quoteItemId,
+      quoteItemName,
+      perimeterMode,
+      multiplier: Math.max(0, num(o.multiplier, 1)),
+    });
+  }
+  return parsed;
+}
+
 function parsePoint(p: unknown): Point2D | null {
   if (Array.isArray(p) && p.length >= 2) {
     return { x: num(p[0]), y: num(p[1]) };
@@ -325,6 +356,7 @@ function parseFloor(
             : o.need_interior_caulk !== undefined
               ? Boolean(o.need_interior_caulk)
               : undefined,
+        override_quote_allocations: parseQuoteAllocations(o.override_quote_allocations),
         ignored: Boolean(o.ignored),
         note: typeof o.note === 'string' ? o.note : undefined,
         width_m: o.width_m !== undefined ? num(o.width_m) : undefined,
@@ -482,6 +514,7 @@ function parseScheduleDict(
         height: Math.max(0.05, num(o.height ?? o.height_m, 2.1)),
         category: cat,
         need_interior_caulk: Boolean(o.need_interior_caulk),
+        quoteAllocations: parseQuoteAllocations(o.quoteAllocations),
         note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
         raw_category:
           isDefaultCategory(cat) && typeof o.category === 'string' ? o.category : undefined,
@@ -503,6 +536,7 @@ function parseScheduleDict(
           height: Math.max(0.05, num(o.height ?? o.height_m, 2.1)),
           category: cat,
           need_interior_caulk: Boolean(o.need_interior_caulk),
+          quoteAllocations: parseQuoteAllocations(o.quoteAllocations),
           note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
           raw_category:
             isDefaultCategory(cat) && typeof o.category === 'string' ? o.category : undefined,
@@ -1100,7 +1134,7 @@ export function adaptCloudPayloadToWorkspace(
     allFloors
   );
 
-  return syncCustomCategoriesAndBilling({
+  const synced = syncCustomCategoriesAndBilling({
     project_id: String(ws.project_id ?? payload.project_id ?? projectName),
     project_name: projectName,
     updated_at: String(payload.updated_at ?? ws.updated_at ?? new Date().toISOString()),
@@ -1118,6 +1152,9 @@ export function adaptCloudPayloadToWorkspace(
     space_base_overrides: (asObj(ws.space_base_overrides) as WorkspaceState['space_base_overrides']) ?? {},
     billing_items,
   });
+
+  // Auto-populate default quoteAllocations for legacy / freshly imported CAD projects
+  return applyDefaultAllocationsToWorkspace(synced, { overwriteExisting: false });
 }
 
 /**
@@ -1230,6 +1267,7 @@ export function buildGasSavePayload(
       width_m: roundTo(d.width, 3),
       height_m: roundTo(d.height, 3),
       need_interior_caulk: Boolean(d.need_interior_caulk),
+      ...(Array.isArray(d.quoteAllocations) ? { quoteAllocations: d.quoteAllocations } : {}),
       source_note: d.note || '',
     };
   });
@@ -1283,6 +1321,9 @@ export function buildGasSavePayload(
         unit: effUnit,
         manual_unit: m.override_unit ?? null,
         need_interior_caulk: spec.need_interior_caulk,
+        ...(Array.isArray(m.override_quote_allocations)
+          ? { override_quote_allocations: m.override_quote_allocations }
+          : {}),
         x: roundTo(m.x, 1),
         y: roundTo(m.y, 1),
         width_m: roundTo(spec.width, 3),

@@ -1,0 +1,477 @@
+import type {
+  BillingItemConfig,
+  DoorCategory,
+  FloorMarker,
+  FloorPlanData,
+  PerimeterMode,
+  QuoteAllocation,
+  ScheduleEntry,
+  WorkspaceState,
+} from '../types/project';
+
+export const SQM_TO_CAI = 10.89;
+
+export const PERIMETER_MODE_LABELS: Record<PerimeterMode, string> = {
+  four_sides: '四邊 (高+寬)×2',
+  three_sides: '三邊 (高×2+寬)',
+  area_cai: '面積才數 (高×寬×10.89)',
+  count: '按樘/個計數 (1)',
+};
+
+export const PERIMETER_MODE_SHORT_LABELS: Record<PerimeterMode, string> = {
+  four_sides: '四邊',
+  three_sides: '三邊',
+  area_cai: '才數',
+  count: '樘數',
+};
+
+function round2(n: number): number {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+/**
+ * Computes single-pass measurement for one door/window opening under the selected perimeter mode.
+ */
+export function computeSingleAllocationMeasure(
+  width: number,
+  height: number,
+  mode: PerimeterMode
+): number {
+  const w = Math.max(0, Number(width) || 0);
+  const h = Math.max(0, Number(height) || 0);
+  switch (mode) {
+    case 'four_sides':
+      return round2(2 * (w + h));
+    case 'three_sides':
+      return round2(2 * h + w);
+    case 'area_cai':
+      return round2(w * h * SQM_TO_CAI);
+    case 'count':
+      return 1;
+    default:
+      return round2(2 * (w + h));
+  }
+}
+
+export function getAllocationMeasureUnit(mode: PerimeterMode, fallbackUnit = 'M'): string {
+  if (mode === 'area_cai') return '才';
+  if (mode === 'count') return '樘';
+  return fallbackUnit || 'M';
+}
+
+/**
+ * Infers the most natural default PerimeterMode for a given billing item when user manually attaches it.
+ */
+export function inferDefaultPerimeterModeForBillingItem(
+  item: BillingItemConfig,
+  category?: DoorCategory
+): PerimeterMode {
+  const name = (item.name || '').replace(/\s+/g, '');
+  const unit = (item.unit || '').trim();
+  if (name.includes('拆紙') || unit === '才' || item.kind === 'cad_alum_peel') {
+    return 'area_cai';
+  }
+  if (
+    name.includes('底座') ||
+    unit === '樘' ||
+    unit === '個' ||
+    unit === '只' ||
+    unit === '座' ||
+    item.kind === 'cad_wood_door_base'
+  ) {
+    return 'count';
+  }
+  if (category === '鋁門窗') {
+    return 'four_sides';
+  }
+  if (
+    category === '廁所木門' ||
+    category === '房間木門' ||
+    category === '廚房門' ||
+    category === '玄關大門' ||
+    category === '防火門' ||
+    category === '金屬門框' ||
+    category === '工作陽台三合一門'
+  ) {
+    return 'three_sides';
+  }
+  if (name.includes('鋁門窗') || name.includes('窗框')) {
+    return 'four_sides';
+  }
+  return 'three_sides';
+}
+
+type QuoteItemRole =
+  | 'alum_silicone'
+  | 'bath_kitchen'
+  | 'alum_peel'
+  | 'wood_door_base'
+  | 'entry_door'
+  | 'fire_door'
+  | 'metal_frame';
+
+/**
+ * Matches the closest billing item in the active quote template for a logical construction role.
+ * Supports 寶佳原單價版, 寶佳議價後版（台中）, 興富發版（中工區）, custom templates, and legacy items.
+ */
+export function findBestBillingItemForRole(
+  billingItems: BillingItemConfig[],
+  role: QuoteItemRole
+): BillingItemConfig | null {
+  const enabledCad = billingItems.filter((b) => b.enabled && b.kind.startsWith('cad_'));
+  const pool = enabledCad.length > 0 ? enabledCad : billingItems.filter((b) => b.enabled);
+  if (pool.length === 0) return null;
+
+  const byPredicate = (pred: (b: BillingItemConfig, normName: string) => boolean) =>
+    pool.find((b) => pred(b, (b.name || '').replace(/\s+/g, ''))) || null;
+
+  switch (role) {
+    case 'alum_peel':
+      return byPredicate(
+        (b, n) =>
+          b.kind === 'cad_alum_peel' ||
+          n.includes('拆紙') ||
+          b.unit.trim() === '才' ||
+          Boolean(b.source_keys?.includes('alum_cai'))
+      );
+
+    case 'alum_silicone':
+      return (
+        byPredicate(
+          (b, n) =>
+            !n.includes('拆紙') &&
+            !n.includes('浴廚') &&
+            (b.kind === 'cad_alum_silicone' ||
+              n.includes('鋁門窗塞水路') ||
+              n.includes('鋁門窗矽膠') ||
+              n.includes('鋁門窗矽利康'))
+        ) ||
+        byPredicate(
+          (b, n) =>
+            !n.includes('拆紙') &&
+            (n.includes('防霉型') || Boolean(b.source_keys?.includes('alum_exterior_m')))
+        )
+      );
+
+    case 'bath_kitchen':
+      return (
+        byPredicate(
+          (b, n) =>
+            b.kind === 'cad_bath_kitchen' ||
+            n.includes('浴廚') ||
+            (n.includes('室內') && n.includes('門窗'))
+        ) ||
+        byPredicate(
+          (b, n) =>
+            n.includes('防霉型') ||
+            Boolean(b.source_keys?.includes('toilet_door_m'))
+        )
+      );
+
+    case 'wood_door_base':
+      return byPredicate(
+        (b, n) =>
+          b.kind === 'cad_wood_door_base' ||
+          n.includes('木門框底座') ||
+          (n.includes('木門') && n.includes('底座')) ||
+          Boolean(b.source_keys?.includes('room_door_cnt'))
+      );
+
+    case 'entry_door':
+      return (
+        byPredicate(
+          (b, n) =>
+            b.kind === 'cad_entry_door' ||
+            n.includes('玄關門外框') ||
+            n.includes('玄關大門')
+        ) ||
+        byPredicate(
+          (b, n) =>
+            n.includes('一般型') ||
+            Boolean(b.source_keys?.includes('entry_door_m'))
+        )
+      );
+
+    case 'fire_door':
+      return (
+        byPredicate(
+          (b, n) =>
+            b.kind === 'cad_fire_door' ||
+            n.includes('防火門') ||
+            Boolean(b.source_keys?.includes('fire_door_m'))
+        ) ||
+        byPredicate((_, n) => n.includes('一般型'))
+      );
+
+    case 'metal_frame':
+      return (
+        byPredicate(
+          (b, n) =>
+            n.includes('金屬門') ||
+            Boolean(b.source_keys?.includes('metal_frame_m'))
+        ) ||
+        byPredicate((_, n) => n.includes('一般型'))
+      );
+
+    default:
+      return null;
+  }
+}
+
+/**
+ * Checks whether a schedule entry's code/label/note indicates a wet zone (bath/toilet/kitchen).
+ */
+export function isScheduleEntryWetZone(entry: ScheduleEntry): boolean {
+  const combined = `${entry.code || ''} ${entry.label || ''} ${entry.note || ''}`;
+  return /浴|廁|衛|廚|WC|BATH|TOILET|KITCHEN/i.test(combined);
+}
+
+/**
+ * Checks whether a specific floor marker is spatially close to a bathroom/kitchen label or bathroom marker.
+ */
+export function isMarkerInWetSpace(marker: FloorMarker, floor: FloorPlanData): boolean {
+  const bounds = floor.bounds;
+  const span = Math.max(
+    1,
+    Math.hypot(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY)
+  );
+  // Proximity threshold ~8% of floor diagonal (well-suited for both CAD mm/cm and demo px coords)
+  const threshold = span * 0.085;
+
+  for (const b of floor.bathrooms || []) {
+    if (b.deleted) continue;
+    const dist = Math.hypot(marker.x - b.x, marker.y - b.y);
+    if (dist <= threshold) return true;
+  }
+
+  for (const s of floor.spaces || []) {
+    if (!/浴|廁|衛|廚|WC|BATH|TOILET|KITCHEN/i.test(s.name || '')) continue;
+    const dist = Math.hypot(marker.x - s.x, marker.y - s.y);
+    if (dist <= threshold) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Builds the automatic default `quoteAllocations[]` for a door/window entry against the active quote billing items:
+ * 1. 一般鋁門窗：鋁門窗矽膠 (四邊 × 1) + 鋁窗拆紙工程 (才數 × 1)
+ * 2. 浴廁/廚房鋁門窗：鋁門窗矽膠 (四邊 × 1) + 浴廚室內門窗矽膠 (四邊 × 1) + 鋁窗拆紙工程 (才數 × 1)
+ * 3. 房間木門 / 廁所木門 / 廚房門：浴廚室內門窗矽膠 (三邊 × 2 雙面) + 木門框底座矽膠 (按樘 × 1)
+ * 4. 玄關大門 / 防火門 / 金屬門框：各自對應品項 (三邊 × 1)
+ * 5. 工作陽台三合一門：鋁門窗矽膠 (三邊 × 1) + 浴廚室內門窗矽膠 (三邊 × 1) + 鋁窗拆紙工程 (才數 × 1)
+ */
+export function buildDefaultAllocationsForCategory(
+  category: DoorCategory,
+  billingItems: BillingItemConfig[],
+  options?: {
+    isWetZone?: boolean;
+    codePrefix?: string;
+  }
+): QuoteAllocation[] {
+  const result: QuoteAllocation[] = [];
+  const prefix = options?.codePrefix || 'alloc';
+
+  const pushOrMerge = (
+    item: BillingItemConfig | null,
+    perimeterMode: PerimeterMode,
+    multiplier: number
+  ) => {
+    if (!item) return;
+    // If the same quoteItemId + same perimeterMode already exists (e.g., Hsingfufa merges ext+int into 【防霉型】), sum multipliers!
+    const existing = result.find(
+      (a) => a.quoteItemId === item.id && a.perimeterMode === perimeterMode
+    );
+    if (existing) {
+      existing.multiplier = round2(existing.multiplier + multiplier);
+      return;
+    }
+    result.push({
+      id: `${prefix}_${result.length + 1}_${item.id}`,
+      quoteItemId: item.id,
+      quoteItemName: item.name,
+      perimeterMode,
+      multiplier,
+    });
+  };
+
+  const alumSilicone = findBestBillingItemForRole(billingItems, 'alum_silicone');
+  const bathKitchen = findBestBillingItemForRole(billingItems, 'bath_kitchen');
+  const alumPeel = findBestBillingItemForRole(billingItems, 'alum_peel');
+  const woodBase = findBestBillingItemForRole(billingItems, 'wood_door_base');
+  const entryDoor = findBestBillingItemForRole(billingItems, 'entry_door');
+  const fireDoor = findBestBillingItemForRole(billingItems, 'fire_door');
+  const metalFrame = findBestBillingItemForRole(billingItems, 'metal_frame');
+
+  if (category === '鋁門窗') {
+    pushOrMerge(alumSilicone, 'four_sides', 1);
+    if (options?.isWetZone) {
+      pushOrMerge(bathKitchen, 'four_sides', 1);
+    }
+    pushOrMerge(alumPeel, 'area_cai', 1);
+    return result;
+  }
+
+  if (category === '工作陽台三合一門') {
+    pushOrMerge(alumSilicone, 'three_sides', 1);
+    pushOrMerge(bathKitchen, 'three_sides', 1);
+    pushOrMerge(alumPeel, 'area_cai', 1);
+    return result;
+  }
+
+  if (category === '廁所木門' || category === '房間木門' || category === '廚房門') {
+    pushOrMerge(bathKitchen, 'three_sides', 2);
+    pushOrMerge(woodBase, 'count', 1);
+    return result;
+  }
+
+  if (category === '玄關大門') {
+    pushOrMerge(entryDoor, 'three_sides', 1);
+    return result;
+  }
+
+  if (category === '防火門') {
+    pushOrMerge(fireDoor, 'three_sides', 1);
+    return result;
+  }
+
+  if (category === '金屬門框') {
+    pushOrMerge(metalFrame, 'three_sides', 1);
+    return result;
+  }
+
+  // Custom categories: check if a custom category billing item exists; otherwise match closest
+  const customMatch = billingItems.find(
+    (b) =>
+      b.enabled &&
+      ((b.kind === 'cad_custom_category' && b.custom_category_name === category) ||
+        b.name.includes(category))
+  );
+  if (customMatch) {
+    const mode: PerimeterMode = category.includes('窗') ? 'four_sides' : 'three_sides';
+    pushOrMerge(customMatch, mode, 1);
+  }
+  return result;
+}
+
+/**
+ * Generates and populates automatic default `quoteAllocations` across all `schedule_dict` entries
+ * (and wet-space per-marker overrides for general aluminum windows located inside bath/kitchen spaces).
+ */
+export function applyDefaultAllocationsToWorkspace(
+  state: WorkspaceState,
+  options?: { overwriteExisting?: boolean }
+): WorkspaceState {
+  const overwrite = options?.overwriteExisting ?? true;
+  const nextSchedule: Record<string, ScheduleEntry> = {};
+
+  for (const [code, entry] of Object.entries(state.schedule_dict)) {
+    if (!overwrite && Array.isArray(entry.quoteAllocations) && entry.quoteAllocations.length > 0) {
+      nextSchedule[code] = entry;
+      continue;
+    }
+    const isWet = isScheduleEntryWetZone(entry);
+    const allocs = buildDefaultAllocationsForCategory(entry.category, state.billing_items, {
+      isWetZone: isWet,
+      codePrefix: `alloc_${code}`,
+    });
+    nextSchedule[code] = {
+      ...entry,
+      quoteAllocations: allocs,
+    };
+  }
+
+  // For individual general aluminum window markers sitting right inside a wet space (bath/kitchen),
+  // automatically grant them a per-marker wet-zone allocation override if their schedule code isn't already wet!
+  const updateFloorMarkers = (fl: FloorPlanData): FloorPlanData => ({
+    ...fl,
+    markers: fl.markers.map((m) => {
+      if (!overwrite && Array.isArray(m.override_quote_allocations)) {
+        return m;
+      }
+      const entry = nextSchedule[m.code];
+      const effCat = m.override_category ?? entry?.category ?? '鋁門窗';
+      if (m.override_category && entry && m.override_category !== entry.category) {
+        return {
+          ...m,
+          override_quote_allocations: buildDefaultAllocationsForCategory(
+            effCat,
+            state.billing_items,
+            {
+              isWetZone: isMarkerInWetSpace(m, fl),
+              codePrefix: `m_${m.id}`,
+            }
+          ),
+        };
+      }
+      if (
+        effCat === '鋁門窗' &&
+        entry &&
+        !isScheduleEntryWetZone(entry) &&
+        isMarkerInWetSpace(m, fl)
+      ) {
+        return {
+          ...m,
+          override_quote_allocations: buildDefaultAllocationsForCategory(
+            '鋁門窗',
+            state.billing_items,
+            {
+              isWetZone: true,
+              codePrefix: `wet_${m.id}`,
+            }
+          ),
+        };
+      }
+      // Clear stale override when switching templates cleanly
+      if (overwrite && m.override_quote_allocations) {
+        const copy = { ...m };
+        delete copy.override_quote_allocations;
+        return copy;
+      }
+      return m;
+    }),
+  });
+
+  return {
+    ...state,
+    schedule_dict: nextSchedule,
+    standard_floor: updateFloorMarkers(state.standard_floor),
+    non_standard_floors: state.non_standard_floors.map(updateFloorMarkers),
+  };
+}
+
+/**
+ * Resolves effective `QuoteAllocation[]` for a given marker, falling back to its schedule entry.
+ */
+export function getEffectiveMarkerAllocations(
+  marker: FloorMarker,
+  scheduleDict: Record<string, ScheduleEntry>
+): { allocations: QuoteAllocation[]; isOverride: boolean } {
+  if (Array.isArray(marker.override_quote_allocations)) {
+    return { allocations: marker.override_quote_allocations, isOverride: true };
+  }
+  const entry = scheduleDict[marker.code];
+  if (entry && Array.isArray(entry.quoteAllocations)) {
+    return { allocations: entry.quoteAllocations, isOverride: false };
+  }
+  return { allocations: [], isOverride: false };
+}
+
+/**
+ * Resolves whether an allocation belongs to a specific BillingItemConfig (matching by id first,
+ * then fallback by exact normalized name).
+ */
+export function allocationMatchesBillingItem(
+  alloc: QuoteAllocation,
+  item: BillingItemConfig
+): boolean {
+  if (alloc.quoteItemId === item.id) return true;
+  if (
+    alloc.quoteItemName &&
+    item.name &&
+    alloc.quoteItemName.trim() === item.name.trim()
+  ) {
+    return true;
+  }
+  return false;
+}

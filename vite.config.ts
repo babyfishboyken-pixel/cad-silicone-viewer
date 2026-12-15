@@ -10,7 +10,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          exceljs: ['exceljs'],
+          xlsx: ['xlsx'],
           mathjs: ['mathjs'],
         },
       },

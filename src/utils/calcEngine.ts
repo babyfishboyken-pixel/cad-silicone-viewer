@@ -1,7 +1,9 @@
 import { evaluate } from 'mathjs';
 import type {
+  AllocationMatrixRow,
   BathroomMarker,
   BillingItemConfig,
+  BillingItemSheetData,
   ComputedBillingRow,
   ComputedCadMetrics,
   ComputedProjectResult,
@@ -9,6 +11,7 @@ import type {
   ComputedSummary,
   CustomCategoryMetric,
   DoorCategory,
+  EquipmentMatrixRow,
   FloorMarker,
   FloorPlanData,
   MatrixRow,
@@ -18,6 +21,11 @@ import type {
 import { getBillingSourceValue } from './billingSources';
 import { isDefaultCategory } from './categories';
 import { isPublicUnit, resolveUnitFromZones } from './geometry';
+import {
+  allocationMatchesBillingItem,
+  computeSingleAllocationMeasure,
+  getEffectiveMarkerAllocations,
+} from './quoteAllocations';
 
 const SQM_TO_CAI = 10.89; // 1 m² = 10.89 才 (台灣工程標準換算)
 
@@ -481,10 +489,297 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     total_floors: metrics.active_floors_total_mult,
   };
 
-  // 4. Evaluate each enabled billing item
-  const billing_items: ComputedBillingRow[] = state.billing_items
-    .filter((item) => item.enabled)
-    .map((item) => evaluateBillingItem(item, space_bases, formula_scope, metrics));
+  // 4. Build per-item matrix sheets (for both allocation-driven CAD items & Equipment items)
+  //    and evaluate each enabled billing item so 1. 總表 matches every detail sheet 1:1.
+  const residentialUnits = Array.from(
+    new Set([
+      ...state.units_list.filter((u) => !isPublicUnit(u)),
+      ...Array.from(residentialUnitsSet),
+    ])
+  ).sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true }));
+
+  const hasAnyAllocations =
+    Object.values(state.schedule_dict).some(
+      (e) => Array.isArray(e.quoteAllocations) && e.quoteAllocations.length > 0
+    ) ||
+    activeFloors.some((fl) =>
+      fl.markers.some(
+        (m) =>
+          Array.isArray(m.override_quote_allocations) &&
+          m.override_quote_allocations.length > 0
+      )
+    );
+
+  const item_sheets: Record<string, BillingItemSheetData> = {};
+  const billing_items: ComputedBillingRow[] = [];
+
+  for (const item of state.billing_items) {
+    if (!item.enabled) continue;
+
+    if (item.kind.startsWith('cad_')) {
+      const rowMap = new Map<string, AllocationMatrixRow & { _allOverride: boolean }>();
+
+      for (const floor of activeFloors) {
+        const floorMult = floor.is_standard ? standard_floors : floor.multiplier;
+        if (floorMult <= 0) continue;
+
+        for (const marker of floor.markers) {
+          if (marker.ignored) continue;
+          const { allocations, isOverride } = getEffectiveMarkerAllocations(
+            marker,
+            state.schedule_dict
+          );
+          const matchedAllocs = allocations.filter((a) =>
+            allocationMatchesBillingItem(a, item)
+          );
+          if (matchedAllocs.length === 0) continue;
+
+          const effUnit = getEffectiveMarkerUnit(marker, floor.zones);
+          const spec = getEffectiveMarkerSchedule(marker, state.schedule_dict);
+          const entry = state.schedule_dict[marker.code];
+          const isPub = isPublicUnit(effUnit);
+
+          for (const alloc of matchedAllocs) {
+            const singleSize = computeSingleAllocationMeasure(
+              spec.width,
+              spec.height,
+              alloc.perimeterMode
+            );
+            const rowKey = `${marker.code}__${spec.width}__${spec.height}__${alloc.perimeterMode}__${alloc.multiplier}`;
+            let row = rowMap.get(rowKey);
+            if (!row) {
+              const initUnits: Record<string, number> = {};
+              for (const u of residentialUnits) initUnits[u] = 0;
+              row = {
+                key: rowKey,
+                code: marker.code,
+                label: entry?.label || spec.category,
+                category: spec.category,
+                height: spec.height,
+                width: spec.width,
+                perimeterMode: alloc.perimeterMode,
+                singleSize,
+                multiplier: alloc.multiplier,
+                unitCounts: initUnits,
+                publicCount: 0,
+                nonStandardCount: 0,
+                perFloorCount: 0,
+                floors: standard_floors,
+                totalQty: 0,
+                totalMeasure: 0,
+                isPerMarkerOverride: isOverride,
+                _allOverride: isOverride,
+              };
+              rowMap.set(rowKey, row);
+            } else if (!isOverride) {
+              row._allOverride = false;
+              row.isPerMarkerOverride = false;
+            }
+
+            if (floor.is_standard) {
+              if (isPub) {
+                row.publicCount += 1;
+              } else {
+                row.unitCounts[effUnit] = (row.unitCounts[effUnit] || 0) + 1;
+              }
+              row.perFloorCount += 1;
+            } else {
+              row.nonStandardCount += floorMult;
+            }
+          }
+        }
+      }
+
+      const cadRows: AllocationMatrixRow[] = Array.from(rowMap.values())
+        .map((r) => {
+          const totalQty = r.perFloorCount * standard_floors + r.nonStandardCount;
+          const totalMeasure = roundTo(r.singleSize * r.multiplier * totalQty, 2);
+          return {
+            key: r.key,
+            code: r.code,
+            label: r.label,
+            category: r.category,
+            height: r.height,
+            width: r.width,
+            perimeterMode: r.perimeterMode,
+            singleSize: r.singleSize,
+            multiplier: r.multiplier,
+            unitCounts: r.unitCounts,
+            publicCount: r.publicCount,
+            nonStandardCount: r.nonStandardCount,
+            perFloorCount: r.perFloorCount,
+            floors: standard_floors,
+            totalQty,
+            totalMeasure,
+            isPerMarkerOverride: r._allOverride,
+          };
+        })
+        .sort((a, b) => {
+          const c = a.code.localeCompare(b.code, 'zh-Hant', { numeric: true });
+          if (c !== 0) return c;
+          return a.multiplier - b.multiplier;
+        });
+
+      const sheetTotalQty = cadRows.reduce((s, r) => s + r.totalQty, 0);
+      const sheetTotalMeasure = roundTo(
+        cadRows.reduce((s, r) => s + r.totalMeasure, 0),
+        2
+      );
+
+      let evaluated: ComputedBillingRow;
+      if (item.manual_qty_override != null && Number.isFinite(item.manual_qty_override)) {
+        evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+      } else if (hasAnyAllocations) {
+        const lossFactor =
+          Number.isFinite(item.loss_factor) && item.loss_factor > 0 ? item.loss_factor : 1;
+        const effectiveQty = roundTo(sheetTotalMeasure * lossFactor, 2);
+        const amount = Math.round(effectiveQty * (item.unit_price || 0));
+        evaluated = {
+          id: item.id,
+          name: item.name,
+          category_group: item.category_group,
+          kind: item.kind,
+          unit: item.unit,
+          formula: item.formula,
+          raw_qty: sheetTotalMeasure,
+          loss_factor: lossFactor,
+          effective_qty: effectiveQty,
+          unit_price: item.unit_price || 0,
+          amount,
+          responsibility: item.responsibility,
+          note: item.note || '',
+        };
+      } else {
+        evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+      }
+
+      billing_items.push(evaluated);
+      item_sheets[item.id] = {
+        itemId: item.id,
+        itemName: item.name,
+        unit: item.unit,
+        isEquipment: false,
+        residentialUnits,
+        cadRows,
+        totalQty: sheetTotalQty,
+        totalMeasure: evaluated.raw_qty,
+        lossFactor: evaluated.loss_factor,
+        effectiveQty: evaluated.effective_qty,
+        unitPrice: evaluated.unit_price,
+        amount: evaluated.amount,
+      };
+    } else {
+      const evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+      billing_items.push(evaluated);
+
+      const unitCounts: Record<string, number> = {};
+      for (const u of residentialUnits) unitCounts[u] = 0;
+
+      let description = '手動指定數量';
+      let perFloorCount = 0;
+
+      if (item.manual_qty_override != null) {
+        description = '手動覆寫固定數量';
+      } else if (item.kind === 'exhaust_hood' && item.exhaust_config) {
+        const cfg = item.exhaust_config;
+        const parts: string[] = [];
+        if (cfg.toilet_exhaust) parts.push('廁所排氣');
+        if (cfg.range_hood) parts.push('抽油煙機');
+        if (cfg.water_heater) parts.push('熱水器強排');
+        description = parts.length > 0 ? `排煙罩（${parts.join('＋')}）` : '排煙罩';
+        for (const u of residentialUnits) {
+          let cnt = 0;
+          if (cfg.toilet_exhaust) cnt += space_bases.unit_bath_distribution[u] || 0;
+          if (cfg.range_hood) cnt += 1;
+          if (cfg.water_heater) cnt += 1;
+          cnt += Number(cfg.per_unit_adjust?.[u] || 0);
+          unitCounts[u] = Math.max(0, cnt);
+          perFloorCount += unitCounts[u];
+        }
+      } else if (
+        (item.kind === 'toilet_base' || item.kind === 'undermount_basin') &&
+        item.sanitary_config
+      ) {
+        const cfg = item.sanitary_config;
+        if (cfg.mode === 'all_dry') {
+          description = '全乾式（依各戶浴廁數）';
+          for (const u of residentialUnits) {
+            unitCounts[u] = space_bases.unit_bath_distribution[u] || 0;
+            perFloorCount += unitCounts[u];
+          }
+        } else if (cfg.mode === 'master_only') {
+          description = '僅主浴（每戶 1 座）';
+          for (const u of residentialUnits) {
+            unitCounts[u] = 1;
+            perFloorCount += 1;
+          }
+        } else if (cfg.mode === 'per_unit') {
+          description = '各戶自訂數量';
+          for (const u of residentialUnits) {
+            unitCounts[u] = Number(cfg.per_unit_counts?.[u] || 0);
+            perFloorCount += unitCounts[u];
+          }
+        } else {
+          description = '手動輸入總數';
+        }
+      } else if (item.link_mode === 'per_bath') {
+        const mult = item.base_multiplier ?? 1;
+        description = mult === 1 ? '依總浴廁數自動連動' : `依總浴廁數 × ${mult}`;
+        for (const u of residentialUnits) {
+          unitCounts[u] = roundTo((space_bases.unit_bath_distribution[u] || 0) * mult, 2);
+          perFloorCount = roundTo(perFloorCount + unitCounts[u], 2);
+        }
+      } else if (item.link_mode === 'per_kitchen') {
+        const mult = item.base_multiplier ?? 1;
+        description = mult === 1 ? '依總廚房數自動連動（每戶 1 廚）' : `依總廚房數 × ${mult}`;
+        for (const u of residentialUnits) {
+          unitCounts[u] = mult;
+          perFloorCount = roundTo(perFloorCount + mult, 2);
+        }
+      } else if (item.link_mode === 'per_unit') {
+        const mult = item.base_multiplier ?? 1;
+        description = mult === 1 ? '依總戶數自動連動' : `依總戶數 × ${mult}`;
+        for (const u of residentialUnits) {
+          unitCounts[u] = mult;
+          perFloorCount = roundTo(perFloorCount + mult, 2);
+        }
+      } else if (item.link_mode === 'per_floor') {
+        description = `依總樓層數 × ${item.base_multiplier ?? 1}`;
+      }
+
+      const stdTotal = roundTo(perFloorCount * standard_floors, 2);
+      const nonStandardCount =
+        perFloorCount > 0 ? roundTo(evaluated.raw_qty - stdTotal, 2) : evaluated.raw_qty;
+
+      const equipmentRow: EquipmentMatrixRow = {
+        name: item.name,
+        description,
+        unitCounts,
+        publicCount: 0,
+        nonStandardCount,
+        perFloorCount,
+        floors: standard_floors,
+        totalQty: evaluated.raw_qty,
+        unit: item.unit,
+      };
+
+      item_sheets[item.id] = {
+        itemId: item.id,
+        itemName: item.name,
+        unit: item.unit,
+        isEquipment: true,
+        residentialUnits,
+        cadRows: [],
+        equipmentRow,
+        totalQty: evaluated.raw_qty,
+        totalMeasure: evaluated.raw_qty,
+        lossFactor: evaluated.loss_factor,
+        effectiveQty: evaluated.effective_qty,
+        unitPrice: evaluated.unit_price,
+        amount: evaluated.amount,
+      };
+    }
+  }
 
   // 5. Compute Summary totals (all enabled billing items are included cleanly; responsibility split removed)
   let self_total = 0;
@@ -513,6 +808,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     cad_metrics: metrics,
     billing_items,
     matrix_rows,
+    item_sheets,
     summary,
     formula_scope,
   };

@@ -1,12 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import {
-  BarChart3,
+  ArrowLeft,
   Calculator,
   Check,
+  ChevronRight,
   FileSpreadsheet,
   Pencil,
   RefreshCw,
   Settings,
+  Table2,
   Trash2,
   Wrench,
   X,
@@ -21,17 +23,14 @@ import type {
   SanitaryMode,
 } from '../types/project';
 import {
-  buildItemBreakdownLines,
   getAllBillingSourceOptions,
   getBillingSourceLabel,
   getBillingSourceValue,
   inferSourceKeysFromItem,
 } from '../utils/billingSources';
-import { evaluateBillingItem } from '../utils/calcEngine';
-import { getCategoryBadgeClass } from '../utils/categories';
+import { evaluateBillingItem, roundTo } from '../utils/calcEngine';
 import { isPublicUnit } from '../utils/geometry';
-
-type BillingSubTab = 'overview' | 'breakdown';
+import { PERIMETER_MODE_SHORT_LABELS } from '../utils/quoteAllocations';
 
 interface BillingTabProps {
   billingItems: BillingItemConfig[];
@@ -64,7 +63,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   onSyncPriceToQuoteTemplate,
   onOpenEquipmentTab,
 }) => {
-  const [subTab, setSubTab] = useState<BillingSubTab>('overview');
+  const [activeSheetTab, setActiveSheetTab] = useState<'summary' | string>('summary');
   const [editingItem, setEditingItem] = useState<BillingItemConfig | null>(null);
   const [pendingSwitchTemplate, setPendingSwitchTemplate] = useState<QuoteTemplate | null>(null);
   const [syncingPriceToTemplate, setSyncingPriceToTemplate] = useState(false);
@@ -89,6 +88,19 @@ export const BillingTab: React.FC<BillingTabProps> = ({
     () => billingItems.filter((item) => item.enabled),
     [billingItems]
   );
+
+  // If the previously selected item sheet no longer exists (e.g. switched quote template), fall back to 'summary'
+  const effectiveSheetTab: 'summary' | string =
+    activeSheetTab === 'summary' || enabledItems.some((i) => i.id === activeSheetTab)
+      ? activeSheetTab
+      : 'summary';
+
+  const activeDetailItem =
+    effectiveSheetTab !== 'summary'
+      ? enabledItems.find((i) => i.id === effectiveSheetTab) || null
+      : null;
+  const activeDetailSheet =
+    activeDetailItem ? computed.item_sheets[activeDetailItem.id] || null : null;
 
   const allSourceOptions = useMemo(
     () =>
@@ -119,13 +131,49 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   // Live preview for the currently edited item inside the bottom drawer
   const draftPreview = useMemo(() => {
     if (!editingItem) return null;
+    const sheet = computed.item_sheets[editingItem.id];
+    if (
+      sheet &&
+      !sheet.isEquipment &&
+      editingItem.manual_qty_override == null &&
+      sheet.cadRows.length > 0
+    ) {
+      const rawQty = sheet.totalMeasure;
+      const loss =
+        Number.isFinite(editingItem.loss_factor) && editingItem.loss_factor > 0
+          ? editingItem.loss_factor
+          : 1;
+      const effectiveQty = roundTo(rawQty * loss, 2);
+      const amount = Math.round(effectiveQty * (editingItem.unit_price || 0));
+      return {
+        id: editingItem.id,
+        name: editingItem.name,
+        category_group: editingItem.category_group,
+        kind: editingItem.kind,
+        unit: editingItem.unit,
+        formula: editingItem.formula,
+        raw_qty: rawQty,
+        loss_factor: loss,
+        effective_qty: effectiveQty,
+        unit_price: editingItem.unit_price || 0,
+        amount,
+        responsibility: editingItem.responsibility,
+        note: editingItem.note || '',
+      };
+    }
     return evaluateBillingItem(
       editingItem,
       computed.space_bases,
       computed.formula_scope,
       computed.cad_metrics
     );
-  }, [editingItem, computed.space_bases, computed.formula_scope, computed.cad_metrics]);
+  }, [
+    editingItem,
+    computed.item_sheets,
+    computed.space_bases,
+    computed.formula_scope,
+    computed.cad_metrics,
+  ]);
 
   const { summary, space_bases } = computed;
 
@@ -237,115 +285,127 @@ export const BillingTab: React.FC<BillingTabProps> = ({
         </div>
       </div>
 
-      {/* Sub-Tab Switcher Bar (📊 報價總覽 / 🧮 計算基礎) + Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div
-          role="tablist"
-          aria-label="請款報價子分頁"
-          className="inline-flex items-center rounded-xl bg-slate-900 border border-slate-800 p-1 gap-1"
+      {/* Google-Sheet-Style Horizontal Scrollable Sheet Tabs Bar */}
+      <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-1.5 flex items-center gap-1.5 overflow-x-auto">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveSheetTab === 'summary'}
+          onClick={() => setActiveSheetTab('summary')}
+          className={`shrink-0 px-3 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap transition ${
+            effectiveSheetTab === 'summary'
+              ? 'bg-emerald-500 text-slate-950 shadow'
+              : 'bg-slate-950/60 text-slate-300 hover:text-white border border-slate-800/80'
+          }`}
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'overview'}
-            onClick={() => setSubTab('overview')}
-            className={`px-3.5 py-2 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 transition ${
-              subTab === 'overview'
-                ? 'bg-sky-500 text-slate-950 shadow'
-                : 'text-slate-400 hover:text-slate-100'
-            }`}
-          >
-            <BarChart3 className="w-3.5 h-3.5" />
-            📊 報價總覽
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'breakdown'}
-            onClick={() => setSubTab('breakdown')}
-            className={`px-3.5 py-2 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 transition ${
-              subTab === 'breakdown'
-                ? 'bg-sky-500 text-slate-950 shadow'
-                : 'text-slate-400 hover:text-slate-100'
-            }`}
-          >
-            <Calculator className="w-3.5 h-3.5" />
-            🧮 計算基礎
-          </button>
-        </div>
+          <Table2 className="w-3.5 h-3.5 shrink-0" />
+          1. 總表
+        </button>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto">
-          <button
-            type="button"
-            onClick={onOpenEquipmentTab}
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 text-xs font-bold transition"
-          >
-            <Wrench className="w-3.5 h-3.5" />
-            設備與其他
-          </button>
-        </div>
+        {enabledItems.map((item, idx) => {
+          const isSelected = effectiveSheetTab === item.id;
+          const row = computedMap.get(item.id);
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              onClick={() => setActiveSheetTab(item.id)}
+              className={`shrink-0 px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition ${
+                isSelected
+                  ? 'bg-sky-500 text-slate-950 shadow'
+                  : 'bg-slate-950/60 text-slate-300 hover:text-white hover:bg-slate-800/80 border border-slate-800/80'
+              }`}
+            >
+              <span
+                className={`text-[10px] font-mono ${
+                  isSelected ? 'text-slate-900/80' : 'text-slate-500'
+                }`}
+              >
+                {idx + 2}.
+              </span>
+              <span className="max-w-[140px] truncate">{item.name}</span>
+              {row && row.effective_qty > 0 && (
+                <span
+                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded-full ${
+                    isSelected
+                      ? 'bg-slate-950/20 text-slate-950 font-extrabold'
+                      : 'bg-slate-900 text-sky-300'
+                  }`}
+                >
+                  {row.effective_qty.toLocaleString()}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {/* ================================================================ */}
-      {/* SUB-TAB 1: 📊 報價總覽 (High-Density Engineering Matrix Table)   */}
+      {/* SHEET 1: 1. 總表 (Click row -> open item detail sheet)           */}
       {/* ================================================================ */}
-      {subTab === 'overview' && (
+      {effectiveSheetTab === 'summary' && (
         <>
           {enabledItems.length > 0 ? (
             <div className="rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden shadow-lg shadow-slate-950/30">
               <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-xs">
+                <table className="w-full border-collapse text-xs min-w-[460px] sm:min-w-0">
                   <thead>
                     <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
-                      <th className="sticky left-0 z-10 bg-slate-900 text-left py-2.5 pl-3.5 pr-2.5 font-bold text-slate-200 border-r border-slate-800/80 min-w-[168px] sm:min-w-[230px]">
-                        工項名稱
+                      <th className="sticky left-0 z-10 bg-slate-900 text-left py-2.5 pl-3.5 pr-2.5 font-bold text-slate-200 border-r border-slate-800/80 min-w-[160px] sm:min-w-[230px]">
+                        項目（點列看明細分頁）
                       </th>
                       <th className="py-2.5 px-2.5 text-right font-semibold text-slate-300">
                         實作數量
                       </th>
+                      <th className="py-2.5 px-2 text-center font-semibold text-slate-300">
+                        單位
+                      </th>
                       <th className="py-2.5 px-2.5 text-right font-semibold text-slate-300">
                         單價
                       </th>
-                      <th className="py-2.5 pl-2.5 pr-3.5 text-right font-bold text-emerald-300">
-                        小計金額
+                      <th className="py-2.5 px-2.5 text-right font-bold text-emerald-300">
+                        金額
+                      </th>
+                      <th className="py-2.5 pl-1.5 pr-3 text-center font-semibold text-slate-400 w-10">
+                        編輯
                       </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/75">
-                    {enabledItems.map((item) => {
+                    {enabledItems.map((item, idx) => {
                       const row = computedMap.get(item.id);
                       if (!row) return null;
+                      const sheet = computed.item_sheets[item.id];
+                      const cadRowCount = sheet && !sheet.isEquipment ? sheet.cadRows.length : 0;
 
                       return (
                         <tr
                           key={item.id}
-                          onClick={() => openEditor(item)}
+                          onClick={() => setActiveSheetTab(item.id)}
                           className="group cursor-pointer hover:bg-sky-500/10 active:bg-sky-500/15 transition"
                         >
-                          {/* Column 1: 工項名稱 (Sticky Left) */}
+                          {/* Column 1: 項目 (Sticky Left) */}
                           <td className="sticky left-0 z-10 bg-slate-950 group-hover:bg-[#0d1c2e] py-2.5 pl-3.5 pr-2.5 border-r border-slate-800/80 transition">
-                            <div className="space-y-0.5 max-w-[210px] sm:max-w-[340px]">
+                            <div className="space-y-0.5 max-w-[205px] sm:max-w-[330px]">
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="font-bold text-slate-100 text-xs sm:text-[13px] leading-snug">
+                                <span className="font-mono text-[10px] text-slate-500">
+                                  {idx + 1}.
+                                </span>
+                                <span className="font-bold text-slate-100 text-xs sm:text-[13px] leading-snug group-hover:text-sky-200 transition">
                                   {item.name}
                                 </span>
-                                <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400 whitespace-nowrap">
-                                  {item.category_group}
-                                </span>
-                                {item.kind === 'cad_custom_category' &&
-                                  item.custom_category_name && (
-                                    <span
-                                      className={`text-[9.5px] font-bold px-1.5 py-0.5 rounded-full border whitespace-nowrap ${getCategoryBadgeClass(
-                                        item.custom_category_name,
-                                        customCategories
-                                      )}`}
-                                    >
-                                      {computed.cad_metrics.custom_category_metrics?.[
-                                        item.custom_category_name
-                                      ]?.qty ?? 0}{' '}
-                                      樘
-                                    </span>
-                                  )}
+                                {cadRowCount > 0 && (
+                                  <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30 whitespace-nowrap">
+                                    {cadRowCount} 編號
+                                  </span>
+                                )}
+                                {sheet?.isEquipment && (
+                                  <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/30 whitespace-nowrap">
+                                    設備
+                                  </span>
+                                )}
                                 {item.manual_qty_override != null && (
                                   <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 whitespace-nowrap">
                                     手動
@@ -363,10 +423,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                           {/* Column 2: 實作數量 */}
                           <td className="py-2.5 px-2.5 text-right font-mono whitespace-nowrap align-middle">
                             <div className="font-bold text-slate-100">
-                              {row.effective_qty.toLocaleString()}{' '}
-                              <span className="text-[10.5px] font-sans text-slate-400">
-                                {row.unit}
-                              </span>
+                              {row.effective_qty.toLocaleString()}
                             </div>
                             {row.loss_factor !== 1 && (
                               <div className="text-[10px] text-sky-300/80">
@@ -375,18 +432,39 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                             )}
                           </td>
 
-                          {/* Column 3: 單價 */}
+                          {/* Column 3: 單位 */}
+                          <td className="py-2.5 px-2 text-center text-slate-400 whitespace-nowrap align-middle">
+                            {row.unit}
+                          </td>
+
+                          {/* Column 4: 單價 */}
                           <td className="py-2.5 px-2.5 text-right font-mono text-slate-300 whitespace-nowrap align-middle">
                             ${row.unit_price.toLocaleString()}
                           </td>
 
-                          {/* Column 4: 小計金額 */}
-                          <td className="py-2.5 pl-2.5 pr-3.5 text-right font-mono whitespace-nowrap align-middle">
-                            <div className="inline-flex items-center justify-end gap-1.5">
-                              <span className="text-sm font-extrabold text-emerald-300">
-                                ${row.amount.toLocaleString()}
-                              </span>
-                              <Pencil className="w-3 h-3 text-slate-600 group-hover:text-sky-400 transition shrink-0" />
+                          {/* Column 5: 金額 */}
+                          <td className="py-2.5 px-2.5 text-right font-mono whitespace-nowrap align-middle">
+                            <span className="text-sm font-extrabold text-emerald-300">
+                              ${row.amount.toLocaleString()}
+                            </span>
+                          </td>
+
+                          {/* Column 6: Edit Price/Note Button */}
+                          <td className="py-2.5 pl-1.5 pr-3 text-center whitespace-nowrap align-middle">
+                            <div className="inline-flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openEditor(item);
+                                }}
+                                aria-label={`編輯 ${item.name}`}
+                                title="調整單價、損耗或備註"
+                                className="p-1.5 rounded-lg bg-slate-900 hover:bg-sky-500/20 text-slate-400 hover:text-sky-300 border border-slate-800 transition"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <ChevronRight className="w-3.5 h-3.5 text-slate-600 group-hover:text-sky-400 transition hidden sm:inline" />
                             </div>
                           </td>
                         </tr>
@@ -396,25 +474,39 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                   <tfoot className="border-t-2 border-slate-700/90 bg-slate-900/95">
                     <tr>
                       <td
-                        colSpan={3}
+                        colSpan={4}
                         className="py-2.5 px-3.5 text-right text-xs font-bold text-slate-300 whitespace-nowrap"
                       >
                         未稅總計（共 {enabledItems.length} 項）
                       </td>
-                      <td className="py-2.5 pl-2.5 pr-3.5 text-right font-mono text-base font-extrabold text-emerald-300 whitespace-nowrap">
+                      <td className="py-2.5 px-2.5 text-right font-mono text-base font-extrabold text-emerald-300 whitespace-nowrap">
                         ${summary.self_total.toLocaleString()}
                       </td>
+                      <td />
+                    </tr>
+                    <tr className="border-t border-slate-800/80 bg-slate-900/70">
+                      <td
+                        colSpan={4}
+                        className="py-2 px-3.5 text-right text-xs font-semibold text-slate-400 whitespace-nowrap"
+                      >
+                        營業稅（5%）
+                      </td>
+                      <td className="py-2 px-2.5 text-right font-mono text-sm font-bold text-slate-200 whitespace-nowrap">
+                        ${summary.self_tax_5pct.toLocaleString()}
+                      </td>
+                      <td />
                     </tr>
                     <tr className="border-t border-slate-800/90 bg-slate-950/90">
                       <td
-                        colSpan={3}
+                        colSpan={4}
                         className="py-2.5 px-3.5 text-right text-xs font-extrabold text-sky-200 whitespace-nowrap"
                       >
-                        含稅總計（5% 營業稅 ${summary.self_tax_5pct.toLocaleString()}）
+                        含稅總計
                       </td>
-                      <td className="py-2.5 pl-2.5 pr-3.5 text-right font-mono text-base font-extrabold text-white whitespace-nowrap">
+                      <td className="py-2.5 px-2.5 text-right font-mono text-base font-extrabold text-white whitespace-nowrap">
                         ${summary.self_total_with_tax.toLocaleString()}
                       </td>
+                      <td />
                     </tr>
                   </tfoot>
                 </table>
@@ -429,105 +521,340 @@ export const BillingTab: React.FC<BillingTabProps> = ({
       )}
 
       {/* ================================================================ */}
-      {/* SUB-TAB 2: 🧮 計算基礎 (Transparent Itemized Breakdown)          */}
+      {/* SHEETS 2..N: [品項名稱] Dedicated Matrix Sheet                    */}
       {/* ================================================================ */}
-      {subTab === 'breakdown' && (
+      {effectiveSheetTab !== 'summary' && activeDetailItem && activeDetailSheet && (
         <div className="space-y-3">
-          {enabledItems.map((item, idx) => {
-            const row = computedMap.get(item.id);
-            if (!row) return null;
-            const lines = buildItemBreakdownLines(item, computed);
-
-            return (
-              <div
-                key={item.id}
-                className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-hidden"
+          {/* Detail Sheet Action Header */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setActiveSheetTab('summary')}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200 inline-flex items-center gap-1 transition"
               >
-                {/* Item Breakdown Header */}
-                <div className="px-4 py-3 bg-slate-950/70 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                    <span className="w-6 h-6 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-300 font-mono text-xs font-extrabold flex items-center justify-center shrink-0">
-                      {idx + 1}
-                    </span>
-                    <h3 className="text-sm font-extrabold text-white">{item.name}</h3>
-                    <span className="text-xs font-mono font-bold text-sky-300">
-                      {row.raw_qty.toLocaleString()} {row.unit}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-mono text-base font-extrabold text-emerald-300">
-                      ${row.amount.toLocaleString()}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => openEditor(item)}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] font-bold inline-flex items-center gap-1 transition"
-                    >
-                      <Pencil className="w-3 h-3" />
-                      調整來源
-                    </button>
-                  </div>
-                </div>
-
-                {/* Source Lines */}
-                <div className="divide-y divide-slate-800/60 px-4">
-                  {lines.map((line, lIdx) => (
-                    <div
-                      key={`${item.id}_line_${lIdx}`}
-                      className="py-2.5 flex items-start justify-between gap-3 text-xs"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="font-semibold text-slate-200 flex items-center gap-1.5">
-                          <span className="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
-                          <span>{line.label}</span>
-                        </div>
-                        {line.detail && (
-                          <div className="text-[11px] text-slate-400 pl-3 leading-relaxed">
-                            {line.detail}
-                          </div>
-                        )}
-                      </div>
-                      <span className="font-mono font-bold text-slate-100 shrink-0">
-                        {line.valueText}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Subtotal Formula Strip */}
-                <div className="px-4 py-2.5 bg-slate-950/90 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-slate-400 font-mono">
-                    小計：{row.raw_qty.toLocaleString()} {row.unit} × 損耗 {row.loss_factor.toFixed(2)} × $
-                    {row.unit_price.toLocaleString()}/{row.unit}
-                  </span>
-                  <span className="font-mono font-extrabold text-emerald-300">
-                    ＝ ${row.amount.toLocaleString()}
-                  </span>
+                <ArrowLeft className="w-3.5 h-3.5" />
+                回總表
+              </button>
+              <div className="min-w-0">
+                <h3 className="text-sm font-extrabold text-white truncate">
+                  {activeDetailSheet.itemName}
+                </h3>
+                <div className="text-[11px] text-slate-400 font-mono">
+                  合計 {activeDetailSheet.effectiveQty.toLocaleString()} {activeDetailSheet.unit} × $
+                  {activeDetailSheet.unitPrice.toLocaleString()} ＝{' '}
+                  <strong className="text-emerald-300">
+                    ${activeDetailSheet.amount.toLocaleString()}
+                  </strong>
                 </div>
               </div>
-            );
-          })}
+            </div>
 
-          {/* Breakdown Grand Total Card */}
-          <div className="rounded-2xl border border-emerald-500/40 bg-emerald-950/20 p-4 space-y-1.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-300 font-semibold">全案未稅總計</span>
-              <span className="font-mono text-base font-extrabold text-emerald-300">
-                ${summary.self_total.toLocaleString()}
-              </span>
-            </div>
-            <div className="flex items-center justify-between text-slate-400">
-              <span>營業稅 (5%)</span>
-              <span className="font-mono">${summary.self_tax_5pct.toLocaleString()}</span>
-            </div>
-            <div className="flex items-center justify-between pt-1.5 border-t border-emerald-500/25">
-              <span className="text-white font-extrabold">含稅總計</span>
-              <span className="font-mono text-lg font-extrabold text-white">
-                ${summary.self_total_with_tax.toLocaleString()}
-              </span>
+            <div className="flex items-center gap-2 shrink-0">
+              {activeDetailSheet.isEquipment && (
+                <button
+                  type="button"
+                  onClick={onOpenEquipmentTab}
+                  className="px-3 py-1.5 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/45 text-violet-200 text-xs font-extrabold inline-flex items-center gap-1.5 transition"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  前往「設備與其他」微調數量
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => openEditor(activeDetailItem)}
+                className="px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-200 text-xs font-bold inline-flex items-center gap-1 transition"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                單價／備註
+              </button>
             </div>
           </div>
+
+          {/* CAD Door/Window Allocation Matrix Table */}
+          {!activeDetailSheet.isEquipment ? (
+            activeDetailSheet.cadRows.length > 0 ? (
+              <div className="rounded-2xl border border-slate-800 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
+                        <th className="sticky left-0 z-10 bg-slate-900 py-2.5 pl-3 pr-2 text-left font-bold text-slate-200 border-r border-slate-800/80">
+                          圖面編號
+                        </th>
+                        <th className="py-2.5 px-2 text-left font-semibold text-slate-300">
+                          品項說明
+                        </th>
+                        <th className="py-2.5 px-2 text-right font-semibold">高</th>
+                        <th className="py-2.5 px-2 text-right font-semibold">寬</th>
+                        <th className="py-2.5 px-2 text-right font-semibold text-sky-300">
+                          單次尺寸
+                        </th>
+                        <th className="py-2.5 px-2 text-center font-semibold text-amber-300">
+                          次數
+                        </th>
+                        {activeDetailSheet.residentialUnits.map((u) => (
+                          <th
+                            key={u}
+                            className="py-2.5 px-2 text-center font-mono font-bold text-slate-200 bg-slate-900/70"
+                          >
+                            {u}
+                          </th>
+                        ))}
+                        <th className="py-2.5 px-2 text-center font-semibold text-slate-400">
+                          公設
+                        </th>
+                        <th className="py-2.5 px-2 text-center font-semibold text-violet-300">
+                          非標準層
+                        </th>
+                        <th className="py-2.5 px-2 text-right font-semibold text-slate-300">
+                          每層數
+                        </th>
+                        <th className="py-2.5 px-2 text-right font-semibold text-slate-400">
+                          樓層數
+                        </th>
+                        <th className="py-2.5 px-2 text-right font-bold text-slate-100">
+                          總數
+                        </th>
+                        <th className="py-2.5 pl-2 pr-3 text-right font-bold text-emerald-300">
+                          總{activeDetailSheet.unit}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/75">
+                      {activeDetailSheet.cadRows.map((r) => (
+                        <tr key={r.key} className="hover:bg-slate-900/60 transition whitespace-nowrap">
+                          <td className="sticky left-0 z-10 bg-slate-950 py-2 pl-3 pr-2 border-r border-slate-800/80 font-mono font-extrabold text-white">
+                            <div className="flex items-center gap-1">
+                              <span>{r.code}</span>
+                              {r.isPerMarkerOverride && (
+                                <span className="text-[9px] font-sans font-bold px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                  局部
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-2 px-2 text-slate-300 max-w-[140px] truncate">
+                            {r.label}
+                          </td>
+                          <td className="py-2 px-2 text-right font-mono text-slate-300">
+                            {r.height.toFixed(2)}
+                          </td>
+                          <td className="py-2 px-2 text-right font-mono text-slate-300">
+                            {r.width.toFixed(2)}
+                          </td>
+                          <td className="py-2 px-2 text-right font-mono text-sky-300">
+                            <div>{r.singleSize}</div>
+                            <div className="text-[9.5px] font-sans text-slate-500">
+                              {PERIMETER_MODE_SHORT_LABELS[r.perimeterMode]}
+                            </div>
+                          </td>
+                          <td className="py-2 px-2 text-center font-mono">
+                            <span
+                              className={`px-1.5 py-0.5 rounded-md font-extrabold text-[11px] ${
+                                r.multiplier >= 2
+                                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
+                                  : 'bg-slate-800 text-slate-200'
+                              }`}
+                            >
+                              ×{r.multiplier}
+                            </span>
+                          </td>
+                          {activeDetailSheet.residentialUnits.map((u) => {
+                            const cnt = r.unitCounts[u] || 0;
+                            return (
+                              <td
+                                key={u}
+                                className={`py-2 px-2 text-center font-mono ${
+                                  cnt > 0 ? 'text-white font-bold' : 'text-slate-700'
+                                }`}
+                              >
+                                {cnt > 0 ? cnt : '—'}
+                              </td>
+                            );
+                          })}
+                          <td
+                            className={`py-2 px-2 text-center font-mono ${
+                              r.publicCount > 0 ? 'text-cyan-300 font-bold' : 'text-slate-700'
+                            }`}
+                          >
+                            {r.publicCount > 0 ? r.publicCount : '—'}
+                          </td>
+                          <td
+                            className={`py-2 px-2 text-center font-mono ${
+                              r.nonStandardCount > 0 ? 'text-violet-300 font-bold' : 'text-slate-700'
+                            }`}
+                          >
+                            {r.nonStandardCount > 0 ? r.nonStandardCount : '—'}
+                          </td>
+                          <td className="py-2 px-2 text-right font-mono text-slate-200 font-semibold">
+                            {r.perFloorCount}
+                          </td>
+                          <td className="py-2 px-2 text-right font-mono text-slate-400">
+                            {r.floors}
+                          </td>
+                          <td className="py-2 px-2 text-right font-mono font-bold text-white">
+                            {r.totalQty}
+                          </td>
+                          <td className="py-2 pl-2 pr-3 text-right font-mono font-extrabold text-emerald-300">
+                            {r.totalMeasure.toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot className="border-t-2 border-slate-700 bg-slate-900/95 whitespace-nowrap">
+                      <tr>
+                        <td
+                          colSpan={6 + activeDetailSheet.residentialUnits.length + 4}
+                          className="py-2.5 px-3 text-right text-xs font-bold text-slate-300"
+                        >
+                          本分頁合計（共 {activeDetailSheet.cadRows.length} 列）
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono font-extrabold text-white">
+                          {activeDetailSheet.totalQty.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 pl-2 pr-3 text-right font-mono text-sm font-extrabold text-sky-300">
+                          {activeDetailSheet.totalMeasure.toLocaleString()} {activeDetailSheet.unit}
+                        </td>
+                      </tr>
+                      <tr className="border-t border-slate-800 bg-slate-950/90">
+                        <td
+                          colSpan={6 + activeDetailSheet.residentialUnits.length + 4}
+                          className="py-2.5 px-3 text-right text-xs text-slate-400 font-mono"
+                        >
+                          小計：{activeDetailSheet.totalMeasure.toLocaleString()}{' '}
+                          {activeDetailSheet.unit} × 損耗 {activeDetailSheet.lossFactor} × $
+                          {activeDetailSheet.unitPrice.toLocaleString()}/{activeDetailSheet.unit}
+                        </td>
+                        <td
+                          colSpan={2}
+                          className="py-2.5 pl-2 pr-3 text-right font-mono text-base font-extrabold text-emerald-300"
+                        >
+                          ${activeDetailSheet.amount.toLocaleString()}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-950/60 p-8 text-center space-y-2">
+                <div className="text-sm font-bold text-slate-300">
+                  目前沒有門窗掛載「{activeDetailSheet.itemName}」
+                </div>
+                <p className="text-xs text-slate-500">
+                  可至「標準層」點擊任一門窗標點，或至「鋁門窗細項」展開門窗編號列，點擊「＋ 掛載其他請款品項」加入此品項。
+                </p>
+              </div>
+            )
+          ) : (
+            /* Equipment & Other Matrix Table */
+            activeDetailSheet.equipmentRow && (
+              <div className="rounded-2xl border border-slate-800 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
+                        <th className="sticky left-0 z-10 bg-slate-900 py-2.5 pl-3 pr-2.5 text-left font-bold text-slate-200 border-r border-slate-800/80 min-w-[160px]">
+                          品項說明
+                        </th>
+                        {activeDetailSheet.residentialUnits.map((u) => (
+                          <th
+                            key={u}
+                            className="py-2.5 px-2 text-center font-mono font-bold text-slate-200 bg-slate-900/70"
+                          >
+                            {u}
+                          </th>
+                        ))}
+                        <th className="py-2.5 px-2 text-center font-semibold text-violet-300">
+                          非標準層／調整
+                        </th>
+                        <th className="py-2.5 px-2 text-right font-semibold text-slate-300">
+                          每層數
+                        </th>
+                        <th className="py-2.5 px-2 text-right font-semibold text-slate-400">
+                          樓層數
+                        </th>
+                        <th className="py-2.5 px-2 text-right font-bold text-emerald-300">
+                          總數
+                        </th>
+                        <th className="py-2.5 pl-2 pr-3 text-center font-semibold text-slate-300">
+                          單位
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr className="whitespace-nowrap">
+                        <td className="sticky left-0 z-10 bg-slate-950 py-3 pl-3 pr-2.5 border-r border-slate-800/80">
+                          <div className="font-bold text-white">
+                            {activeDetailSheet.equipmentRow.name}
+                          </div>
+                          <div className="text-[10.5px] text-slate-400 mt-0.5">
+                            {activeDetailSheet.equipmentRow.description}
+                          </div>
+                        </td>
+                        {activeDetailSheet.residentialUnits.map((u) => {
+                          const cnt = activeDetailSheet.equipmentRow!.unitCounts[u] || 0;
+                          return (
+                            <td
+                              key={u}
+                              className={`py-3 px-2 text-center font-mono ${
+                                cnt > 0 ? 'text-white font-bold' : 'text-slate-700'
+                              }`}
+                            >
+                              {cnt > 0 ? cnt : '—'}
+                            </td>
+                          );
+                        })}
+                        <td
+                          className={`py-3 px-2 text-center font-mono ${
+                            activeDetailSheet.equipmentRow.nonStandardCount !== 0
+                              ? 'text-violet-300 font-bold'
+                              : 'text-slate-700'
+                          }`}
+                        >
+                          {activeDetailSheet.equipmentRow.nonStandardCount !== 0
+                            ? activeDetailSheet.equipmentRow.nonStandardCount
+                            : '—'}
+                        </td>
+                        <td className="py-3 px-2 text-right font-mono text-slate-200 font-semibold">
+                          {activeDetailSheet.equipmentRow.perFloorCount}
+                        </td>
+                        <td className="py-3 px-2 text-right font-mono text-slate-400">
+                          {activeDetailSheet.equipmentRow.floors}
+                        </td>
+                        <td className="py-3 px-2 text-right font-mono text-sm font-extrabold text-emerald-300">
+                          {activeDetailSheet.equipmentRow.totalQty.toLocaleString()}
+                        </td>
+                        <td className="py-3 pl-2 pr-3 text-center text-slate-300">
+                          {activeDetailSheet.equipmentRow.unit}
+                        </td>
+                      </tr>
+                    </tbody>
+                    <tfoot className="border-t-2 border-slate-700 bg-slate-950/90 whitespace-nowrap">
+                      <tr>
+                        <td
+                          colSpan={1 + activeDetailSheet.residentialUnits.length + 3}
+                          className="py-2.5 px-3 text-right text-xs text-slate-400 font-mono"
+                        >
+                          小計：{activeDetailSheet.totalQty.toLocaleString()}{' '}
+                          {activeDetailSheet.unit} × 損耗 {activeDetailSheet.lossFactor} × $
+                          {activeDetailSheet.unitPrice.toLocaleString()}/{activeDetailSheet.unit}
+                        </td>
+                        <td
+                          colSpan={2}
+                          className="py-2.5 pl-2 pr-3 text-right font-mono text-base font-extrabold text-emerald-300"
+                        >
+                          ${activeDetailSheet.amount.toLocaleString()}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              </div>
+            )
+          )}
         </div>
       )}
 

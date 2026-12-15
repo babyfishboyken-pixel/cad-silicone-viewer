@@ -28,11 +28,13 @@ import {
 } from 'lucide-react';
 import type {
   BathroomMarker,
+  BillingItemConfig,
   ComputedSpaceBases,
   DoorCategory,
   FloorMarker,
   FloorPlanData,
   Point2D,
+  QuoteAllocation,
   ScheduleEntry,
   WallSegment,
   ZoneShape,
@@ -54,6 +56,12 @@ import {
   resolveUnitFromZones,
 } from '../utils/geometry';
 import { FloorMatrixTable } from './FloorMatrixTable';
+import { QuoteAllocationsEditor } from './QuoteAllocationsEditor';
+import {
+  buildDefaultAllocationsForCategory,
+  isMarkerInWetSpace,
+  isScheduleEntryWetZone,
+} from '../utils/quoteAllocations';
 
 type ToolMode = 'browse' | 'rect' | 'polygon' | 'add_marker';
 type SpaceCategoryKey = 'bath' | 'kitchen' | 'living' | 'bedroom' | 'balcony' | 'public';
@@ -92,10 +100,12 @@ interface FloorPlanTabProps {
   floor: FloorPlanData;
   unitsList: string[];
   scheduleDict: Record<string, ScheduleEntry>;
+  billingItems: BillingItemConfig[];
   customCategories: string[];
   allCategories: DoorCategory[];
   spaceBases: ComputedSpaceBases;
   onUpdateFloor: (updater: (prev: FloorPlanData) => FloorPlanData) => void;
+  onUpdateScheduleEntry?: (code: string, patch: Partial<ScheduleEntry>) => void;
   onAddUnit: (unitName: string) => void;
   onUpdateUnitsList?: (nextUnits: string[]) => void;
   onAddCustomCategory?: (name: string) => DoorCategory | null;
@@ -110,10 +120,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   floor,
   unitsList,
   scheduleDict,
+  billingItems,
   customCategories,
   allCategories,
   spaceBases,
   onUpdateFloor,
+  onUpdateScheduleEntry,
   onAddUnit,
   onUpdateUnitsList,
   onAddCustomCategory,
@@ -182,6 +194,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   // Selected entity for quick-edit bottom drawer or floating zone bar
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null);
+  const [markerEditScope, setMarkerEditScope] = useState<'code' | 'single'>('code');
   const [selectedBathId, setSelectedBathId] = useState<string | null>(null);
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
 
@@ -942,6 +955,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     () => floor.markers.find((m) => m.id === selectedMarkerId) || null,
     [floor.markers, selectedMarkerId]
   );
+
+  useEffect(() => {
+    if (!selectedMarker) return;
+    setMarkerEditScope(
+      Array.isArray(selectedMarker.override_quote_allocations) ? 'single' : 'code'
+    );
+    // Only reset scope when user selects a different marker
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedMarkerId]);
 
   const selectedBath: BathroomMarker | null = useMemo(
     () => floor.bathrooms.find((b) => b.id === selectedBathId) || null,
@@ -3035,45 +3057,136 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       {/* Quick-Edit Bottom Drawer for Selected Door/Window Marker */}
       {selectedMarker && (
         <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-[2px]"
           onClick={() => setSelectedMarkerId(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xl rounded-t-3xl bg-slate-900 border-t border-x border-slate-700 p-5 space-y-4 shadow-2xl safe-bottom"
+            className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-t-3xl bg-slate-900 border-t border-x border-slate-700 p-4 sm:p-5 space-y-3.5 shadow-2xl safe-bottom"
           >
             {(() => {
               const effUnit = getEffectiveMarkerUnit(selectedMarker, floor.zones);
               const spec = getEffectiveMarkerSchedule(selectedMarker, scheduleDict);
               const dictEntry = scheduleDict[selectedMarker.code];
+              const hasSingleOverride = Array.isArray(selectedMarker.override_quote_allocations);
+              const activeAllocations: QuoteAllocation[] =
+                markerEditScope === 'single'
+                  ? selectedMarker.override_quote_allocations ?? dictEntry?.quoteAllocations ?? []
+                  : dictEntry?.quoteAllocations ?? [];
+
+              const handleAllocationsChange = (nextAllocs: QuoteAllocation[]) => {
+                if (markerEditScope === 'single' || !onUpdateScheduleEntry) {
+                  updateMarker(selectedMarker.id, {
+                    override_quote_allocations: nextAllocs,
+                  });
+                } else {
+                  onUpdateScheduleEntry(selectedMarker.code, {
+                    quoteAllocations: nextAllocs,
+                  });
+                  if (hasSingleOverride) {
+                    updateMarker(selectedMarker.id, {
+                      override_quote_allocations: undefined,
+                    });
+                  }
+                }
+              };
+
               return (
                 <>
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
-                      <span className="px-3 py-1 rounded-xl bg-sky-500/20 text-sky-300 font-mono text-base font-extrabold border border-sky-500/40">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="px-3 py-1 rounded-xl bg-sky-500/20 text-sky-300 font-mono text-base font-extrabold border border-sky-500/40 shrink-0">
                         {selectedMarker.code}
                       </span>
-                      <div>
-                        <div className="text-sm font-bold text-white">
-                          {dictEntry?.label || '門窗標點快修'}
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold text-white truncate flex items-center gap-1.5">
+                          <span className="truncate">{dictEntry?.label || '門窗標點快修'}</span>
+                          {hasSingleOverride && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
+                              本位置客製
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-400">
-                          {spec.width.toFixed(2)}m × {spec.height.toFixed(2)}m · 座標 (
-                          {selectedMarker.x}, {selectedMarker.y})
+                          {spec.width.toFixed(2)}m × {spec.height.toFixed(2)}m · {spec.category}
                         </div>
                       </div>
                     </div>
                     <button
+                      type="button"
                       onClick={() => setSelectedMarkerId(null)}
-                      className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white"
+                      className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white shrink-0"
                     >
                       <X className="w-4 h-4" />
                     </button>
                   </div>
 
+                  {/* Dual-Scope Edit Toggle: 套用全案所有 [編號] vs 僅修改此位置 */}
+                  <div className="rounded-xl bg-slate-950 border border-slate-800 p-1 grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setMarkerEditScope('code')}
+                      className={`py-2 px-2.5 rounded-lg text-xs font-extrabold transition ${
+                        markerEditScope === 'code'
+                          ? 'bg-sky-500 text-slate-950 shadow'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      套用全案所有 {selectedMarker.code}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMarkerEditScope('single')}
+                      className={`py-2 px-2.5 rounded-lg text-xs font-extrabold transition ${
+                        markerEditScope === 'single'
+                          ? 'bg-amber-400 text-slate-950 shadow'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      僅修改此位置
+                    </button>
+                  </div>
+
+                  {markerEditScope === 'single' && hasSingleOverride && (
+                    <div className="flex items-center justify-between gap-2 rounded-xl bg-amber-500/10 border border-amber-500/35 px-3 py-1.5 text-[11px] text-amber-200">
+                      <span>此座標已啟用獨立計價掛載，不受全案 {selectedMarker.code} 變動影響</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          updateMarker(selectedMarker.id, {
+                            override_quote_allocations: undefined,
+                          });
+                          setMarkerEditScope('code');
+                        }}
+                        className="shrink-0 px-2 py-0.5 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 font-bold"
+                      >
+                        恢復跟隨全案
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Multi-Quote Item Allocations Editor */}
+                  <div className="rounded-2xl bg-slate-950/60 border border-slate-800 p-3">
+                    <QuoteAllocationsEditor
+                      allocations={activeAllocations}
+                      width={spec.width}
+                      height={spec.height}
+                      category={spec.category}
+                      billingItems={billingItems}
+                      onChange={handleAllocationsChange}
+                      title={
+                        markerEditScope === 'single'
+                          ? `本位置（${effUnit}）已掛載請款品項`
+                          : `全案 ${selectedMarker.code} 已掛載請款品項`
+                      }
+                    />
+                  </div>
+
                   {/* 1-Second Unit Assignment Pills */}
                   <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-slate-300">所屬戶別（點一下立即改戶）</label>
+                    <label className="text-xs font-semibold text-slate-300">
+                      所屬戶別（點一下立即改戶）
+                    </label>
                     <div className="flex flex-wrap gap-1.5">
                       {prioritizedUnits.map((u) => {
                         const active = effUnit === u;
@@ -3082,7 +3195,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                             key={u}
                             type="button"
                             onClick={() => updateMarker(selectedMarker.id, { override_unit: u })}
-                            className={`px-3 py-2 rounded-xl text-xs font-bold border transition ${
+                            className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border transition ${
                               active
                                 ? 'bg-sky-500 text-slate-950 border-sky-300'
                                 : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
@@ -3095,55 +3208,70 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     </div>
                   </div>
 
-                  {/* Category Override & Interior Caulk */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="text-xs font-semibold text-slate-300">工項分類覆寫</label>
-                      <select
-                        value={spec.category}
-                        onChange={(e) => {
-                          if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
-                            setNewCatDraft('');
-                            setNewCatMarkerId(selectedMarker.id);
+                  {/* Physical Category Selector */}
+                  <div className="space-y-1">
+                    <label className="text-xs font-semibold text-slate-300">
+                      {markerEditScope === 'single'
+                        ? '本位置物理分類覆寫'
+                        : `全案 ${selectedMarker.code} 物理分類`}
+                    </label>
+                    <select
+                      value={spec.category}
+                      onChange={(e) => {
+                        if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
+                          setNewCatDraft('');
+                          setNewCatMarkerId(selectedMarker.id);
+                        } else {
+                          const nextCat = e.target.value as DoorCategory;
+                          const wet =
+                            markerEditScope === 'single'
+                              ? isMarkerInWetSpace(selectedMarker, floor)
+                              : dictEntry
+                                ? isScheduleEntryWetZone(dictEntry)
+                                : false;
+                          const nextAllocs = buildDefaultAllocationsForCategory(
+                            nextCat,
+                            billingItems,
+                            {
+                              isWetZone: wet,
+                              codePrefix:
+                                markerEditScope === 'single'
+                                  ? `m_${selectedMarker.id}`
+                                  : `alloc_${selectedMarker.code}`,
+                            }
+                          );
+                          if (markerEditScope === 'code' && onUpdateScheduleEntry) {
+                            onUpdateScheduleEntry(selectedMarker.code, {
+                              category: nextCat,
+                              quoteAllocations: nextAllocs,
+                            });
+                            if (selectedMarker.override_category) {
+                              updateMarker(selectedMarker.id, {
+                                override_category: undefined,
+                                override_quote_allocations: undefined,
+                              });
+                            }
                           } else {
                             updateMarker(selectedMarker.id, {
-                              override_category: e.target.value as DoorCategory,
+                              override_category: nextCat,
+                              override_quote_allocations: nextAllocs,
                             });
                           }
-                        }}
-                        className="w-full h-10 rounded-xl bg-slate-950 border border-slate-700 px-3 text-xs text-slate-100"
-                      >
-                        {allCategories.map((c) => (
-                          <option key={c} value={c}>
-                            {c}
-                          </option>
-                        ))}
-                        {onAddCustomCategory && (
-                          <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>
-                            ＋ 新增自訂分類...
-                          </option>
-                        )}
-                      </select>
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-xs font-semibold text-slate-300">室內側施作</label>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateMarker(selectedMarker.id, {
-                            override_interior_caulk: !spec.need_interior_caulk,
-                          })
                         }
-                        className={`w-full h-10 rounded-xl border px-3 text-xs font-bold flex items-center justify-between ${
-                          spec.need_interior_caulk
-                            ? 'bg-teal-500/20 border-teal-500/50 text-teal-200'
-                            : 'bg-slate-950 border-slate-700 text-slate-400'
-                        }`}
-                      >
-                        <span>{spec.need_interior_caulk ? '✓ 含室內側矽利康' : '僅外框 / 不含室內側'}</span>
-                      </button>
-                    </div>
+                      }}
+                      className="w-full h-9 rounded-xl bg-slate-950 border border-slate-700 px-3 text-xs text-slate-100"
+                    >
+                      {allCategories.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                      {onAddCustomCategory && (
+                        <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>
+                          ＋ 新增自訂分類...
+                        </option>
+                      )}
+                    </select>
                   </div>
 
                   {/* Ignore Toggle & Done */}
@@ -3153,7 +3281,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       onClick={() =>
                         updateMarker(selectedMarker.id, { ignored: !selectedMarker.ignored })
                       }
-                      className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition ${
+                      className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition ${
                         selectedMarker.ignored
                           ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
                           : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
@@ -3175,7 +3303,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     <button
                       type="button"
                       onClick={() => setSelectedMarkerId(null)}
-                      className="px-6 py-2.5 rounded-xl bg-sky-500 text-slate-950 font-extrabold text-xs"
+                      className="px-6 py-2 rounded-xl bg-sky-500 text-slate-950 font-extrabold text-xs"
                     >
                       完成
                     </button>

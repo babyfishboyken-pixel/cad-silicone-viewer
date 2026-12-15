@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  BillingItemConfig,
   ComputedSpaceBases,
   DoorCategory,
   FloorPlanData,
@@ -28,6 +29,11 @@ import {
   getCategoryBadgeClass,
   isDefaultCategory,
 } from '../utils/categories';
+import {
+  buildDefaultAllocationsForCategory,
+  isScheduleEntryWetZone,
+} from '../utils/quoteAllocations';
+import { QuoteAllocationsEditor } from './QuoteAllocationsEditor';
 
 type DetailFilterMode = 'all' | 'ignored' | 'active';
 
@@ -45,6 +51,7 @@ interface MarkerOccurrence {
 
 interface ScheduleTabProps {
   scheduleDict: Record<string, ScheduleEntry>;
+  billingItems: BillingItemConfig[];
   matrixRows: MatrixRow[];
   standardFloor: FloorPlanData;
   nonStandardFloors: FloorPlanData[];
@@ -64,6 +71,7 @@ export const CATEGORY_BADGE_COLORS = DEFAULT_CATEGORY_BADGE_COLORS;
 
 export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   scheduleDict,
+  billingItems,
   matrixRows,
   standardFloor,
   nonStandardFloors,
@@ -530,7 +538,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                           </div>
                         </td>
 
-                        {/* 工項分類 */}
+                        {/* 工項分類 + 掛載品項摘要 */}
                         <td className="px-2.5 py-2.5 whitespace-nowrap">
                           <div className="flex items-center gap-1 flex-wrap">
                             <span
@@ -541,9 +549,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                             >
                               {entry.category}
                             </span>
-                            {entry.need_interior_caulk && (
-                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/30">
-                                室內側
+                            {(entry.quoteAllocations?.length ?? 0) > 0 && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                                掛載 {entry.quoteAllocations!.length} 項
                               </span>
                             )}
                           </div>
@@ -701,11 +709,11 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                                 </div>
                               </div>
 
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
+                              <div className="space-y-2.5">
                                 <div className="space-y-1">
                                   <label className="text-[11px] font-medium text-slate-400 flex items-center gap-1">
                                     <SlidersHorizontal className="w-3 h-3" />
-                                    工項分類
+                                    物理分類（更改分類自動帶入對應預設掛載）
                                   </label>
                                   <select
                                     value={entry.category}
@@ -715,8 +723,18 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                                         setCatPromptDraft('');
                                         setCatPromptTarget({ type: 'entry', code: entry.code });
                                       } else {
+                                        const nextCat = e.target.value as DoorCategory;
+                                        const nextAllocs = buildDefaultAllocationsForCategory(
+                                          nextCat,
+                                          billingItems,
+                                          {
+                                            isWetZone: isScheduleEntryWetZone(entry),
+                                            codePrefix: `alloc_${entry.code}`,
+                                          }
+                                        );
                                         onUpdateEntry(entry.code, {
-                                          category: e.target.value as DoorCategory,
+                                          category: nextCat,
+                                          quoteAllocations: nextAllocs,
                                         });
                                       }
                                     }}
@@ -733,34 +751,20 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                                   </select>
                                 </div>
 
-                                <div className="space-y-1">
-                                  <label className="text-[11px] font-medium text-slate-400">
-                                    室內側施作規則
-                                  </label>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
+                                <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-2.5">
+                                  <QuoteAllocationsEditor
+                                    allocations={entry.quoteAllocations || []}
+                                    width={entry.width}
+                                    height={entry.height}
+                                    category={entry.category}
+                                    billingItems={billingItems}
+                                    onChange={(nextAllocs) =>
                                       onUpdateEntry(entry.code, {
-                                        need_interior_caulk: !entry.need_interior_caulk,
+                                        quoteAllocations: nextAllocs,
                                       })
                                     }
-                                    className={`w-full h-9 rounded-lg border px-3 flex items-center justify-between text-xs font-semibold transition ${
-                                      entry.need_interior_caulk
-                                        ? 'bg-teal-500/15 border-teal-500/50 text-teal-200'
-                                        : 'bg-slate-950 border-slate-700 text-slate-400'
-                                    }`}
-                                  >
-                                    <span>施作室內側矽利康</span>
-                                    <span
-                                      className={`w-9 h-5 rounded-full p-0.5 transition flex items-center ${
-                                        entry.need_interior_caulk
-                                          ? 'bg-teal-400 justify-end'
-                                          : 'bg-slate-700 justify-start'
-                                      }`}
-                                    >
-                                      <span className="w-4 h-4 rounded-full bg-slate-950 block shadow" />
-                                    </span>
-                                  </button>
+                                    title={`${entry.code} 已掛載請款品項（品項 × 次數）`}
+                                  />
                                 </div>
                               </div>
 

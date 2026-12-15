@@ -15,6 +15,16 @@ export type DoorCategory = DefaultDoorCategory | (string & {});
 
 export const DOOR_CATEGORIES: DefaultDoorCategory[] = [...DEFAULT_DOOR_CATEGORIES];
 
+export type PerimeterMode = 'four_sides' | 'three_sides' | 'area_cai' | 'count';
+
+export interface QuoteAllocation {
+  id: string;
+  quoteItemId: string;
+  quoteItemName: string;
+  perimeterMode: PerimeterMode;
+  multiplier: number; // 1 (單面), 2 (雙面), or custom
+}
+
 export interface ScheduleEntry {
   code: string;
   label?: string;
@@ -22,6 +32,7 @@ export interface ScheduleEntry {
   height: number; // meters
   category: DoorCategory;
   need_interior_caulk: boolean;
+  quoteAllocations?: QuoteAllocation[];
   note?: string;
   raw_category?: string; // preserve desktop category code e.g. 'aluminum_window'
 }
@@ -60,6 +71,7 @@ export interface FloorMarker {
   override_unit?: string;
   override_category?: DoorCategory;
   override_interior_caulk?: boolean;
+  override_quote_allocations?: QuoteAllocation[];
   ignored?: boolean;
   note?: string;
   width_m?: number;
@@ -331,11 +343,60 @@ export interface ComputedSummary {
   self_total_with_tax: number;
 }
 
+export interface AllocationMatrixRow {
+  key: string;
+  code: string;
+  label: string;
+  category: DoorCategory;
+  height: number;
+  width: number;
+  perimeterMode: PerimeterMode;
+  singleSize: number;
+  multiplier: number;
+  unitCounts: Record<string, number>;
+  publicCount: number;
+  nonStandardCount: number;
+  perFloorCount: number;
+  floors: number;
+  totalQty: number;
+  totalMeasure: number;
+  isPerMarkerOverride?: boolean;
+}
+
+export interface EquipmentMatrixRow {
+  name: string;
+  description: string;
+  unitCounts: Record<string, number>;
+  publicCount: number;
+  nonStandardCount: number;
+  perFloorCount: number;
+  floors: number;
+  totalQty: number;
+  unit: string;
+}
+
+export interface BillingItemSheetData {
+  itemId: string;
+  itemName: string;
+  unit: string;
+  isEquipment: boolean;
+  residentialUnits: string[];
+  cadRows: AllocationMatrixRow[];
+  equipmentRow?: EquipmentMatrixRow;
+  totalQty: number;
+  totalMeasure: number;
+  lossFactor: number;
+  effectiveQty: number;
+  unitPrice: number;
+  amount: number;
+}
+
 export interface ComputedProjectResult {
   space_bases: ComputedSpaceBases;
   cad_metrics: ComputedCadMetrics;
   billing_items: ComputedBillingRow[];
   matrix_rows: MatrixRow[];
+  item_sheets: Record<string, BillingItemSheetData>;
   summary: ComputedSummary;
   formula_scope: Record<string, number>;
 }

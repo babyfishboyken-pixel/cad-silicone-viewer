@@ -7,6 +7,11 @@ import type {
   WallSegment,
   WorkspaceState,
 } from '../types/project';
+import { applyDefaultAllocationsToWorkspace } from './quoteAllocations';
+import {
+  buildBillingItemsFromQuoteTemplate,
+  BUILTIN_QUOTE_TEMPLATES,
+} from './quoteTemplates';
 
 export const BUILTIN_BLOCKS: BlockDefinition[] = [
   {
@@ -1032,16 +1037,23 @@ export function createDemoWorkspace(): WorkspaceState {
     },
   ];
 
-  return {
-    project_id: 'demo_jade_forest_15f',
-    project_name: '範例案場 — 翡翠森活 15F（Demo）',
-    updated_at: new Date().toISOString(),
-    custom_categories: [],
-    units_list: ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', '公設'],
-    schedule_dict,
-    standard_floor: stdFloor,
-    non_standard_floors,
-    space_base_overrides: {},
-    billing_items,
-  };
+  const defaultQuote = BUILTIN_QUOTE_TEMPLATES[0];
+  const initialQuoteBillingItems = buildBillingItemsFromQuoteTemplate(defaultQuote, billing_items);
+
+  return applyDefaultAllocationsToWorkspace(
+    {
+      project_id: 'demo_jade_forest_15f',
+      project_name: '範例案場 — 翡翠森活 15F（Demo）',
+      updated_at: new Date().toISOString(),
+      custom_categories: [],
+      active_quote_template_id: defaultQuote.id,
+      units_list: ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', '公設'],
+      schedule_dict,
+      standard_floor: stdFloor,
+      non_standard_floors,
+      space_base_overrides: {},
+      billing_items: initialQuoteBillingItems,
+    },
+    { overwriteExisting: true }
+  );
 }

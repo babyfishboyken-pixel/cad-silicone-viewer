@@ -80,6 +80,11 @@ import {
 } from './utils/demoData';
 import { exportProjectToExcel } from './utils/excelExporter';
 import {
+  applyDefaultAllocationsToWorkspace,
+  buildDefaultAllocationsForCategory,
+  isScheduleEntryWetZone,
+} from './utils/quoteAllocations';
+import {
   buildBillingItemsFromQuoteTemplate,
   mergeWithBuiltinQuoteTemplates,
 } from './utils/quoteTemplates';
@@ -397,13 +402,18 @@ export function App() {
       if (selectedQuoteTemplateId) {
         const tpl = quoteTemplates.find((t) => t.id === selectedQuoteTemplateId);
         if (tpl) {
-          ws = {
-            ...ws,
-            active_quote_template_id: tpl.id,
-            billing_items: buildBillingItemsFromQuoteTemplate(tpl, ws.billing_items),
-          };
+          ws = applyDefaultAllocationsToWorkspace(
+            {
+              ...ws,
+              active_quote_template_id: tpl.id,
+              billing_items: buildBillingItemsFromQuoteTemplate(tpl, ws.billing_items),
+            },
+            { overwriteExisting: true }
+          );
           appliedTplName = tpl.name;
         }
+      } else {
+        ws = applyDefaultAllocationsToWorkspace(ws, { overwriteExisting: false });
       }
       setWorkspace(ws);
       setLastSyncedUpdatedAt('');
@@ -590,13 +600,29 @@ export function App() {
   };
 
   const handleAddScheduleEntry = (entry: ScheduleEntry) => {
-    mutateWorkspace((prev) => ({
-      ...prev,
-      schedule_dict: {
-        ...prev.schedule_dict,
-        [entry.code]: entry,
-      },
-    }));
+    mutateWorkspace((prev) => {
+      const enrichedEntry: ScheduleEntry =
+        Array.isArray(entry.quoteAllocations) && entry.quoteAllocations.length > 0
+          ? entry
+          : {
+              ...entry,
+              quoteAllocations: buildDefaultAllocationsForCategory(
+                entry.category,
+                prev.billing_items,
+                {
+                  isWetZone: isScheduleEntryWetZone(entry),
+                  codePrefix: `alloc_${entry.code}`,
+                }
+              ),
+            };
+      return {
+        ...prev,
+        schedule_dict: {
+          ...prev.schedule_dict,
+          [enrichedEntry.code]: enrichedEntry,
+        },
+      };
+    });
     showToast('success', `已新增門窗編號 ${entry.code}`);
   };
 
@@ -794,14 +820,19 @@ export function App() {
   );
 
   const handleApplyQuoteTemplate = (tpl: QuoteTemplate) => {
-    mutateWorkspace((prev) => ({
-      ...prev,
-      active_quote_template_id: tpl.id,
-      billing_items: buildBillingItemsFromQuoteTemplate(tpl, prev.billing_items),
-    }));
+    mutateWorkspace((prev) =>
+      applyDefaultAllocationsToWorkspace(
+        {
+          ...prev,
+          active_quote_template_id: tpl.id,
+          billing_items: buildBillingItemsFromQuoteTemplate(tpl, prev.billing_items),
+        },
+        { overwriteExisting: true }
+      )
+    );
     showToast(
       'success',
-      `📋 已切換報價單為「${tpl.name}」（共 ${tpl.items.length} 項），分戶與算量完整保留`
+      `📋 已切換報價單為「${tpl.name}」（共 ${tpl.items.length} 項），已自動重新配對門窗掛載與次數`
     );
   };
 
@@ -1163,11 +1194,13 @@ export function App() {
             floor={workspace.standard_floor}
             unitsList={workspace.units_list}
             scheduleDict={workspace.schedule_dict}
+            billingItems={workspace.billing_items}
             customCategories={customCategories}
             allCategories={allCategories}
             spaceBases={computed.space_bases}
             initialHighlightCode={jumpHighlightCode}
             onUpdateFloor={handleUpdateStandardFloor}
+            onUpdateScheduleEntry={handleUpdateScheduleEntry}
             onAddUnit={handleAddUnit}
             onUpdateUnitsList={handleUpdateUnitsList}
             onAddCustomCategory={handleAddCustomCategory}
@@ -1201,6 +1234,7 @@ export function App() {
         {activeTab === 'schedule' && (
           <ScheduleTab
             scheduleDict={workspace.schedule_dict}
+            billingItems={workspace.billing_items}
             matrixRows={computed.matrix_rows}
             standardFloor={workspace.standard_floor}
             nonStandardFloors={workspace.non_standard_floors}
@@ -1261,6 +1295,7 @@ export function App() {
                 (v, i, a) => a.indexOf(v) === i
               )}
               scheduleDict={workspace.schedule_dict}
+              billingItems={workspace.billing_items}
               customCategories={customCategories}
               allCategories={allCategories}
               spaceBases={computed.space_bases}
@@ -1268,6 +1303,7 @@ export function App() {
               onUpdateFloor={(updater) =>
                 handleUpdateNonStandardFloor(inspectedFloor.id, updater)
               }
+              onUpdateScheduleEntry={handleUpdateScheduleEntry}
               onAddUnit={handleAddUnit}
               onUpdateUnitsList={handleUpdateUnitsList}
               onAddCustomCategory={handleAddCustomCategory}
