@@ -49,6 +49,12 @@ import {
 } from '../utils/calcEngine';
 import { ADD_CUSTOM_CATEGORY_SENTINEL } from '../utils/categories';
 import {
+  countCodeOccurrencesAcrossFloors,
+  findScheduleEntry,
+  hasMarkerLocalOverride,
+  normalizeCode,
+} from '../utils/codeUtils';
+import {
   getPolygonCentroid,
   getUnitColor,
   isPointInPolygon,
@@ -61,6 +67,7 @@ import { FloorMatrixTable } from './FloorMatrixTable';
 import { QuoteAllocationsEditor } from './QuoteAllocationsEditor';
 import {
   buildDefaultAllocationsForCategory,
+  getEffectiveMarkerAllocations,
   isMarkerInWetSpace,
   isScheduleEntryWetZone,
 } from '../utils/quoteAllocations';
@@ -101,6 +108,8 @@ const TAN_1_DEG = Math.tan(Math.PI / 180); // ~0.017455
 
 interface FloorPlanTabProps {
   floor: FloorPlanData;
+  /** All floors (standard + non-standard) for exact full-project occurrence counts & toast feedback */
+  allFloors?: FloorPlanData[];
   unitsList: string[];
   deletedUnits?: string[];
   scheduleDict: Record<string, ScheduleEntry>;
@@ -116,6 +125,7 @@ interface FloorPlanTabProps {
   onAddCustomCategory?: (name: string) => DoorCategory | null;
   onAddScheduleEntry?: (entry: ScheduleEntry) => void;
   onChangeStdFloors?: (floors: number) => void;
+  onNotify?: (type: 'success' | 'error' | 'info', text: string) => void;
   initialHighlightCode?: string | null;
   headerBadge?: string;
   onCloseModal?: () => void;
@@ -123,6 +133,7 @@ interface FloorPlanTabProps {
 
 export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   floor,
+  allFloors,
   unitsList,
   deletedUnits = [],
   scheduleDict,
@@ -138,6 +149,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   onAddCustomCategory,
   onAddScheduleEntry,
   onChangeStdFloors,
+  onNotify,
   initialHighlightCode,
   headerBadge,
   onCloseModal,
@@ -625,7 +637,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     if (!finalCode) return;
 
     // Register new code in schedule dictionary if not yet present
-    if (!scheduleDict[finalCode] && onAddScheduleEntry) {
+    if (!findScheduleEntry(scheduleDict, finalCode) && onAddScheduleEntry) {
       onAddScheduleEntry({
         code: finalCode,
         label: `${addMarkerDraft.newCategory}（手動補點）`,
@@ -1069,7 +1081,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     const byCat = new Map<DoorCategory, Set<string>>();
     for (const m of floor.markers) {
       const spec = getEffectiveMarkerSchedule(m, scheduleDict);
-      const rk = `${spec.category}__${m.code}`;
+      const rk = `${spec.category}__${normalizeCode(m.code) || m.code}`;
       keys.add(rk);
       const set = byCat.get(spec.category) || new Set<string>();
       set.add(rk);
@@ -1102,14 +1114,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     [floor.markers, selectedMarkerId]
   );
 
-  useEffect(() => {
-    if (!selectedMarker) return;
-    setMarkerEditScope(
-      Array.isArray(selectedMarker.override_quote_allocations) ? 'single' : 'code'
-    );
-    // Only reset scope when user selects a different marker
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedMarkerId]);
+  // NOTE: Do NOT force markerEditScope to 'single' in a useEffect when a marker has local overrides!
+  // Scope is set explicitly in openMarkerSpeechBubble (defaulting to 'code' = 全案套用),
+  // while markers with existing local overrides show a non-blocking badge ("此處原為局部設定").
 
   const selectedBath: BathroomMarker | null = useMemo(
     () => floor.bathrooms.find((b) => b.id === selectedBathId) || null,
@@ -1414,7 +1421,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
     // Ensure the marker's category/code is visible on 2D map if it was previously hidden
     const spec = getEffectiveMarkerSchedule(marker, scheduleDict);
-    const rk = `${spec.category}__${marker.code}`;
+    const rk = `${spec.category}__${normalizeCode(marker.code) || marker.code}`;
     if (hiddenRowKeys.has(rk)) {
       setHiddenRowKeys((prev) => {
         const next = new Set(prev);
@@ -1433,10 +1440,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     }
 
     setSelectedMarkerId(marker.id);
-    setMarkerEditScope(
-      preferredScope ??
-        (Array.isArray(marker.override_quote_allocations) ? 'single' : 'code')
-    );
+    // Default to 'code' (套用全案) so users never silently edit only 1 dot; local overrides are indicated via badge
+    setMarkerEditScope(preferredScope ?? 'code');
   };
 
   // Anti-accidental 450ms long-press (or desktop double-click) for 2D SVG markers
@@ -1461,12 +1466,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setHighlightedCode(code);
     if (!code) return;
 
-    const matching = floor.markers.filter((m) => m.code === code && !m.ignored);
-    const targets = matching.length > 0 ? matching : floor.markers.filter((m) => m.code === code);
+    const targetNorm = normalizeCode(code);
+    const matching = floor.markers.filter(
+      (m) => normalizeCode(m.code) === targetNorm && !m.ignored
+    );
+    const targets =
+      matching.length > 0
+        ? matching
+        : floor.markers.filter((m) => normalizeCode(m.code) === targetNorm);
     if (targets.length > 0) {
       // Ensure this code is visible if it was previously hidden
       const firstSpec = getEffectiveMarkerSchedule(targets[0], scheduleDict);
-      const rk = `${firstSpec.category}__${code}`;
+      const rk = `${firstSpec.category}__${targetNorm || code}`;
       if (hiddenRowKeys.has(rk)) {
         setHiddenRowKeys((prev) => {
           const next = new Set(prev);
@@ -2464,14 +2475,16 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               {/* Door & Window Markers (Respecting category & per-code visibility eye toggles) */}
               {floor.markers.map((m) => {
                 const spec = getEffectiveMarkerSchedule(m, scheduleDict);
-                const rowKey = `${spec.category}__${m.code}`;
+                const normMarkerCode = normalizeCode(m.code) || m.code;
+                const rowKey = `${spec.category}__${normMarkerCode}`;
                 if (hiddenRowKeys.has(rowKey)) return null;
 
                 const effUnit = getEffectiveMarkerUnit(m, floor.zones);
                 const unitCol = getUnitColor(effUnit);
                 const isSelected = selectedMarkerId === m.id;
                 const isPressing = pressingMarkerId === m.id;
-                const isCodeHighlighted = highlightedCode === m.code;
+                const isCodeHighlighted =
+                  Boolean(highlightedCode) && normalizeCode(highlightedCode) === normMarkerCode;
                 const isDraftGlow = draftHighlightIds.markerIds.has(m.id);
                 const scaleInv = unitScale / Math.sqrt(zoom);
                 const r = (isSelected || isPressing || isCodeHighlighted || isDraftGlow ? 13.5 : 10.5) * scaleInv;
@@ -2479,7 +2492,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   toolMode === 'browse'
                     ? bindMarkerLongPress(m.id, m, () => {
                         if (gestureRef.current.moved) return;
-                        setHighlightedCode((prev) => (prev === m.code ? null : m.code));
+                        setHighlightedCode((prev) =>
+                          prev && normalizeCode(prev) === normMarkerCode ? null : m.code
+                        );
                       })
                     : {};
 
@@ -3398,27 +3413,47 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         };
         const effUnit = getEffectiveMarkerUnit(selectedMarker, floor.zones);
         const spec = getEffectiveMarkerSchedule(selectedMarker, scheduleDict);
-        const dictEntry = scheduleDict[selectedMarker.code];
-        const hasSingleOverride = Array.isArray(selectedMarker.override_quote_allocations);
+        const foundDict = findScheduleEntry(scheduleDict, selectedMarker.code);
+        const dictEntry = foundDict?.entry;
+        const displayCode = normalizeCode(selectedMarker.code) || selectedMarker.code;
+        const hasSingleOverride = hasMarkerLocalOverride(selectedMarker);
+        const effectiveAllocRes = getEffectiveMarkerAllocations(selectedMarker, scheduleDict);
         const activeAllocations: QuoteAllocation[] =
           markerEditScope === 'single'
-            ? selectedMarker.override_quote_allocations ?? dictEntry?.quoteAllocations ?? []
-            : dictEntry?.quoteAllocations ?? [];
+            ? effectiveAllocRes.allocations
+            : dictEntry?.quoteAllocations ?? effectiveAllocRes.allocations;
+
+        const floorsScope = allFloors && allFloors.length > 0 ? allFloors : [floor];
+        const codeCounts = countCodeOccurrencesAcrossFloors(
+          floorsScope,
+          spaceBases.standard_floors,
+          selectedMarker.code
+        );
+        const projectCodeTotal = codeCounts.displayTotal;
+
+        const displayedCategory: DoorCategory =
+          markerEditScope === 'code'
+            ? dictEntry?.category ?? spec.category
+            : spec.category;
 
         const handleAllocationsChange = (nextAllocs: QuoteAllocation[]) => {
           if (markerEditScope === 'single' || !onUpdateScheduleEntry) {
             updateMarker(selectedMarker.id, {
               override_quote_allocations: nextAllocs,
             });
+            onNotify?.(
+              'info',
+              `✓ 僅更新此處 ${displayCode} 請款品項（共 ${nextAllocs.length} 項）`
+            );
           } else {
+            // Atomically updates schedule_dict AND clears stale per-marker allocation overrides across ALL floors
             onUpdateScheduleEntry(selectedMarker.code, {
               quoteAllocations: nextAllocs,
             });
-            if (hasSingleOverride) {
-              updateMarker(selectedMarker.id, {
-                override_quote_allocations: undefined,
-              });
-            }
+            onNotify?.(
+              'success',
+              `✓ 已將全案 ${projectCodeTotal} 處 ${displayCode} 同步更新請款品項（共 ${nextAllocs.length} 項）`
+            );
           }
         };
 
@@ -3435,14 +3470,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="px-2 py-0.5 rounded-lg bg-sky-500/20 text-sky-300 font-mono text-sm font-extrabold border border-sky-500/40 shrink-0">
-                  {selectedMarker.code}
+                  {displayCode}
                 </span>
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-white truncate flex items-center gap-1">
                     <span className="truncate">{spec.category}</span>
                     {hasSingleOverride && (
                       <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0">
-                        客製
+                        此處原為局部設定
                       </span>
                     )}
                   </div>
@@ -3461,7 +3496,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </button>
             </div>
 
-            {/* Dual-Scope Toggle: 套用全案所有 [編號] vs 僅修改此位置 */}
+            {/* Dual-Scope Toggle: 🌐 套用全案 (共 X 處) vs 📍 僅修改此位置 */}
             <div className="rounded-xl bg-slate-950 border border-slate-800 p-0.5 grid grid-cols-2 gap-1">
               <button
                 type="button"
@@ -3472,7 +3507,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                套用全案所有 {selectedMarker.code}
+                🌐 套用全案 (共 {projectCodeTotal} 處)
               </button>
               <button
                 type="button"
@@ -3483,20 +3518,28 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                僅修改此位置
+                📍 僅修改此位置
               </button>
             </div>
 
-            {markerEditScope === 'single' && hasSingleOverride && (
+            {hasSingleOverride && (
               <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-500/10 border border-amber-500/35 px-2.5 py-1 text-[10.5px] text-amber-200">
-                <span>本位置獨立計價</span>
+                <span>
+                  {markerEditScope === 'code'
+                    ? '此處原為局部設定（修改分類/品項將統一覆蓋全案）'
+                    : '此處原為局部設定（僅影響本標點）'}
+                </span>
                 <button
                   type="button"
                   onClick={() => {
                     updateMarker(selectedMarker.id, {
+                      override_category: undefined,
                       override_quote_allocations: undefined,
+                      override_interior_caulk: undefined,
+                      raw_category: undefined,
                     });
                     setMarkerEditScope('code');
+                    onNotify?.('info', `✓ 已將此處 ${displayCode} 恢復跟隨全案設定`);
                   }}
                   className="shrink-0 px-2 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 font-bold"
                 >
@@ -3505,9 +3548,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </div>
             )}
 
-            {/* 1. 歸戶 (Unit Assignment) */}
+            {/* 1. 此標點歸戶 (Strictly per-marker — NEVER batch-overwrites other markers' units!) */}
             <div className="space-y-1">
-              <label className="text-[11px] font-semibold text-slate-300">歸戶</label>
+              <div className="flex items-center justify-between gap-1">
+                <label className="text-[11px] font-semibold text-slate-300">此標點歸戶</label>
+                <span className="text-[9.5px] text-slate-500">僅修改本位置，不影響其他戶</span>
+              </div>
               <div className="flex flex-wrap gap-1">
                 {prioritizedUnits.map((u) => {
                   const active = effUnit === u;
@@ -3515,7 +3561,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     <button
                       key={u}
                       type="button"
-                      onClick={() => updateMarker(selectedMarker.id, { override_unit: u })}
+                      onClick={() => {
+                        updateMarker(selectedMarker.id, { override_unit: u });
+                        onNotify?.('info', `✓ 已將此處 ${displayCode} 歸入「${u}」`);
+                      }}
                       className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition ${
                         active
                           ? 'bg-sky-500 text-slate-950 border-sky-300'
@@ -3531,10 +3580,17 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
             {/* 2. 分類 (12 Physical Categories) */}
             <div className="space-y-1">
-              <label className="text-[11px] font-semibold text-slate-300">分類</label>
+              <label className="text-[11px] font-semibold text-slate-300">
+                分類
+                <span className="ml-1.5 text-[10px] font-normal text-slate-400">
+                  {markerEditScope === 'code'
+                    ? `（將同步更新全案 ${projectCodeTotal} 處）`
+                    : '（僅此位置）'}
+                </span>
+              </label>
               <select
                 aria-label="修改分類"
-                value={spec.category}
+                value={displayedCategory}
                 onChange={(e) => {
                   if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
                     setNewCatDraft('');
@@ -3552,24 +3608,25 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       codePrefix:
                         markerEditScope === 'single'
                           ? `m_${selectedMarker.id}`
-                          : `alloc_${selectedMarker.code}`,
+                          : `alloc_${displayCode}`,
                     });
                     if (markerEditScope === 'code' && onUpdateScheduleEntry) {
+                      // Atomically updates schedule_dict AND clears all per-marker category/allocation overrides across ALL floors
                       onUpdateScheduleEntry(selectedMarker.code, {
                         category: nextCat,
                         quoteAllocations: nextAllocs,
                       });
-                      if (selectedMarker.override_category) {
-                        updateMarker(selectedMarker.id, {
-                          override_category: undefined,
-                          override_quote_allocations: undefined,
-                        });
-                      }
+                      onNotify?.(
+                        'success',
+                        `✓ 已將全案 ${projectCodeTotal} 處 ${displayCode} 統一改為「${nextCat}」`
+                      );
                     } else {
                       updateMarker(selectedMarker.id, {
                         override_category: nextCat,
                         override_quote_allocations: nextAllocs,
+                        raw_category: undefined,
                       });
+                      onNotify?.('info', `✓ 僅更新此處 ${displayCode} 為「${nextCat}」`);
                     }
                   }
                 }}
@@ -3747,7 +3804,39 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               e.preventDefault();
               const added = onAddCustomCategory(newCatDraft);
               if (!added) return;
-              updateMarker(newCatMarkerId, { override_category: added });
+              const targetMk = floor.markers.find((m) => m.id === newCatMarkerId);
+              if (targetMk && markerEditScope === 'code' && onUpdateScheduleEntry) {
+                const displayC = normalizeCode(targetMk.code) || targetMk.code;
+                const nextAllocs = buildDefaultAllocationsForCategory(added, billingItems, {
+                  isWetZone: false,
+                  codePrefix: `alloc_${displayC}`,
+                });
+                const floorsScope = allFloors && allFloors.length > 0 ? allFloors : [floor];
+                const cnt = countCodeOccurrencesAcrossFloors(
+                  floorsScope,
+                  spaceBases.standard_floors,
+                  targetMk.code
+                ).displayTotal;
+                onUpdateScheduleEntry(targetMk.code, {
+                  category: added,
+                  quoteAllocations: nextAllocs,
+                });
+                onNotify?.('success', `✓ 已將全案 ${cnt} 處 ${displayC} 統一改為「${added}」`);
+              } else if (targetMk) {
+                const nextAllocs = buildDefaultAllocationsForCategory(added, billingItems, {
+                  isWetZone: isMarkerInWetSpace(targetMk, floor),
+                  codePrefix: `m_${targetMk.id}`,
+                });
+                updateMarker(newCatMarkerId, {
+                  override_category: added,
+                  override_quote_allocations: nextAllocs,
+                  raw_category: undefined,
+                });
+                onNotify?.(
+                  'info',
+                  `✓ 僅更新此處 ${normalizeCode(targetMk.code) || targetMk.code} 為「${added}」`
+                );
+              }
               setNewCatDraft('');
               setNewCatMarkerId(null);
             }}

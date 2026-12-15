@@ -21,6 +21,7 @@ import type {
   ScheduleEntry,
 } from '../types/project';
 import { getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
+import { findScheduleEntry, normalizeCode } from '../utils/codeUtils';
 import {
   ADD_CUSTOM_CATEGORY_SENTINEL,
   DEFAULT_CATEGORY_BADGE_COLORS,
@@ -125,17 +126,18 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       const mult = fl.is_standard ? spaceBases.standard_floors : fl.multiplier;
       if (mult <= 0) continue;
       for (const m of fl.markers) {
-        if (!map[m.code]) {
-          map[m.code] = { totalQty: 0, ignoredQty: 0, activeQty: 0, totalM: 0, cai: 0 };
+        const normCode = normalizeCode(m.code) || m.code;
+        if (!map[normCode]) {
+          map[normCode] = { totalQty: 0, ignoredQty: 0, activeQty: 0, totalM: 0, cai: 0 };
         }
-        map[m.code].totalQty += mult;
+        map[normCode].totalQty += mult;
         if (m.ignored) {
-          map[m.code].ignoredQty += mult;
+          map[normCode].ignoredQty += mult;
         } else {
-          map[m.code].activeQty += mult;
+          map[normCode].activeQty += mult;
         }
-        if (!occMap[m.code]) occMap[m.code] = [];
-        occMap[m.code].push({
+        if (!occMap[normCode]) occMap[normCode] = [];
+        occMap[normCode].push({
           floorId: fl.id,
           floorName: fl.name,
           isStandard: fl.is_standard,
@@ -150,11 +152,12 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     }
 
     for (const row of matrixRows) {
-      if (!map[row.code]) {
-        map[row.code] = { totalQty: 0, ignoredQty: 0, activeQty: 0, totalM: 0, cai: 0 };
+      const normCode = normalizeCode(row.code) || row.code;
+      if (!map[normCode]) {
+        map[normCode] = { totalQty: 0, ignoredQty: 0, activeQty: 0, totalM: 0, cai: 0 };
       }
-      map[row.code].totalM = roundTo(map[row.code].totalM + row.total_m, 2);
-      map[row.code].cai = roundTo(map[row.code].cai + row.cai, 1);
+      map[normCode].totalM = roundTo(map[normCode].totalM + row.total_m, 2);
+      map[normCode].cai = roundTo(map[normCode].cai + row.cai, 1);
     }
 
     return { usageByCode: map, occurrencesByCode: occMap };
@@ -477,7 +480,8 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               <tbody className="divide-y divide-slate-800/70">
                 {entries.map((entry) => {
                   const isOpen = expandedCode === entry.code;
-                  const usage = usageByCode[entry.code] || {
+                  const normEntryCode = normalizeCode(entry.code) || entry.code;
+                  const usage = usageByCode[normEntryCode] || {
                     totalQty: 0,
                     ignoredQty: 0,
                     activeQty: 0,
@@ -730,9 +734,10 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
 
       {/* Modal: Per-Code Distribution Detail (全案 / 忽略 / 實際總數) */}
       {detailModal && (() => {
-        const entry = scheduleDict[detailModal.code];
-        const occs = occurrencesByCode[detailModal.code] || [];
-        const usage = usageByCode[detailModal.code] || {
+        const normModalCode = normalizeCode(detailModal.code) || detailModal.code;
+        const entry = findScheduleEntry(scheduleDict, detailModal.code)?.entry;
+        const occs = occurrencesByCode[normModalCode] || [];
+        const usage = usageByCode[normModalCode] || {
           totalQty: 0,
           ignoredQty: 0,
           activeQty: 0,

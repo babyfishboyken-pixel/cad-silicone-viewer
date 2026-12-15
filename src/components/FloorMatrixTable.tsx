@@ -18,6 +18,7 @@ import {
   roundTo,
 } from '../utils/calcEngine';
 import { getCategoryBadgeClass } from '../utils/categories';
+import { findScheduleEntry, normalizeCode } from '../utils/codeUtils';
 import { getUnitColor, isPublicUnit } from '../utils/geometry';
 import { useLongPressManager } from '../utils/useLongPress';
 
@@ -119,13 +120,14 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
     const rowMap = new Map<string, MatrixGroupRow>();
 
     for (const m of floor.markers) {
-      const entry = scheduleDict[m.code];
+      const entry = findScheduleEntry(scheduleDict, m.code)?.entry;
       const spec = getEffectiveMarkerSchedule(m, scheduleDict);
       const effUnit = getEffectiveMarkerUnit(m, floor.zones);
+      const normCode = normalizeCode(m.code) || m.code;
 
       if (
         q &&
-        !m.code.toLowerCase().includes(q) &&
+        !normCode.toLowerCase().includes(q) &&
         !spec.category.toLowerCase().includes(q) &&
         !(entry?.label || '').toLowerCase().includes(q) &&
         !effUnit.toLowerCase().includes(q)
@@ -133,7 +135,7 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
         continue;
       }
 
-      const key = `${spec.category}__${m.code}`;
+      const key = `${spec.category}__${normCode}`;
       const isWin = isWindowCategory(spec.category);
       const is3In1 = spec.category === '工作陽台三合一門';
       const perim4 = 2 * (spec.width + spec.height);
@@ -168,7 +170,7 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
       if (!row) {
         row = {
           key,
-          code: m.code,
+          code: normCode,
           label: entry?.label || '',
           category: spec.category,
           width: spec.width,
@@ -417,7 +419,9 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {group.rows.map((row) => {
-                      const isHl = highlightedCode === row.code;
+                      const isHl =
+                        Boolean(highlightedCode) &&
+                        normalizeCode(highlightedCode) === normalizeCode(row.code);
                       const isRowHidden = hiddenRowKeys.has(row.key);
                       const isPressing = pressingKey === row.key;
                       const lpHandlers = bindLongPress(row.key, row, () => {

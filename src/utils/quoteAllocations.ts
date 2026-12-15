@@ -8,6 +8,7 @@ import type {
   ScheduleEntry,
   WorkspaceState,
 } from '../types/project';
+import { findScheduleEntry } from './codeUtils';
 
 export const SQM_TO_CAI = 10.89;
 
@@ -429,7 +430,7 @@ export function applyDefaultAllocationsToWorkspace(
       if (!overwrite && Array.isArray(m.override_quote_allocations)) {
         return m;
       }
-      const entry = nextSchedule[m.code];
+      const entry = findScheduleEntry(nextSchedule, m.code)?.entry;
       const effCat = m.override_category ?? entry?.category ?? '落地窗、房間窗';
       if (m.override_category && entry && m.override_category !== entry.category) {
         return {
@@ -490,7 +491,7 @@ export function getEffectiveMarkerAllocations(
   if (Array.isArray(marker.override_quote_allocations)) {
     return { allocations: marker.override_quote_allocations, isOverride: true };
   }
-  const entry = scheduleDict[marker.code];
+  const entry = findScheduleEntry(scheduleDict, marker.code)?.entry;
   if (entry && Array.isArray(entry.quoteAllocations)) {
     return { allocations: entry.quoteAllocations, isOverride: false };
   }

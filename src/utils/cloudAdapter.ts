@@ -31,6 +31,7 @@ import {
   syncCustomCategoriesAndBilling,
 } from './categories';
 import { isPublicUnit } from './geometry';
+import { findScheduleEntry, normalizeCode } from './codeUtils';
 import { applyDefaultAllocationsToWorkspace } from './quoteAllocations';
 
 // =========================================================================
@@ -331,7 +332,7 @@ function parseFloor(
     .map((m, mIdx): FloorMarker | null => {
       const o = asObj(m);
       if (!o) return null;
-      const code = String(o.code ?? '').trim();
+      const code = normalizeCode(String(o.code ?? ''));
       if (!code) return null;
       const manualUnit =
         typeof o.override_unit === 'string' && o.override_unit.trim()
@@ -506,7 +507,7 @@ function parseScheduleDict(
     for (const item of rawSchedule) {
       const o = asObj(item);
       if (!o) continue;
-      const code = String(o.code ?? '').trim();
+      const code = normalizeCode(String(o.code ?? ''));
       if (!code) continue;
       const cat = mapDesktopCategory(
         o.category,
@@ -533,7 +534,7 @@ function parseScheduleDict(
       for (const [key, val] of Object.entries(obj)) {
         const o = asObj(val);
         if (!o) continue;
-        const code = String(o.code ?? key).trim();
+        const code = normalizeCode(String(o.code ?? key));
         if (!code) continue;
         const cat = mapDesktopCategory(
         o.category,
@@ -560,14 +561,15 @@ function parseScheduleDict(
   // Synthesize missing dictionary entries from floor markers so no code is ever orphaned
   for (const fl of allFloors) {
     for (const m of fl.markers) {
-      if (!dict[m.code]) {
+      if (!findScheduleEntry(dict, m.code)) {
+        const normCode = normalizeCode(m.code);
         const cat = mapDesktopCategory(
           m.raw_category ?? m.override_category,
           undefined,
           customCategories
         );
-        dict[m.code] = {
-          code: m.code,
+        dict[normCode] = {
+          code: normCode,
           label: cat,
           width: Math.max(0.05, num(m.width_m, 1.0)),
           height: Math.max(0.05, num(m.height_m, 2.1)),
@@ -1280,7 +1282,7 @@ export function buildGasSavePayload(
 
   for (const r of matrix_rows) {
     const key = `${r.floor_name}||${r.category}||${r.code}||${r.width}||${r.height}`;
-    const entry = state.schedule_dict[r.code];
+    const entry = findScheduleEntry(state.schedule_dict, r.code)?.entry;
     const singleMeasure =
       r.total_qty > 0 ? roundTo(r.total_m / r.total_qty, 2) : roundTo(2 * (r.width + r.height), 2);
     const existing = groupedMatrix.get(key);
@@ -1382,7 +1384,7 @@ export function buildGasSavePayload(
         category: m.override_category
           ? VIEWER_CAT_TO_DESKTOP[m.override_category] || m.override_category
           : isDefaultCategory(spec.category)
-            ? m.raw_category || VIEWER_CAT_TO_DESKTOP[spec.category] || 'aluminum_window'
+            ? VIEWER_CAT_TO_DESKTOP[spec.category] || m.raw_category || 'aluminum_window'
             : spec.category,
         ...(m.override_category ? { override_category: m.override_category } : {}),
         unit: effUnit,

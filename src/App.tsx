@@ -65,6 +65,11 @@ import type {
 } from './types/project';
 import { calculateProject } from './utils/calcEngine';
 import {
+  clearMarkerLocalOverrides,
+  findScheduleEntry,
+  normalizeCode,
+} from './utils/codeUtils';
+import {
   collectCustomCategories,
   getAllCategories,
   isDefaultCategory,
@@ -585,19 +590,80 @@ export function App() {
     }
   };
 
-  // Tab 1 handlers
+  // Tab 1 & 2D Speech-Bubble Apply-All handler:
+  // Atomically updates schedule_dict AND sweeps ALL floors (standard + all non-standard) to clear stale per-marker overrides
+  // while strictly preserving every marker's unit/override_unit assignment.
   const handleUpdateScheduleEntry = (code: string, patch: Partial<ScheduleEntry>) => {
-    mutateWorkspace((prev) => ({
-      ...prev,
-      schedule_dict: {
-        ...prev.schedule_dict,
-        [code]: {
-          ...prev.schedule_dict[code],
-          ...patch,
-          ...(patch.category !== undefined ? { raw_category: undefined } : {}),
+    const targetNorm = normalizeCode(code);
+    if (!targetNorm) return;
+
+    mutateWorkspace((prev) => {
+      const found = findScheduleEntry(prev.schedule_dict, code);
+      const entryKey = found?.key || targetNorm;
+      const existing = found?.entry;
+
+      // Fallback dimensions if a marker existed without a schedule_dict entry
+      let fallbackW = 1.0;
+      let fallbackH = 2.1;
+      if (!existing) {
+        const allFls = [prev.standard_floor, ...prev.non_standard_floors];
+        outer: for (const fl of allFls) {
+          for (const m of fl.markers) {
+            if (normalizeCode(m.code) === targetNorm) {
+              if (m.width_m) fallbackW = m.width_m;
+              if (m.height_m) fallbackH = m.height_m;
+              break outer;
+            }
+          }
+        }
+      }
+
+      const nextEntry: ScheduleEntry = {
+        code: existing?.code || entryKey,
+        label: existing?.label,
+        width: existing?.width ?? fallbackW,
+        height: existing?.height ?? fallbackH,
+        category: existing?.category ?? '落地窗、房間窗',
+        need_interior_caulk: existing?.need_interior_caulk ?? false,
+        ...existing,
+        ...patch,
+        ...(patch.category !== undefined ? { raw_category: undefined } : {}),
+      };
+
+      const shouldClearCategoryOv = patch.category !== undefined;
+      const shouldClearAllocsOv =
+        patch.quoteAllocations !== undefined || patch.category !== undefined;
+      const shouldClearInteriorOv =
+        patch.need_interior_caulk !== undefined || patch.category !== undefined;
+
+      const syncFloorMarkers = (fl: FloorPlanData): FloorPlanData => {
+        if (!shouldClearCategoryOv && !shouldClearAllocsOv && !shouldClearInteriorOv) {
+          return fl;
+        }
+        let floorChanged = false;
+        const nextMarkers = fl.markers.map((m) => {
+          if (normalizeCode(m.code) !== targetNorm) return m;
+          const cleaned = clearMarkerLocalOverrides(m, {
+            category: shouldClearCategoryOv,
+            allocations: shouldClearAllocsOv,
+            interiorCaulk: shouldClearInteriorOv,
+          });
+          if (cleaned !== m) floorChanged = true;
+          return cleaned;
+        });
+        return floorChanged ? { ...fl, markers: nextMarkers } : fl;
+      };
+
+      return {
+        ...prev,
+        schedule_dict: {
+          ...prev.schedule_dict,
+          [entryKey]: nextEntry,
         },
-      },
-    }));
+        standard_floor: syncFloorMarkers(prev.standard_floor),
+        non_standard_floors: prev.non_standard_floors.map(syncFloorMarkers),
+      };
+    });
   };
 
   const handleAddScheduleEntry = (entry: ScheduleEntry) => {
@@ -825,15 +891,15 @@ export function App() {
         };
       }
 
-      const entry = prev.schedule_dict[params.code];
-      if (!entry || !Array.isArray(entry.quoteAllocations)) return prev;
+      const found = findScheduleEntry(prev.schedule_dict, params.code);
+      if (!found || !Array.isArray(found.entry.quoteAllocations)) return prev;
       return {
         ...prev,
         schedule_dict: {
           ...prev.schedule_dict,
-          [params.code]: {
-            ...entry,
-            quoteAllocations: entry.quoteAllocations.map((a) =>
+          [found.key]: {
+            ...found.entry,
+            quoteAllocations: found.entry.quoteAllocations.map((a) =>
               matchAlloc(a)
                 ? {
                     ...a,
@@ -1329,6 +1395,7 @@ export function App() {
         {activeTab === 'map' && (
           <FloorPlanTab
             floor={workspace.standard_floor}
+            allFloors={[workspace.standard_floor, ...workspace.non_standard_floors]}
             unitsList={workspace.units_list}
             deletedUnits={workspace.deletedUnits || []}
             scheduleDict={workspace.schedule_dict}
@@ -1344,6 +1411,7 @@ export function App() {
             onDeleteUnits={handleDeleteUnits}
             onAddCustomCategory={handleAddCustomCategory}
             onAddScheduleEntry={handleAddScheduleEntry}
+            onNotify={showToast}
             onChangeStdFloors={(n) =>
               handleUpdateStandardFloor((prev) => ({ ...prev, multiplier: n }))
             }
@@ -1430,6 +1498,7 @@ export function App() {
           <div className="max-w-6xl mx-auto">
             <FloorPlanTab
               floor={inspectedFloor}
+              allFloors={[workspace.standard_floor, ...workspace.non_standard_floors]}
               unitsList={workspace.units_list}
               deletedUnits={workspace.deletedUnits || []}
               scheduleDict={workspace.schedule_dict}
@@ -1447,6 +1516,7 @@ export function App() {
               onDeleteUnits={handleDeleteUnits}
               onAddCustomCategory={handleAddCustomCategory}
               onAddScheduleEntry={handleAddScheduleEntry}
+              onNotify={showToast}
               headerBadge={`非標準層 ×${inspectedFloor.multiplier}`}
               onCloseModal={() => {
                 setInspectFloorId(null);
@@ -1597,7 +1667,11 @@ export function App() {
 
       {/* Toast Notification */}
       {toast && (
-        <div className="fixed top-28 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md pointer-events-none">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-[70] w-[92%] max-w-md pointer-events-none"
+        >
           <div
             className={`rounded-2xl px-4 py-3 border shadow-2xl backdrop-blur-md text-xs font-semibold flex items-center gap-2.5 ${
               toast.type === 'success'

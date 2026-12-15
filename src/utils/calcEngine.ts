@@ -20,6 +20,7 @@ import type {
 } from '../types/project';
 import { getBillingSourceValue } from './billingSources';
 import { isDefaultCategory } from './categories';
+import { findScheduleEntry, normalizeCode } from './codeUtils';
 import { isPublicUnit, resolveUnitFromZones } from './geometry';
 import {
   allocationMatchesBillingItem,
@@ -67,7 +68,7 @@ export function getEffectiveMarkerSchedule(
   category: DoorCategory;
   need_interior_caulk: boolean;
 } {
-  const entry = scheduleDict[marker.code];
+  const entry = findScheduleEntry(scheduleDict, marker.code)?.entry;
   return {
     width: entry?.width ?? marker.width_m ?? 1.0,
     height: entry?.height ?? marker.height_m ?? 2.1,
@@ -396,7 +397,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         }
       }
 
-      const key = `${floor.id}__${effUnit}__${marker.code}__${spec.category}__${spec.need_interior_caulk ? '1' : '0'}`;
+      const normCode = normalizeCode(marker.code) || marker.code;
+      const key = `${floor.id}__${effUnit}__${normCode}__${spec.category}__${spec.need_interior_caulk ? '1' : '0'}`;
       const existing = matrixMap.get(key);
       if (existing) {
         existing.qty_per_floor += 1;
@@ -412,7 +414,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
           floor_name: floor.name,
           floor_multiplier: floorMult,
           unit: effUnit,
-          code: marker.code,
+          code: normCode,
           category: spec.category,
           width: spec.width,
           height: spec.height,
@@ -547,7 +549,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
 
           const effUnit = getEffectiveMarkerUnit(marker, floor.zones);
           const spec = getEffectiveMarkerSchedule(marker, state.schedule_dict);
-          const entry = state.schedule_dict[marker.code];
+          const entry = findScheduleEntry(state.schedule_dict, marker.code)?.entry;
+          const normCode = normalizeCode(marker.code) || marker.code;
           const isPub = isPublicUnit(effUnit) || !validResidentialSet.has(effUnit);
 
           for (const alloc of matchedAllocs) {
@@ -557,14 +560,14 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
               alloc.perimeterMode
             );
             // Separate per-marker override rows cleanly so e.g. `W1` and `W1 (局部客製)` never collide!
-            const rowKey = `${marker.code}__${spec.category}__${spec.width}__${spec.height}__${alloc.perimeterMode}__${alloc.multiplier}__${isOverride ? 'ov' : 'base'}`;
+            const rowKey = `${normCode}__${spec.category}__${spec.width}__${spec.height}__${alloc.perimeterMode}__${alloc.multiplier}__${isOverride ? 'ov' : 'base'}`;
             let row = rowMap.get(rowKey);
             if (!row) {
               const initUnits: Record<string, number> = {};
               for (const u of residentialUnits) initUnits[u] = 0;
               row = {
                 key: rowKey,
-                code: marker.code,
+                code: normCode,
                 label: entry?.label || spec.category,
                 category: spec.category,
                 height: spec.height,
