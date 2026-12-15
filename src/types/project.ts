@@ -1,9 +1,11 @@
 export const DEFAULT_DOOR_CATEGORIES = [
   '鋁門窗',
-  '廁所木門',
-  '房間木門',
   '玄關大門',
   '防火門',
+  '金屬門框',
+  '廁所木門',
+  '房間木門',
+  '廚房門',
   '工作陽台三合一門',
   '其他',
 ] as const;
@@ -127,6 +129,7 @@ export type BillingItemKind =
   | 'cad_fire_door'
   | 'cad_wood_door_base'
   | 'cad_custom_category'
+  | 'cad_quote_item'
   | 'exhaust_hood'
   | 'toilet_base'
   | 'undermount_basin'
@@ -181,6 +184,8 @@ export interface BillingItemConfig {
   // Chinese source checkboxes & optional manual override (replaces raw mathjs input)
   source_keys?: string[];
   manual_qty_override?: number | null;
+  // Link back to the builder quote template item (for 1-click price sync-back)
+  quote_template_item_id?: string;
   // Preserved desktop metadata for lossless round-trip
   desktop_formula?: string;
   desktop_library_id?: string;
@@ -212,6 +217,7 @@ export interface WorkspaceState {
   unit_divisor?: number;
   include_pending_in_total?: boolean;
   custom_categories?: string[];
+  active_quote_template_id?: string | null;
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;
   standard_floor: FloorPlanData;
@@ -262,6 +268,10 @@ export interface ComputedCadMetrics {
   entry_door_cnt: number;
   fire_door_m: number;
   fire_door_cnt: number;
+  metal_frame_m: number;
+  metal_frame_cnt: number;
+  kitchen_door_m: number;
+  kitchen_door_cnt: number;
   wood_door_cnt: number;
   wood_door_base_m: number;
   toilet_door_cnt: number;
@@ -343,6 +353,38 @@ export interface BlockDefinition {
   default_note: string;
   kind?: BillingItemKind;
   is_custom?: boolean;
+}
+
+export type QuoteItemSourceMode = 'cad_sources' | 'equipment';
+
+export type QuoteEquipmentLink =
+  | 'manual_zero'
+  | 'per_bath'
+  | 'per_kitchen'
+  | 'per_unit'
+  | 'per_floor';
+
+export interface QuoteTemplateItem {
+  id: string;
+  name: string;
+  unit: string;
+  unit_price: number;
+  loss_factor?: number;
+  source_mode: QuoteItemSourceMode;
+  source_keys: string[];
+  equipment_link?: QuoteEquipmentLink;
+  default_manual_qty?: number;
+  note?: string;
+}
+
+export interface QuoteTemplate {
+  id: string;
+  name: string;
+  builder_name?: string;
+  description?: string;
+  updated_at: string;
+  is_builtin?: boolean;
+  items: QuoteTemplateItem[];
 }
 
 export interface BuilderTemplate {

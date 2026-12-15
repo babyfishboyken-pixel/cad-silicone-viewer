@@ -101,6 +101,20 @@ export function getAllBillingSourceOptions(
       value: cadMetrics.fire_door_m,
     },
     {
+      key: 'metal_frame_m',
+      label: '金屬門框米數',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.metal_frame_m,
+    },
+    {
+      key: 'kitchen_door_m',
+      label: '廚房門米數',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.kitchen_door_m,
+    },
+    {
       key: 'wood_door_base_m',
       label: '木門框底座總寬米數',
       group: '門窗米數與才數',
@@ -173,6 +187,20 @@ export function getAllBillingSourceOptions(
       group: '門窗樘數',
       unit: '樘',
       value: cadMetrics.fire_door_cnt,
+    },
+    {
+      key: 'metal_frame_cnt',
+      label: '金屬門框樘數',
+      group: '門窗樘數',
+      unit: '樘',
+      value: cadMetrics.metal_frame_cnt,
+    },
+    {
+      key: 'kitchen_door_cnt',
+      label: '廚房門樘數',
+      group: '門窗樘數',
+      unit: '樘',
+      value: cadMetrics.kitchen_door_cnt,
     }
   );
 
@@ -240,14 +268,20 @@ export function getBillingSourceValue(
 ): number {
   if (key.startsWith('custom_m::')) {
     const cat = key.slice('custom_m::'.length);
+    if (cat === '金屬門框') return cadMetrics?.metal_frame_m ?? 0;
+    if (cat === '廚房門') return cadMetrics?.kitchen_door_m ?? 0;
     return cadMetrics?.custom_category_metrics?.[cat]?.total_m ?? 0;
   }
   if (key.startsWith('custom_ext_m::')) {
     const cat = key.slice('custom_ext_m::'.length);
+    if (cat === '金屬門框') return cadMetrics?.metal_frame_m ?? 0;
+    if (cat === '廚房門') return cadMetrics?.kitchen_door_m ?? 0;
     return cadMetrics?.custom_category_metrics?.[cat]?.exterior_m ?? 0;
   }
   if (key.startsWith('custom_cnt::')) {
     const cat = key.slice('custom_cnt::'.length);
+    if (cat === '金屬門框') return cadMetrics?.metal_frame_cnt ?? 0;
+    if (cat === '廚房門') return cadMetrics?.kitchen_door_cnt ?? 0;
     return cadMetrics?.custom_category_metrics?.[cat]?.qty ?? 0;
   }
   switch (key) {
@@ -269,6 +303,10 @@ export function getBillingSourceValue(
       return cadMetrics?.entry_door_m ?? 0;
     case 'fire_door_m':
       return cadMetrics?.fire_door_m ?? 0;
+    case 'metal_frame_m':
+      return cadMetrics?.metal_frame_m ?? 0;
+    case 'kitchen_door_m':
+      return cadMetrics?.kitchen_door_m ?? 0;
     case 'wood_door_base_m':
       return cadMetrics?.wood_door_base_m ?? 0;
     case 'wood_door_cnt':
@@ -283,6 +321,10 @@ export function getBillingSourceValue(
       return cadMetrics?.entry_door_cnt ?? 0;
     case 'fire_door_cnt':
       return cadMetrics?.fire_door_cnt ?? 0;
+    case 'metal_frame_cnt':
+      return cadMetrics?.metal_frame_cnt ?? 0;
+    case 'kitchen_door_cnt':
+      return cadMetrics?.kitchen_door_cnt ?? 0;
     case 'total_baths':
       return bases.total_baths;
     case 'total_units':
@@ -312,6 +354,8 @@ export function getBillingSourceLabel(key: string): string {
     bath_kitchen_m: '浴廚室內門米數',
     entry_door_m: '玄關大門米數',
     fire_door_m: '防火門米數',
+    metal_frame_m: '金屬門框米數',
+    kitchen_door_m: '廚房門米數',
     wood_door_base_m: '木門框底座總寬',
     wood_door_cnt: '木門總樘數',
     toilet_door_cnt: '廁所木門樘數',
@@ -319,6 +363,8 @@ export function getBillingSourceLabel(key: string): string {
     balcony_door_cnt: '工作陽台三合一門樘數',
     entry_door_cnt: '玄關大門樘數',
     fire_door_cnt: '防火門樘數',
+    metal_frame_cnt: '金屬門框樘數',
+    kitchen_door_cnt: '廚房門樘數',
     total_baths: '總浴廁數',
     total_units: '總戶數',
     total_kitchens: '總廚房數',
@@ -363,6 +409,8 @@ export function inferSourceKeysFromItem(item: BillingItemConfig): string[] {
   if (f.includes('room_door_m')) push('room_door_m');
   if (f.includes('entry_door_m')) push('entry_door_m');
   if (f.includes('fire_door_m')) push('fire_door_m');
+  if (f.includes('metal_frame_m')) push('metal_frame_m');
+  if (f.includes('kitchen_door_m')) push('kitchen_door_m');
   if (f.includes('wood_door_base_m')) push('wood_door_base_m');
   if (f.includes('wood_door_cnt')) push('wood_door_cnt');
   if (f.includes('toilet_door_cnt')) push('toilet_door_cnt');
@@ -370,6 +418,8 @@ export function inferSourceKeysFromItem(item: BillingItemConfig): string[] {
   if (f.includes('balcony_door_cnt')) push('balcony_door_cnt');
   if (f.includes('entry_door_cnt')) push('entry_door_cnt');
   if (f.includes('fire_door_cnt')) push('fire_door_cnt');
+  if (f.includes('metal_frame_cnt')) push('metal_frame_cnt');
+  if (f.includes('kitchen_door_cnt')) push('kitchen_door_cnt');
   if (f.includes('total_baths')) push('total_baths');
   if (f.includes('total_units')) push('total_units');
   if (f.includes('total_kitchens')) push('total_kitchens');
@@ -498,6 +548,47 @@ function buildSourceBreakdownLine(
       label: '防火門',
       detail: s.codesText,
       valueText: `${cad_metrics.fire_door_m.toLocaleString()} 米`,
+    };
+  }
+  if (sourceKey === 'metal_frame_m' || sourceKey === 'metal_frame_cnt') {
+    const rows = matrix_rows.filter((r) => r.category === '金屬門框');
+    const s = summarizeCodes(rows, (r) =>
+      sourceKey === 'metal_frame_cnt' ? r.total_qty : r.total_m
+    );
+    return {
+      label: sourceKey === 'metal_frame_cnt' ? '金屬門框（樘數）' : '金屬門框',
+      detail: s.codesText,
+      valueText:
+        sourceKey === 'metal_frame_cnt'
+          ? `${cad_metrics.metal_frame_cnt.toLocaleString()} 樘`
+          : `${cad_metrics.metal_frame_m.toLocaleString()} 米`,
+    };
+  }
+  if (sourceKey === 'kitchen_door_m' || sourceKey === 'kitchen_door_cnt') {
+    const rows = matrix_rows.filter((r) => r.category === '廚房門');
+    const s = summarizeCodes(rows, (r) =>
+      sourceKey === 'kitchen_door_cnt' ? r.total_qty : r.total_m
+    );
+    return {
+      label: sourceKey === 'kitchen_door_cnt' ? '廚房門（樘數）' : '廚房門',
+      detail: s.codesText,
+      valueText:
+        sourceKey === 'kitchen_door_cnt'
+          ? `${cad_metrics.kitchen_door_cnt.toLocaleString()} 樘`
+          : `${cad_metrics.kitchen_door_m.toLocaleString()} 米`,
+    };
+  }
+  if (sourceKey === 'toilet_door_cnt' || sourceKey === 'room_door_cnt') {
+    const targetCat = sourceKey === 'toilet_door_cnt' ? '廁所木門' : '房間木門';
+    const rows = matrix_rows.filter((r) => r.category === targetCat);
+    const s = summarizeCodes(rows, (r) => r.total_qty);
+    return {
+      label: `${targetCat}（樘數）`,
+      detail: s.codesText,
+      valueText: `${(sourceKey === 'toilet_door_cnt'
+        ? cad_metrics.toilet_door_cnt
+        : cad_metrics.room_door_cnt
+      ).toLocaleString()} 樘`,
     };
   }
   if (sourceKey === 'wood_door_cnt' || sourceKey === 'wood_door_base_m') {

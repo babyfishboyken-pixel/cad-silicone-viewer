@@ -1,6 +1,7 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   FileCode2,
+  FileSpreadsheet,
   FolderOpen,
   Layers,
   Loader2,
@@ -10,14 +11,21 @@ import {
   X,
 } from 'lucide-react';
 import { parseCadFilesForViewer } from '../services/localEngineApi';
+import type { QuoteTemplate } from '../types/project';
 
 interface DwgImportModalProps {
   open: boolean;
   engineBaseUrl: string;
   engineChannel: 'local' | 'remote' | null;
   apiSecret: string;
+  quoteTemplates: QuoteTemplate[];
+  defaultQuoteTemplateId?: string | null;
   onClose: () => void;
-  onParsedSuccess: (payload: Record<string, unknown>, fallbackName: string) => void;
+  onParsedSuccess: (
+    payload: Record<string, unknown>,
+    fallbackName: string,
+    selectedQuoteTemplateId?: string | null
+  ) => void;
 }
 
 function stripExt(filename: string): string {
@@ -35,6 +43,8 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
   engineBaseUrl,
   engineChannel,
   apiSecret,
+  quoteTemplates,
+  defaultQuoteTemplateId,
   onClose,
   onParsedSuccess,
 }) => {
@@ -42,12 +52,25 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
   const [planFiles, setPlanFiles] = useState<File[]>([]);
   const [projectName, setProjectName] = useState('');
   const [unitDivisor, setUnitDivisor] = useState<100 | 1000 | 1>(100);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
+    defaultQuoteTemplateId || quoteTemplates[0]?.id || ''
+  );
   const [parsing, setParsing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragZone, setDragZone] = useState<'none' | 'schedule' | 'plan'>('none');
 
   const scheduleInputRef = useRef<HTMLInputElement | null>(null);
   const planInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setSelectedTemplateId(
+        (defaultQuoteTemplateId && quoteTemplates.some((t) => t.id === defaultQuoteTemplateId)
+          ? defaultQuoteTemplateId
+          : quoteTemplates[0]?.id) || ''
+      );
+    }
+  }, [open, defaultQuoteTemplateId, quoteTemplates]);
 
   if (!open) return null;
 
@@ -113,7 +136,7 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
         unitDivisor,
       });
 
-      onParsedSuccess(res.payload, fallbackName);
+      onParsedSuccess(res.payload, fallbackName, selectedTemplateId || null);
       setScheduleFile(null);
       setPlanFiles([]);
       setProjectName('');
@@ -374,6 +397,28 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
                 </button>
               </div>
             </div>
+          </div>
+
+          {/* Builder Quote Template Selection */}
+          <div className="space-y-1.5 rounded-2xl bg-violet-500/10 border border-violet-500/35 p-3">
+            <label className="text-xs font-bold text-violet-200 flex items-center gap-1.5">
+              <FileSpreadsheet className="w-3.5 h-3.5 text-violet-400" />
+              ③ 套用建商報價單（轉檔完成自動建立報價與設備項目）
+            </label>
+            <select
+              aria-label="匯入 DWG 套用建商報價單"
+              disabled={parsing}
+              value={selectedTemplateId}
+              onChange={(e) => setSelectedTemplateId(e.target.value)}
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-bold text-white focus:border-violet-400 focus:outline-none"
+            >
+              <option value="">（使用電腦引擎預設報價結構）</option>
+              {quoteTemplates.map((tpl) => (
+                <option key={tpl.id} value={tpl.id}>
+                  {tpl.name}（{tpl.items.length} 項）
+                </option>
+              ))}
+            </select>
           </div>
 
           {/* Parsing Progress Banner */}

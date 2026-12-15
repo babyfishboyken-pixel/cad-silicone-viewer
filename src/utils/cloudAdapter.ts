@@ -46,8 +46,12 @@ const DESKTOP_CAT_TO_VIEWER: Record<string, DoorCategory> = {
   room_door: '房間木門',
   房間門: '房間木門',
   房間木門: '房間木門',
-  kitchen_door: '房間木門',
-  廚房門: '房間木門',
+  kitchen_door: '廚房門',
+  廚房門: '廚房門',
+  metal_frame: '金屬門框',
+  metal_door: '金屬門框',
+  金屬門框: '金屬門框',
+  金屬門: '金屬門框',
   entrance_door: '玄關大門',
   玄關門: '玄關大門',
   玄關大門: '玄關大門',
@@ -67,6 +71,8 @@ const VIEWER_CAT_TO_DESKTOP: Record<string, string> = {
   工作陽台三合一門: 'three_in_one_door',
   廁所木門: 'bath_door',
   房間木門: 'room_door',
+  廚房門: 'kitchen_door',
+  金屬門框: 'metal_frame',
   玄關大門: 'entrance_door',
   防火門: 'fire_door_double',
   其他: 'shower_door',
@@ -102,7 +108,9 @@ function mapDesktopCategory(
     if (key.includes('鋁') || key.includes('窗')) return '鋁門窗';
     if (key.includes('三合一')) return '工作陽台三合一門';
     if (key.includes('廁') || key.includes('浴')) return '廁所木門';
-    if (key.includes('房') || key.includes('臥') || key.includes('廚')) return '房間木門';
+    if (key.includes('廚')) return '廚房門';
+    if (key.includes('金屬')) return '金屬門框';
+    if (key.includes('房') || key.includes('臥')) return '房間木門';
     if (key.includes('玄關') || key.includes('大門')) return '玄關大門';
     if (key.includes('防火') || key.includes('逃生') || key.includes('安全梯')) return '防火門';
   }
@@ -1063,10 +1071,12 @@ export function adaptCloudPayloadToWorkspace(
   }
   const units_list = naturalSortUnits(unitSet);
 
-  // 4. Parse billing_items (from desktop billing_config, viewer ws.billing_items, or payload.billing_items)
+  // 4. Parse billing_items (prefer lossless viewer_billing_items when saved from viewer quote templates)
   let billing_items: BillingItemConfig[];
   const billingConfig = asObj(ws.billing_config);
-  if (billingConfig) {
+  if (Array.isArray(ws.viewer_billing_items) && ws.viewer_billing_items.length > 0) {
+    billing_items = ws.viewer_billing_items as BillingItemConfig[];
+  } else if (billingConfig) {
     billing_items = buildBillingItemsFromDesktopConfig(billingConfig, payload.billing_items);
   } else if (Array.isArray(ws.billing_items) && ws.billing_items.length > 0) {
     // Check if already viewer BillingItemConfig shape
@@ -1097,6 +1107,10 @@ export function adaptCloudPayloadToWorkspace(
     unit_divisor: num(ws.unit_divisor, 100),
     include_pending_in_total: Boolean(billingConfig?.include_pending_in_total),
     custom_categories: mergedCustomCategories,
+    active_quote_template_id:
+      typeof ws.active_quote_template_id === 'string' && ws.active_quote_template_id.trim()
+        ? ws.active_quote_template_id.trim()
+        : null,
     units_list,
     schedule_dict,
     standard_floor: standardFloor,
@@ -1385,6 +1399,10 @@ export function buildGasSavePayload(
       state.schedule_dict,
       [state.standard_floor, ...state.non_standard_floors]
     ),
+    ...(state.active_quote_template_id
+      ? { active_quote_template_id: state.active_quote_template_id }
+      : {}),
+    viewer_billing_items: state.billing_items,
     schedule_dict: scheduleDictArray,
     standard_floor_id: state.standard_floor.id,
     standard_floors_count: space_bases.standard_floors,

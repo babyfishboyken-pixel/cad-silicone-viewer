@@ -251,6 +251,10 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     entry_door_cnt: 0,
     fire_door_m: 0,
     fire_door_cnt: 0,
+    metal_frame_m: 0,
+    metal_frame_cnt: 0,
+    kitchen_door_m: 0,
+    kitchen_door_cnt: 0,
     wood_door_cnt: 0,
     wood_door_base_m: 0,
     toilet_door_cnt: 0,
@@ -335,6 +339,17 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.fire_door_cnt += floorMult;
         metrics.fire_door_m += (extEach + intEach) * floorMult;
+      } else if (spec.category === '金屬門框') {
+        extEach = perim3;
+        intEach = spec.need_interior_caulk ? perim3 : 0;
+        metrics.metal_frame_cnt += floorMult;
+        metrics.metal_frame_m += (extEach + intEach) * floorMult;
+      } else if (spec.category === '廚房門') {
+        extEach = perim3;
+        intEach = spec.need_interior_caulk ? perim3 : 0;
+        metrics.kitchen_door_cnt += floorMult;
+        metrics.kitchen_door_m += (extEach + intEach) * floorMult;
+        metrics.bath_kitchen_m += (extEach + intEach) * floorMult;
       } else {
         const isWindowLike = spec.category.includes('窗');
         const basePerim = isWindowLike ? perim4 : perim3;
@@ -410,6 +425,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   metrics.bath_kitchen_m = roundTo(metrics.bath_kitchen_m, 2);
   metrics.entry_door_m = roundTo(metrics.entry_door_m, 2);
   metrics.fire_door_m = roundTo(metrics.fire_door_m, 2);
+  metrics.metal_frame_m = roundTo(metrics.metal_frame_m, 2);
+  metrics.kitchen_door_m = roundTo(metrics.kitchen_door_m, 2);
   metrics.wood_door_base_m = roundTo(metrics.wood_door_base_m, 2);
   metrics.custom_categories_total_m = roundTo(metrics.custom_categories_total_m, 2);
   for (const catKey of Object.keys(metrics.custom_category_metrics)) {
@@ -444,6 +461,10 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     entry_door_cnt: metrics.entry_door_cnt,
     fire_door_m: metrics.fire_door_m,
     fire_door_cnt: metrics.fire_door_cnt,
+    metal_frame_m: metrics.metal_frame_m,
+    metal_frame_cnt: metrics.metal_frame_cnt,
+    kitchen_door_m: metrics.kitchen_door_m,
+    kitchen_door_cnt: metrics.kitchen_door_cnt,
     wood_door_cnt: metrics.wood_door_cnt,
     wood_door_base_m: metrics.wood_door_base_m,
     toilet_door_cnt: metrics.toilet_door_cnt,

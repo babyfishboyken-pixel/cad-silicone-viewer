@@ -3,6 +3,7 @@ import type {
   BuilderTemplate,
   GasConfig,
   ProjectListItem,
+  QuoteTemplate,
   ResponsibilityStatus,
   WorkspaceState,
 } from '../types/project';
@@ -13,6 +14,7 @@ const STORAGE_GAS_SECRET = 'cad_silicone_gas_secret';
 const STORAGE_ENGINE_URL = 'cad_silicone_engine_url';
 const STORAGE_LOCAL_TEMPLATES = 'cad_silicone_local_templates';
 const STORAGE_LOCAL_BLOCKS = 'cad_silicone_local_custom_blocks';
+const STORAGE_LOCAL_QUOTE_TEMPLATES = 'cad_silicone_quote_templates_v1';
 
 export interface SaveConflictDetails {
   code: 'CONFLICT';
@@ -131,6 +133,25 @@ export function saveCachedCustomBlocks(blocks: BlockDefinition[]): void {
     localStorage.setItem(STORAGE_LOCAL_BLOCKS, JSON.stringify(blocks));
   } catch {
     // ignore
+  }
+}
+
+export function loadCachedQuoteTemplates(): QuoteTemplate[] | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_LOCAL_QUOTE_TEMPLATES);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as QuoteTemplate[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedQuoteTemplates(quoteTemplates: QuoteTemplate[]): void {
+  try {
+    localStorage.setItem(STORAGE_LOCAL_QUOTE_TEMPLATES, JSON.stringify(quoteTemplates));
+  } catch {
+    // ignore quota errors
   }
 }
 
@@ -266,10 +287,15 @@ export async function fetchProjectState(
 export async function fetchCloudTemplates(config: GasConfig): Promise<{
   templates: BuilderTemplate[];
   custom_blocks: BlockDefinition[];
+  quote_templates?: QuoteTemplate[];
 }> {
   const res = await gasGet<{
     ok: boolean;
-    data?: { templates?: BuilderTemplate[]; custom_blocks?: BlockDefinition[] };
+    data?: {
+      templates?: BuilderTemplate[];
+      custom_blocks?: BlockDefinition[];
+      quote_templates?: QuoteTemplate[];
+    };
   }>(config, {
     action: 'get_templates',
   });
@@ -277,7 +303,41 @@ export async function fetchCloudTemplates(config: GasConfig): Promise<{
   return {
     templates: Array.isArray(container.templates) ? container.templates : [],
     custom_blocks: Array.isArray(container.custom_blocks) ? container.custom_blocks : [],
+    quote_templates: Array.isArray(container.quote_templates)
+      ? container.quote_templates
+      : undefined,
   };
+}
+
+/**
+ * Fetches builder quote templates from Google Sheets (`報價單範本庫` via `action=get_quote_templates`),
+ * falling back seamlessly to `get_templates` if an older GAS script is deployed.
+ */
+export async function fetchCloudQuoteTemplates(
+  config: GasConfig
+): Promise<QuoteTemplate[] | null> {
+  try {
+    const res = await gasGet<{
+      ok: boolean;
+      quote_templates?: QuoteTemplate[];
+      data?: { quote_templates?: QuoteTemplate[] } | QuoteTemplate[];
+    }>(config, {
+      action: 'get_quote_templates',
+    });
+    if (Array.isArray(res.quote_templates)) return res.quote_templates;
+    if (Array.isArray(res.data)) return res.data;
+    if (res.data && Array.isArray(res.data.quote_templates)) {
+      return res.data.quote_templates;
+    }
+    return null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.includes('未知的 action')) {
+      const legacy = await fetchCloudTemplates(config);
+      return legacy.quote_templates ?? null;
+    }
+    throw err;
+  }
 }
 
 // =========================================================================
@@ -334,15 +394,48 @@ export async function updateItemStatusInCloud(
 export async function saveCloudTemplates(
   config: GasConfig,
   templates: BuilderTemplate[],
-  customBlocks: BlockDefinition[]
+  customBlocks: BlockDefinition[],
+  quoteTemplates?: QuoteTemplate[]
 ): Promise<{ ok: boolean; updated_at?: string; message?: string }> {
   return gasPost(config, {
     action: 'save_templates',
     data: {
       templates,
       custom_blocks: customBlocks,
+      ...(quoteTemplates ? { quote_templates: quoteTemplates } : {}),
     },
   });
+}
+
+/**
+ * Saves builder quote templates to Google Sheets (`報價單範本庫` via `action: "save_quote_templates"`),
+ * falling back to `save_templates` if an older GAS script is deployed.
+ */
+export async function saveCloudQuoteTemplates(
+  config: GasConfig,
+  quoteTemplates: QuoteTemplate[],
+  legacyFallback?: {
+    templates: BuilderTemplate[];
+    customBlocks: BlockDefinition[];
+  }
+): Promise<{ ok: boolean; updated_at?: string; message?: string }> {
+  try {
+    return await gasPost(config, {
+      action: 'save_quote_templates',
+      quote_templates: quoteTemplates,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.includes('未知的 POST action') && legacyFallback) {
+      return saveCloudTemplates(
+        config,
+        legacyFallback.templates,
+        legacyFallback.customBlocks,
+        quoteTemplates
+      );
+    }
+    throw err;
+  }
 }
 
 export async function deleteProjectInCloud(

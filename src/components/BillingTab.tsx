@@ -1,13 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   BarChart3,
-  BookmarkCheck,
   Calculator,
   Check,
-  CloudUpload,
-  FolderKanban,
+  FileSpreadsheet,
   Pencil,
   RefreshCw,
+  Settings,
   Trash2,
   Wrench,
   X,
@@ -16,9 +15,9 @@ import {
 import type {
   BillingItemConfig,
   BlockLinkMode,
-  BuilderTemplate,
   ComputedBillingRow,
   ComputedProjectResult,
+  QuoteTemplate,
   SanitaryMode,
 } from '../types/project';
 import {
@@ -39,14 +38,14 @@ interface BillingTabProps {
   computed: ComputedProjectResult;
   unitsList: string[];
   customCategories?: string[];
-  templates: BuilderTemplate[];
+  quoteTemplates: QuoteTemplate[];
+  activeQuoteTemplateId: string | null;
   isSavingCloud: boolean;
-  isSyncingTemplates: boolean;
   onUpdateBillingItem: (item: BillingItemConfig, saveCloudImmediately?: boolean) => void;
   onDeleteBillingItem: (itemId: string) => void;
-  onApplyTemplate: (template: BuilderTemplate) => void;
-  onSaveAsTemplate: (name: string, description: string) => Promise<void>;
-  onRefreshTemplates: () => Promise<void>;
+  onApplyQuoteTemplate: (template: QuoteTemplate) => void;
+  onOpenQuoteManager: () => void;
+  onSyncPriceToQuoteTemplate: (item: BillingItemConfig) => Promise<void>;
   onOpenEquipmentTab: () => void;
 }
 
@@ -55,24 +54,25 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   computed,
   unitsList,
   customCategories = [],
-  templates,
+  quoteTemplates,
+  activeQuoteTemplateId,
   isSavingCloud,
-  isSyncingTemplates,
   onUpdateBillingItem,
   onDeleteBillingItem,
-  onApplyTemplate,
-  onSaveAsTemplate,
-  onRefreshTemplates,
+  onApplyQuoteTemplate,
+  onOpenQuoteManager,
+  onSyncPriceToQuoteTemplate,
   onOpenEquipmentTab,
 }) => {
   const [subTab, setSubTab] = useState<BillingSubTab>('overview');
   const [editingItem, setEditingItem] = useState<BillingItemConfig | null>(null);
-  const [showTemplatesDrawer, setShowTemplatesDrawer] = useState(false);
+  const [pendingSwitchTemplate, setPendingSwitchTemplate] = useState<QuoteTemplate | null>(null);
+  const [syncingPriceToTemplate, setSyncingPriceToTemplate] = useState(false);
 
-  // New template form
-  const [tplName, setTplName] = useState('');
-  const [tplDesc, setTplDesc] = useState('');
-  const [savingTpl, setSavingTpl] = useState(false);
+  const activeQuoteTemplate = useMemo(
+    () => quoteTemplates.find((t) => t.id === activeQuoteTemplateId) || null,
+    [quoteTemplates, activeQuoteTemplateId]
+  );
 
   const residentialUnits = useMemo(
     () => unitsList.filter((u) => !isPublicUnit(u)),
@@ -153,19 +153,6 @@ export const BillingTab: React.FC<BillingTabProps> = ({
     });
   };
 
-  const handleSaveTemplateSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!tplName.trim()) return;
-    setSavingTpl(true);
-    try {
-      await onSaveAsTemplate(tplName.trim(), tplDesc.trim() || '從現場案場儲存之建商範本');
-      setTplName('');
-      setTplDesc('');
-    } finally {
-      setSavingTpl(false);
-    }
-  };
-
   const useChineseSourcesUI =
     editingItem !== null &&
     (editingItem.kind.startsWith('cad_') ||
@@ -173,6 +160,47 @@ export const BillingTab: React.FC<BillingTabProps> = ({
 
   return (
     <div className="space-y-4 pb-6">
+      {/* Top Builder Quote Selector Bar */}
+      <div className="rounded-2xl bg-slate-900/90 border border-violet-500/35 p-3 flex flex-wrap items-center justify-between gap-2.5 shadow-md shadow-violet-950/15">
+        <div className="flex items-center gap-2 flex-1 min-w-[220px]">
+          <span className="text-xs font-extrabold text-violet-300 whitespace-nowrap flex items-center gap-1">
+            <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+            📋 目前套用報價單：
+          </span>
+          <select
+            aria-label="目前套用報價單"
+            value={activeQuoteTemplateId || ''}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              if (!nextId) return;
+              const found = quoteTemplates.find((t) => t.id === nextId);
+              if (found && found.id !== activeQuoteTemplateId) {
+                setPendingSwitchTemplate(found);
+              }
+            }}
+            className="flex-1 min-w-0 rounded-xl bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs font-bold text-white focus:border-violet-400 focus:outline-none"
+          >
+            {!activeQuoteTemplateId && (
+              <option value="">（預設報價結構 — 選擇建商報價單）</option>
+            )}
+            {quoteTemplates.map((tpl) => (
+              <option key={tpl.id} value={tpl.id}>
+                {tpl.name}（{tpl.items.length} 項）
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenQuoteManager}
+          className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/45 text-violet-200 text-xs font-extrabold whitespace-nowrap transition"
+        >
+          <Settings className="w-3.5 h-3.5" />
+          ⚙️ 管理建商報價單
+        </button>
+      </div>
+
       {/* Clean Dual Total Board: 未稅總計 / 含稅總計 */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className="rounded-2xl p-4 border bg-gradient-to-br from-slate-900 to-slate-900/90 border-emerald-500/35 shadow-lg shadow-emerald-950/20">
@@ -254,14 +282,6 @@ export const BillingTab: React.FC<BillingTabProps> = ({
           >
             <Wrench className="w-3.5 h-3.5" />
             設備與其他
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowTemplatesDrawer(true)}
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/40 text-violet-300 text-xs font-bold transition"
-          >
-            <FolderKanban className="w-4 h-4" />
-            雲端建商範本
           </button>
         </div>
       </div>
@@ -573,7 +593,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                   <input
                     type="number"
                     min="0"
-                    step="1"
+                    step="0.1"
                     value={editingItem.unit_price}
                     onChange={(e) =>
                       setEditingItem({
@@ -609,6 +629,33 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                     className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-sm font-bold text-white focus:border-sky-400 focus:outline-none"
                   />
                 </div>
+              </div>
+
+              {/* 1B. Sync Unit Price Back to Builder Quote Template */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-violet-500/10 border border-violet-500/35 px-3 py-2">
+                <div className="text-[11px] text-violet-200 min-w-0 truncate">
+                  {activeQuoteTemplate
+                    ? `歸屬範本：${activeQuoteTemplate.name}`
+                    : '尚未套用建商範本（可先於上方選擇）'}
+                </div>
+                <button
+                  type="button"
+                  disabled={syncingPriceToTemplate || !activeQuoteTemplate}
+                  onClick={async () => {
+                    setSyncingPriceToTemplate(true);
+                    try {
+                      await onSyncPriceToQuoteTemplate(editingItem);
+                    } finally {
+                      setSyncingPriceToTemplate(false);
+                    }
+                  }}
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-violet-500 hover:bg-violet-400 disabled:opacity-40 text-slate-950 font-extrabold text-[11px] transition"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${syncingPriceToTemplate ? 'animate-spin' : ''}`}
+                  />
+                  🔄 同步更新單價回建商範本
+                </button>
               </div>
 
               {/* 2. Simple Plain Note Input (Responsibility UI completely removed) */}
@@ -1098,108 +1145,52 @@ export const BillingTab: React.FC<BillingTabProps> = ({
       )}
 
       {/* ================================================================ */}
-      {/* CLOUD BUILDER TEMPLATES DRAWER (📁 雲端建商範本)                  */}
+      {/* CONFIRMATION MODAL FOR SWITCHING BUILDER QUOTE TEMPLATE          */}
       {/* ================================================================ */}
-      {showTemplatesDrawer && (
+      {pendingSwitchTemplate && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => setShowTemplatesDrawer(false)}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setPendingSwitchTemplate(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-xl rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700 max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-violet-500/60 shadow-2xl p-5 space-y-4 safe-bottom"
           >
-            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <FolderKanban className="w-4 h-4 text-violet-400" />
-                  雲端建商範本（跨手機／平板共享）
-                </h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  一鍵套用建商專屬單價、開關與配料組合
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={isSyncingTemplates}
-                  onClick={() => void onRefreshTemplates()}
-                  className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300"
-                  title="從雲端重新同步範本"
-                >
-                  <RefreshCw className={`w-4 h-4 ${isSyncingTemplates ? 'animate-spin' : ''}`} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowTemplatesDrawer(false)}
-                  className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+            <div className="space-y-1.5">
+              <h3 className="text-base font-extrabold text-white flex items-center gap-2">
+                <FileSpreadsheet className="w-5 h-5 text-violet-400 shrink-0" />
+                切換工地適用建商報價單？
+              </h3>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                確定要將目前案場切換為{' '}
+                <strong className="text-violet-300">「{pendingSwitchTemplate.name}」</strong>
+                （共 {pendingSwitchTemplate.items.length} 項）嗎？
+              </p>
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-[11px] text-slate-400 space-y-1">
+                <div>✅ 完整保留「標準層 / 非標準層 / 鋁門窗細項」的所有分戶與門窗算量</div>
+                <div>🔄 自動更新「請款報價台」與「設備與其他」的品項、單位、單價與綁定來源</div>
               </div>
             </div>
 
-            <div className="p-4 space-y-4 overflow-y-auto flex-1 safe-bottom">
-              {/* Save Current Project as Template */}
-              <form
-                onSubmit={handleSaveTemplateSubmit}
-                className="rounded-2xl bg-slate-950 border border-violet-500/35 p-3.5 space-y-2.5"
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setPendingSwitchTemplate(null)}
+                className="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition"
               >
-                <div className="text-xs font-bold text-violet-300 flex items-center gap-1.5">
-                  <CloudUpload className="w-3.5 h-3.5" />
-                  將目前單價與配料儲存為新雲端範本
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <input
-                    required
-                    value={tplName}
-                    onChange={(e) => setTplName(e.target.value)}
-                    placeholder="範本名稱（如：櫻花標準包）"
-                    className="rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white"
-                  />
-                  <input
-                    value={tplDesc}
-                    onChange={(e) => setTplDesc(e.target.value)}
-                    placeholder="簡短說明（選填）"
-                    className="rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-white"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={savingTpl}
-                  className="w-full py-2 rounded-xl bg-violet-500 hover:bg-violet-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs transition"
-                >
-                  {savingTpl ? '同步儲存中...' : '儲存至雲端建商範本'}
-                </button>
-              </form>
-
-              {/* Templates List */}
-              <div className="space-y-2">
-                {templates.map((tpl) => (
-                  <div
-                    key={tpl.id}
-                    className="rounded-xl bg-slate-950 border border-slate-800 p-3.5 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="text-sm font-bold text-white flex items-center gap-1.5">
-                        <BookmarkCheck className="w-4 h-4 text-violet-400 shrink-0" />
-                        <span className="truncate">{tpl.name}</span>
-                      </div>
-                      <p className="text-[11px] text-slate-400">{tpl.description}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onApplyTemplate(tpl);
-                        setShowTemplatesDrawer(false);
-                      }}
-                      className="shrink-0 px-3.5 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-200 text-xs font-bold transition"
-                    >
-                      套用
-                    </button>
-                  </div>
-                ))}
-              </div>
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pendingSwitchTemplate;
+                  setPendingSwitchTemplate(null);
+                  onApplyQuoteTemplate(target);
+                }}
+                className="py-2.5 px-4 rounded-xl bg-violet-500 hover:bg-violet-400 text-slate-950 text-xs font-extrabold transition"
+              >
+                確認切換並重算
+              </button>
             </div>
           </div>
         </div>

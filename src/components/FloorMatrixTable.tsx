@@ -27,11 +27,14 @@ const SQM_TO_CAI = 10.89;
 
 const BASE_CATEGORY_ORDER: DoorCategory[] = [
   '鋁門窗',
+  '玄關大門',
+  '防火門',
+  '金屬門框',
   '廁所木門',
   '房間木門',
-  '玄關大門',
+  '廚房門',
   '工作陽台三合一門',
-  '防火門',
+  '其他',
 ];
 
 interface MatrixGroupRow {

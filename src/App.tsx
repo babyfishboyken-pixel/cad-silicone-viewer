@@ -22,20 +22,25 @@ import { DwgImportModal } from './components/DwgImportModal';
 import { EquipmentTab } from './components/EquipmentTab';
 import { FloorPlanTab } from './components/FloorPlanTab';
 import { FloorsTab } from './components/FloorsTab';
+import { QuoteTemplateManagerModal } from './components/QuoteTemplateManagerModal';
 import { ScheduleTab } from './components/ScheduleTab';
 import { SettingsModal } from './components/SettingsModal';
 import {
   absorbUrlCredentials,
   clearGasConfig,
   deleteProjectInCloud,
+  fetchCloudQuoteTemplates,
   fetchCloudTemplates,
   fetchProjectList,
   fetchProjectState,
   loadCachedCustomBlocks,
+  loadCachedQuoteTemplates,
   loadCachedTemplates,
   pingGas,
   saveCachedCustomBlocks,
+  saveCachedQuoteTemplates,
   saveCachedTemplates,
+  saveCloudQuoteTemplates,
   saveCloudTemplates,
   SaveConflictError,
   saveGasConfig,
@@ -53,6 +58,7 @@ import type {
   FloorPlanData,
   GasConfig,
   ProjectListItem,
+  QuoteTemplate,
   ScheduleEntry,
   SpaceBaseOverrides,
   WorkspaceState,
@@ -69,12 +75,14 @@ import {
   buildGasSavePayload,
 } from './utils/cloudAdapter';
 import {
-  BUILTIN_BLOCKS,
-  createBlockBillingItem,
   createDemoWorkspace,
   DEFAULT_TEMPLATES,
 } from './utils/demoData';
 import { exportProjectToExcel } from './utils/excelExporter';
+import {
+  buildBillingItemsFromQuoteTemplate,
+  mergeWithBuiltinQuoteTemplates,
+} from './utils/quoteTemplates';
 
 type ActiveTab = 'map' | 'floors' | 'schedule' | 'equipment' | 'billing';
 
@@ -113,6 +121,9 @@ export function App() {
   const [templates, setTemplates] = useState<BuilderTemplate[]>(
     () => loadCachedTemplates() ?? DEFAULT_TEMPLATES
   );
+  const [quoteTemplates, setQuoteTemplates] = useState<QuoteTemplate[]>(() =>
+    mergeWithBuiltinQuoteTemplates(loadCachedQuoteTemplates())
+  );
   const [customBlocks, setCustomBlocks] = useState<BlockDefinition[]>(() =>
     loadCachedCustomBlocks()
   );
@@ -120,6 +131,7 @@ export function App() {
   // UI states
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dwgImportOpen, setDwgImportOpen] = useState(false);
+  const [quoteManagerOpen, setQuoteManagerOpen] = useState(false);
   const [inspectFloorId, setInspectFloorId] = useState<string | null>(null);
   const [jumpHighlightCode, setJumpHighlightCode] = useState<string | null>(null);
   const [loadingProject, setLoadingProject] = useState(false);
@@ -219,22 +231,38 @@ export function App() {
     [usedCategories, mutateWorkspace, showToast]
   );
 
-  // Sync templates from GAS
+  // Sync templates & builder quote templates from GAS
   const syncTemplatesFromCloud = useCallback(
     async (cfg: GasConfig, silent = false) => {
       if (!cfg.url) return;
       setSyncingTemplates(true);
       try {
-        const res = await fetchCloudTemplates(cfg);
-        if (res.templates.length > 0) {
-          setTemplates(res.templates);
-          saveCachedTemplates(res.templates);
+        const [legacyRes, cloudQuoteTpls] = await Promise.all([
+          fetchCloudTemplates(cfg).catch(() => ({
+            templates: [] as BuilderTemplate[],
+            custom_blocks: [] as BlockDefinition[],
+            quote_templates: undefined,
+          })),
+          fetchCloudQuoteTemplates(cfg).catch(() => null),
+        ]);
+
+        if (legacyRes.templates.length > 0) {
+          setTemplates(legacyRes.templates);
+          saveCachedTemplates(legacyRes.templates);
         }
-        if (res.custom_blocks.length > 0) {
-          setCustomBlocks(res.custom_blocks);
-          saveCachedCustomBlocks(res.custom_blocks);
+        if (legacyRes.custom_blocks.length > 0) {
+          setCustomBlocks(legacyRes.custom_blocks);
+          saveCachedCustomBlocks(legacyRes.custom_blocks);
         }
-        if (!silent) showToast('success', '已從雲端同步最新建商範本與積木庫');
+
+        const resolvedQuoteTpls = cloudQuoteTpls ?? legacyRes.quote_templates ?? null;
+        if (resolvedQuoteTpls && resolvedQuoteTpls.length > 0) {
+          const merged = mergeWithBuiltinQuoteTemplates(resolvedQuoteTpls);
+          setQuoteTemplates(merged);
+          saveCachedQuoteTemplates(merged);
+        }
+
+        if (!silent) showToast('success', '已從 Google 試算表同步最新建商報價單範本庫');
       } catch (err) {
         if (!silent) {
           showToast(
@@ -358,9 +386,25 @@ export function App() {
     setOfflineTipOpen(true);
   };
 
-  const handleDwgParsedSuccess = (payload: Record<string, unknown>, fallbackName: string) => {
+  const handleDwgParsedSuccess = (
+    payload: Record<string, unknown>,
+    fallbackName: string,
+    selectedQuoteTemplateId?: string | null
+  ) => {
     try {
-      const ws = adaptCloudPayloadToWorkspace(payload, fallbackName);
+      let ws = adaptCloudPayloadToWorkspace(payload, fallbackName);
+      let appliedTplName = '';
+      if (selectedQuoteTemplateId) {
+        const tpl = quoteTemplates.find((t) => t.id === selectedQuoteTemplateId);
+        if (tpl) {
+          ws = {
+            ...ws,
+            active_quote_template_id: tpl.id,
+            billing_items: buildBillingItemsFromQuoteTemplate(tpl, ws.billing_items),
+          };
+          appliedTplName = tpl.name;
+        }
+      }
       setWorkspace(ws);
       setLastSyncedUpdatedAt('');
       setIsDemoMode(false);
@@ -368,7 +412,9 @@ export function App() {
       setActiveTab('map');
       showToast(
         'success',
-        `✅ 已解析並載入「${ws.project_name}」！微調分戶後請按「💾 儲存至雲端」同步試算表`
+        appliedTplName
+          ? `✅ 已解析「${ws.project_name}」並套用「${appliedTplName}」！微調後請按「💾 儲存至雲端」`
+          : `✅ 已解析並載入「${ws.project_name}」！微調分戶後請按「💾 儲存至雲端」同步試算表`
       );
     } catch (err) {
       showToast(
@@ -718,90 +764,109 @@ export function App() {
     showToast('info', '已移除該積木工項');
   };
 
-  const handleApplyTemplate = (tpl: BuilderTemplate) => {
-    mutateWorkspace((prev) => {
-      const nextItems = prev.billing_items.map((item) => {
-        const ov = tpl.item_overrides?.[item.id];
-        if (!ov) return item;
-        return {
-          ...item,
-          ...(ov.enabled !== undefined ? { enabled: ov.enabled } : {}),
-          ...(ov.unit_price !== undefined ? { unit_price: ov.unit_price } : {}),
-          ...(ov.loss_factor !== undefined ? { loss_factor: ov.loss_factor } : {}),
-          ...(ov.formula !== undefined ? { formula: ov.formula } : {}),
-          ...(ov.responsibility !== undefined ? { responsibility: ov.responsibility } : {}),
-          ...(ov.note !== undefined ? { note: ov.note } : {}),
-          ...(ov.exhaust_config ? { exhaust_config: structuredClone(ov.exhaust_config) } : {}),
-          ...(ov.sanitary_config ? { sanitary_config: structuredClone(ov.sanitary_config) } : {}),
-        };
-      });
+  const handleSaveQuoteTemplates = useCallback(
+    async (nextQuoteTemplates: QuoteTemplate[], toastMsg?: string) => {
+      setQuoteTemplates(nextQuoteTemplates);
+      saveCachedQuoteTemplates(nextQuoteTemplates);
 
-      const existingIds = new Set(nextItems.map((i) => i.id));
-      const allBlocks = [...BUILTIN_BLOCKS, ...customBlocks];
-      for (const blkId of tpl.included_block_ids || []) {
-        const expectedBillId = blkId.startsWith('bill_') ? blkId : `bill_${blkId}`;
-        if (!existingIds.has(expectedBillId)) {
-          const def = allBlocks.find((b) => b.id === blkId);
-          if (def) {
-            nextItems.push(createBlockBillingItem(def));
-            existingIds.add(expectedBillId);
+      if (gasConfig.url) {
+        try {
+          await saveCloudQuoteTemplates(gasConfig, nextQuoteTemplates, {
+            templates,
+            customBlocks,
+          });
+          if (toastMsg) {
+            showToast('success', `${toastMsg}（已同步至 Google 試算表）`);
           }
+        } catch (err) {
+          showToast(
+            'info',
+            `${toastMsg || '已存於本機'}（雲端同步略過：${
+              err instanceof Error ? err.message : '未連線'
+            }）`
+          );
         }
+      } else if (toastMsg) {
+        showToast('success', `${toastMsg}（已暫存本機，綁定 GAS 後自動同步試算表）`);
       }
+    },
+    [gasConfig, templates, customBlocks, showToast]
+  );
 
-      return { ...prev, billing_items: nextItems };
-    });
-    showToast('success', `已套用建商範本「${tpl.name}」並重新試算`);
+  const handleApplyQuoteTemplate = (tpl: QuoteTemplate) => {
+    mutateWorkspace((prev) => ({
+      ...prev,
+      active_quote_template_id: tpl.id,
+      billing_items: buildBillingItemsFromQuoteTemplate(tpl, prev.billing_items),
+    }));
+    showToast(
+      'success',
+      `📋 已切換報價單為「${tpl.name}」（共 ${tpl.items.length} 項），分戶與算量完整保留`
+    );
   };
 
-  const handleSaveAsTemplate = async (name: string, description: string) => {
-    const overrides: BuilderTemplate['item_overrides'] = {};
-    const includedBlockIds: string[] = [];
-
-    for (const item of workspace.billing_items) {
-      overrides[item.id] = {
-        enabled: item.enabled,
-        unit_price: item.unit_price,
-        loss_factor: item.loss_factor,
-        formula: item.formula,
-        responsibility: item.responsibility,
-        note: item.note,
-        ...(item.exhaust_config ? { exhaust_config: structuredClone(item.exhaust_config) } : {}),
-        ...(item.sanitary_config
-          ? { sanitary_config: structuredClone(item.sanitary_config) }
-          : {}),
-      };
-      if (item.kind === 'block' && item.enabled) {
-        includedBlockIds.push(item.id.replace(/^bill_/, ''));
-      }
+  const handleSyncPriceToQuoteTemplate = async (editedItem: BillingItemConfig) => {
+    const activeId = workspace.active_quote_template_id;
+    const targetTpl = activeId ? quoteTemplates.find((t) => t.id === activeId) : null;
+    if (!targetTpl) {
+      showToast('info', '請先於請款報價台上方選擇一份建商報價單範本');
+      return;
     }
 
-    const newTpl: BuilderTemplate = {
-      id: `tpl_${Date.now()}`,
-      name,
-      description,
+    let matched = false;
+    const updatedItems = targetTpl.items.map((it) => {
+      if (
+        (editedItem.quote_template_item_id && it.id === editedItem.quote_template_item_id) ||
+        it.name.trim() === editedItem.name.trim()
+      ) {
+        matched = true;
+        return {
+          ...it,
+          unit: editedItem.unit,
+          unit_price: editedItem.unit_price,
+          loss_factor: editedItem.loss_factor,
+        };
+      }
+      return it;
+    });
+
+    if (!matched) {
+      updatedItems.push({
+        id: `qti_sync_${Date.now()}`,
+        name: editedItem.name,
+        unit: editedItem.unit,
+        unit_price: editedItem.unit_price,
+        loss_factor: editedItem.loss_factor,
+        source_mode: editedItem.kind.startsWith('cad_') ? 'cad_sources' : 'equipment',
+        source_keys: Array.isArray(editedItem.source_keys) ? [...editedItem.source_keys] : [],
+        equipment_link:
+          editedItem.link_mode === 'per_bath'
+            ? 'per_bath'
+            : editedItem.link_mode === 'per_kitchen'
+              ? 'per_kitchen'
+              : editedItem.link_mode === 'per_unit'
+                ? 'per_unit'
+                : editedItem.link_mode === 'per_floor'
+                  ? 'per_floor'
+                  : 'manual_zero',
+        default_manual_qty: 0,
+      });
+    }
+
+    const updatedTpl: QuoteTemplate = {
+      ...targetTpl,
       updated_at: new Date().toISOString(),
-      item_overrides: overrides,
-      included_block_ids: includedBlockIds,
+      items: updatedItems,
     };
+    const nextList = quoteTemplates.map((t) => (t.id === updatedTpl.id ? updatedTpl : t));
 
-    const nextTemplates = [newTpl, ...templates];
-    setTemplates(nextTemplates);
-    saveCachedTemplates(nextTemplates);
+    // Also reflect the edited item in the current workspace immediately
+    handleUpdateBillingItem(editedItem, false);
 
-    if (!isDemoMode && gasConfig.url) {
-      try {
-        await saveCloudTemplates(gasConfig, nextTemplates, customBlocks);
-        showToast('success', `已將「${name}」同步儲存至雲端建商範本`);
-      } catch (err) {
-        showToast(
-          'error',
-          `本機已存，但雲端同步失敗：${err instanceof Error ? err.message : ''}`
-        );
-      }
-    } else {
-      showToast('success', `已儲存範本「${name}」（連線 GAS 後將自動同步雲端）`);
-    }
+    await handleSaveQuoteTemplates(
+      nextList,
+      `🔄 已將「${editedItem.name}」單價 $${editedItem.unit_price}/${editedItem.unit} 同步回「${updatedTpl.name}」`
+    );
   };
 
   const handleCreateCustomBlock = async (block: BlockDefinition) => {
@@ -1173,14 +1238,14 @@ export function App() {
             computed={computed}
             unitsList={workspace.units_list}
             customCategories={customCategories}
-            templates={templates}
+            quoteTemplates={quoteTemplates}
+            activeQuoteTemplateId={workspace.active_quote_template_id ?? null}
             isSavingCloud={savingCloud}
-            isSyncingTemplates={syncingTemplates}
             onUpdateBillingItem={handleUpdateBillingItem}
             onDeleteBillingItem={handleDeleteBillingItem}
-            onApplyTemplate={handleApplyTemplate}
-            onSaveAsTemplate={handleSaveAsTemplate}
-            onRefreshTemplates={() => syncTemplatesFromCloud(gasConfig, false)}
+            onApplyQuoteTemplate={handleApplyQuoteTemplate}
+            onOpenQuoteManager={() => setQuoteManagerOpen(true)}
+            onSyncPriceToQuoteTemplate={handleSyncPriceToQuoteTemplate}
             onOpenEquipmentTab={() => setActiveTab('equipment')}
           />
         )}
@@ -1223,8 +1288,26 @@ export function App() {
         engineBaseUrl={engineInfo.activeUrl || ''}
         engineChannel={engineInfo.channel}
         apiSecret={gasConfig.secret}
+        quoteTemplates={quoteTemplates}
+        defaultQuoteTemplateId={workspace.active_quote_template_id ?? null}
         onClose={() => setDwgImportOpen(false)}
         onParsedSuccess={handleDwgParsedSuccess}
+      />
+
+      {/* Builder Quote Template Library Manager & PDF Import Modal */}
+      <QuoteTemplateManagerModal
+        open={quoteManagerOpen}
+        templates={quoteTemplates}
+        activeTemplateId={workspace.active_quote_template_id ?? null}
+        computed={computed}
+        customCategories={customCategories}
+        engineBaseUrl={engineInfo.activeUrl}
+        apiSecret={gasConfig.secret}
+        isSyncingCloud={syncingTemplates}
+        onClose={() => setQuoteManagerOpen(false)}
+        onSaveTemplates={handleSaveQuoteTemplates}
+        onApplyTemplate={handleApplyQuoteTemplate}
+        onRefreshFromCloud={() => syncTemplatesFromCloud(gasConfig, false)}
       />
 
       {/* Cloud Save Conflict Protection Modal */}

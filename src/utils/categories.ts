@@ -11,10 +11,12 @@ export const ADD_CUSTOM_CATEGORY_SENTINEL = '__ADD_CUSTOM_CATEGORY__';
 
 export const DEFAULT_CATEGORY_BADGE_COLORS: Record<string, string> = {
   鋁門窗: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
-  廁所木門: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40',
-  房間木門: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
   玄關大門: 'bg-violet-500/20 text-violet-300 border-violet-500/40',
   防火門: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
+  金屬門框: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',
+  廁所木門: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40',
+  房間木門: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+  廚房門: 'bg-orange-500/20 text-orange-300 border-orange-500/40',
   工作陽台三合一門: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
   其他: 'bg-slate-600/30 text-slate-300 border-slate-500/40',
 };

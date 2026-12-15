@@ -202,3 +202,63 @@ export async function parseCadFilesForViewer(
     payload: json.payload as Record<string, unknown>,
   };
 }
+
+export interface EngineQuotePdfResponse {
+  ok: boolean;
+  title?: string;
+  text?: string;
+  items?: Array<{
+    name: string;
+    unit?: string;
+    unit_price?: number;
+  }>;
+}
+
+/**
+ * Calls local/remote engine `POST /api/parse-quote-pdf` for OCR fallback on scanned image PDFs.
+ */
+export async function parseQuotePdfViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  file: File
+): Promise<EngineQuotePdfResponse> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('電腦轉檔引擎未連線，無法進行雲端／本機 PDF OCR');
+  }
+
+  const fd = new FormData();
+  fd.append('file', file);
+
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) {
+    headers['X-API-Secret'] = apiSecret.trim();
+  }
+
+  const res = await fetch(`${baseUrl}/api/parse-quote-pdf`, {
+    method: 'POST',
+    headers,
+    body: fd,
+  });
+
+  if (res.status === 401) {
+    throw new Error('API Secret 驗證失敗，請確認電腦與網頁金鑰是否一致');
+  }
+
+  const text = await res.text();
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // ignore non-json
+  }
+
+  if (!res.ok) {
+    const detail =
+      (json && (json.detail || json.error || json.message)) ||
+      `本機 OCR 引擎回應錯誤 (HTTP ${res.status})`;
+    throw new Error(String(detail));
+  }
+
+  return (json || { ok: false }) as unknown as EngineQuotePdfResponse;
+}
