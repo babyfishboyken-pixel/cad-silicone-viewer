@@ -24,6 +24,171 @@ export const DEFAULT_CATEGORY_BADGE_COLORS: Record<string, string> = {
   鐵製門窗: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',
 };
 
+/** 12 standard physical categories -> concise 1-3 char short labels for 2D Category Mode & Stamp Palette */
+export const CATEGORY_SHORT_LABELS: Record<string, string> = {
+  '落地窗、房間窗': '落房窗',
+  工作陽台三合一門: '三一',
+  工作陽台二次窗: '二次',
+  廁所窗: '廁窗',
+  廁所木門: '廁門',
+  房間木門: '房門',
+  廚房木門: '廚門',
+  玄關門: '玄關',
+  梯廳防火門: '防火',
+  梯廳排煙窗: '排煙',
+  電梯門: '電梯',
+  鐵製門窗: '鐵',
+};
+
+export interface CategorySvgPalette {
+  fill: string;
+  stroke: string;
+  text: string;
+  chipActive: string;
+  chipIdle: string;
+}
+
+const DEFAULT_CATEGORY_SVG_PALETTES: Record<string, CategorySvgPalette> = {
+  '落地窗、房間窗': {
+    fill: '#0369a1',
+    stroke: '#38bdf8',
+    text: '#f0f9ff',
+    chipActive: 'bg-sky-500 text-slate-950 border-sky-200 shadow-sky-500/40',
+    chipIdle: 'bg-sky-950/85 text-sky-200 border-sky-500/45 hover:bg-sky-900/90',
+  },
+  工作陽台三合一門: {
+    fill: '#047857',
+    stroke: '#34d399',
+    text: '#ecfdf5',
+    chipActive: 'bg-emerald-500 text-slate-950 border-emerald-200 shadow-emerald-500/40',
+    chipIdle: 'bg-emerald-950/85 text-emerald-200 border-emerald-500/45 hover:bg-emerald-900/90',
+  },
+  工作陽台二次窗: {
+    fill: '#0f766e',
+    stroke: '#2dd4bf',
+    text: '#f0fdfa',
+    chipActive: 'bg-teal-400 text-slate-950 border-teal-100 shadow-teal-500/40',
+    chipIdle: 'bg-teal-950/85 text-teal-200 border-teal-500/45 hover:bg-teal-900/90',
+  },
+  廁所窗: {
+    fill: '#0e7490',
+    stroke: '#22d3ee',
+    text: '#ecfeff',
+    chipActive: 'bg-cyan-400 text-slate-950 border-cyan-100 shadow-cyan-500/40',
+    chipIdle: 'bg-cyan-950/85 text-cyan-200 border-cyan-500/45 hover:bg-cyan-900/90',
+  },
+  廁所木門: {
+    fill: '#1d4ed8',
+    stroke: '#60a5fa',
+    text: '#eff6ff',
+    chipActive: 'bg-blue-400 text-slate-950 border-blue-100 shadow-blue-500/40',
+    chipIdle: 'bg-blue-950/85 text-blue-200 border-blue-500/45 hover:bg-blue-900/90',
+  },
+  房間木門: {
+    fill: '#b45309',
+    stroke: '#fbbf24',
+    text: '#fffbeb',
+    chipActive: 'bg-amber-400 text-slate-950 border-amber-100 shadow-amber-500/40',
+    chipIdle: 'bg-amber-950/85 text-amber-200 border-amber-500/45 hover:bg-amber-900/90',
+  },
+  廚房木門: {
+    fill: '#c2410c',
+    stroke: '#fb923c',
+    text: '#fff7ed',
+    chipActive: 'bg-orange-400 text-slate-950 border-orange-100 shadow-orange-500/40',
+    chipIdle: 'bg-orange-950/85 text-orange-200 border-orange-500/45 hover:bg-orange-900/90',
+  },
+  玄關門: {
+    fill: '#6d28d9',
+    stroke: '#a78bfa',
+    text: '#f5f3ff',
+    chipActive: 'bg-violet-400 text-slate-950 border-violet-100 shadow-violet-500/40',
+    chipIdle: 'bg-violet-950/85 text-violet-200 border-violet-500/45 hover:bg-violet-900/90',
+  },
+  梯廳防火門: {
+    fill: '#be123c',
+    stroke: '#fb7185',
+    text: '#fff1f2',
+    chipActive: 'bg-rose-400 text-slate-950 border-rose-100 shadow-rose-500/40',
+    chipIdle: 'bg-rose-950/85 text-rose-200 border-rose-500/45 hover:bg-rose-900/90',
+  },
+  梯廳排煙窗: {
+    fill: '#a21caf',
+    stroke: '#e879f9',
+    text: '#fdf4ff',
+    chipActive: 'bg-fuchsia-400 text-slate-950 border-fuchsia-100 shadow-fuchsia-500/40',
+    chipIdle: 'bg-fuchsia-950/85 text-fuchsia-200 border-fuchsia-500/45 hover:bg-fuchsia-900/90',
+  },
+  電梯門: {
+    fill: '#7e22ce',
+    stroke: '#c084fc',
+    text: '#faf5ff',
+    chipActive: 'bg-purple-400 text-slate-950 border-purple-100 shadow-purple-500/40',
+    chipIdle: 'bg-purple-950/85 text-purple-200 border-purple-500/45 hover:bg-purple-900/90',
+  },
+  鐵製門窗: {
+    fill: '#3730a3',
+    stroke: '#818cf8',
+    text: '#eef2ff',
+    chipActive: 'bg-indigo-400 text-slate-950 border-indigo-100 shadow-indigo-500/40',
+    chipIdle: 'bg-indigo-950/85 text-indigo-200 border-indigo-500/45 hover:bg-indigo-900/90',
+  },
+};
+
+const CUSTOM_SVG_FALLBACK_PALETTES: CategorySvgPalette[] = [
+  {
+    fill: '#4d7c0f',
+    stroke: '#a3e635',
+    text: '#f7fee7',
+    chipActive: 'bg-lime-400 text-slate-950 border-lime-100',
+    chipIdle: 'bg-lime-950/85 text-lime-200 border-lime-500/45 hover:bg-lime-900/90',
+  },
+  {
+    fill: '#be185d',
+    stroke: '#f472b6',
+    text: '#fdf2f8',
+    chipActive: 'bg-pink-400 text-slate-950 border-pink-100',
+    chipIdle: 'bg-pink-950/85 text-pink-200 border-pink-500/45 hover:bg-pink-900/90',
+  },
+  {
+    fill: '#a16207',
+    stroke: '#facc15',
+    text: '#fefce8',
+    chipActive: 'bg-yellow-400 text-slate-950 border-yellow-100',
+    chipIdle: 'bg-yellow-950/85 text-yellow-200 border-yellow-500/45 hover:bg-yellow-900/90',
+  },
+  {
+    fill: '#334155',
+    stroke: '#94a3b8',
+    text: '#f8fafc',
+    chipActive: 'bg-slate-300 text-slate-950 border-white',
+    chipIdle: 'bg-slate-900/90 text-slate-200 border-slate-500/50 hover:bg-slate-800',
+  },
+];
+
+export function getCategoryShortLabel(category: DoorCategory): string {
+  const clean = (category || '').trim();
+  if (CATEGORY_SHORT_LABELS[clean]) return CATEGORY_SHORT_LABELS[clean];
+  const chars = Array.from(clean);
+  if (chars.length <= 3) return clean || '其他';
+  return chars.slice(0, 3).join('');
+}
+
+export function getCategorySvgPalette(
+  category: DoorCategory,
+  customCategories: string[] = []
+): CategorySvgPalette {
+  if (DEFAULT_CATEGORY_SVG_PALETTES[category]) {
+    return DEFAULT_CATEGORY_SVG_PALETTES[category];
+  }
+  const idx = customCategories.indexOf(category);
+  const colorIdx =
+    idx >= 0
+      ? idx % CUSTOM_SVG_FALLBACK_PALETTES.length
+      : hashString(category) % CUSTOM_SVG_FALLBACK_PALETTES.length;
+  return CUSTOM_SVG_FALLBACK_PALETTES[colorIdx];
+}
+
 /**
  * Smoothly migrates legacy category names (e.g. 鋁門窗, 玄關大門, 防火門, 金屬門框, 廚房門, 其他)
  * into the 12 standardized physical categories without resetting saved quoteAllocations.

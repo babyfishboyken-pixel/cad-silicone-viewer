@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   Hand,
@@ -21,6 +23,7 @@ import {
   Settings2,
   Sparkles,
   Square,
+  Stamp,
   Tag,
   Trash2,
   Undo2,
@@ -47,7 +50,18 @@ import {
   getEffectiveMarkerUnit,
   roundTo,
 } from '../utils/calcEngine';
-import { ADD_CUSTOM_CATEGORY_SENTINEL } from '../utils/categories';
+import {
+  ADD_CUSTOM_CATEGORY_SENTINEL,
+  getCategoryShortLabel,
+  getCategorySvgPalette,
+} from '../utils/categories';
+import {
+  computeAdaptiveLabelScale,
+  computeLayeredLabelLayout,
+  getCollisionZoomBucket,
+  type PrimaryMarkerNode,
+  type SecondaryBoxNode,
+} from '../utils/labelLayout';
 import {
   countCodeOccurrencesAcrossFloors,
   findScheduleEntry,
@@ -126,6 +140,11 @@ interface FloorPlanTabProps {
   onAddScheduleEntry?: (entry: ScheduleEntry) => void;
   onChangeStdFloors?: (floors: number) => void;
   onNotify?: (type: 'success' | 'error' | 'info', text: string) => void;
+  onRestoreStampSnapshot?: (snap: {
+    schedule_dict: Record<string, ScheduleEntry>;
+    standard_floor: FloorPlanData;
+    non_standard_floors: FloorPlanData[];
+  }) => void;
   initialHighlightCode?: string | null;
   headerBadge?: string;
   onCloseModal?: () => void;
@@ -150,16 +169,24 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   onAddScheduleEntry,
   onChangeStdFloors,
   onNotify,
+  onRestoreStampSnapshot,
   initialHighlightCode,
   headerBadge,
   onCloseModal,
 }) => {
   const [toolMode, setToolMode] = useState<ToolMode>('browse');
+  const [displayMode, setDisplayMode] = useState<'code' | 'category'>('code');
+  const [stampCategory, setStampCategory] = useState<DoorCategory | null>(null);
+  const [stampScope, setStampScope] = useState<'single' | 'code'>('single');
   const [targetUnit, setTargetUnit] = useState<string>(unitsList[0] || 'A1');
   const [fullscreen, setFullscreen] = useState(false);
   const [showZones, setShowZones] = useState(true);
+  const [hiddenZoneIds, setHiddenZoneIds] = useState<Set<string>>(() => new Set());
   const [showUnitBadges, setShowUnitBadges] = useState(true);
-  const [leftPopover, setLeftPopover] = useState<'none' | 'spaces' | 'doors' | 'zones'>('none');
+  const [hiddenUnits, setHiddenUnits] = useState<Set<string>>(() => new Set());
+  const [leftPopover, setLeftPopover] = useState<
+    'none' | 'units' | 'spaces' | 'doors' | 'zones_filter' | 'zones'
+  >('none');
   const [labelVis, setLabelVis] = useState<SpaceVisibilityState>({
     bath: true,
     kitchen: true,
@@ -168,7 +195,57 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     balcony: true,
     public: true,
   });
+  // Memory refs for left-rail 4 buttons (short-tap restores previous partial selection)
+  const lastHiddenUnitsRef = useRef<Set<string> | null>(null);
+  const lastLabelVisRef = useRef<SpaceVisibilityState | null>(null);
+  const lastHiddenRowKeysRef = useRef<Set<string> | null>(null);
+  const lastHiddenZoneIdsRef = useRef<Set<string> | null>(null);
   const leftRailRef = useRef<HTMLDivElement | null>(null);
+  const [pressingLeftBtn, setPressingLeftBtn] = useState<
+    'units' | 'spaces' | 'doors' | 'zones_filter' | null
+  >(null);
+  const leftBtnPressRef = useRef<{
+    key: 'units' | 'spaces' | 'doors' | 'zones_filter' | null;
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    startTime: number;
+    feedbackTimer: number | null;
+    triggerTimer: number | null;
+    longTriggered: boolean;
+    lastElapsed: number;
+  }>({
+    key: null,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    startTime: 0,
+    feedbackTimer: null,
+    triggerTimer: null,
+    longTriggered: false,
+    lastElapsed: 0,
+  });
+  const stampTapRef = useRef<{
+    markerId: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startTime: number;
+    maxTouches: number;
+  } | null>(null);
+  type StampUndoEntry =
+    | { kind: 'single' }
+    | {
+        kind: 'project';
+        code: string;
+        snapshot: {
+          schedule_dict: Record<string, ScheduleEntry>;
+          standard_floor: FloorPlanData;
+          non_standard_floors: FloorPlanData[];
+        };
+      };
+  const [stampUndoStack, setStampUndoStack] = useState<StampUndoEntry[]>([]);
+  const [bathBreakdownOpen, setBathBreakdownOpen] = useState(false);
 
   // Manual Add-Marker Modal State
   const [addMarkerDraft, setAddMarkerDraft] = useState<{
@@ -369,8 +446,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setRectDraft(null);
     setSelectedZoneId(null);
     setHiddenRowKeys(new Set());
+    setHiddenUnits(new Set());
+    setHiddenZoneIds(new Set());
     setUndoStack([]);
     setRedoStack([]);
+    setStampUndoStack([]);
   }, [floor.id, bounds.minX, bounds.maxX, bounds.minY, bounds.maxY]);
 
   const toggleRowVisibility = (rowKey: string) => {
@@ -693,6 +773,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       moved: false,
     };
     resetTapGuard();
+    stampTapRef.current = null;
     setRectDraft(null);
     clearBrowserSelection();
   }, []);
@@ -790,6 +871,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         e.touches.length
       );
       tapGuardRef.current.activePointerId = null;
+      stampTapRef.current = null;
       setRectDraft(null);
     }
   };
@@ -818,6 +900,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         pointersRef.current.size
       );
       tapGuardRef.current.activePointerId = null;
+      stampTapRef.current = null;
 
       const pts = Array.from(pointersRef.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -1047,23 +1130,32 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const curMinX = paddedBounds.minX + (vbWidth - curW) / 2 - pan.x;
   const curMinY = paddedBounds.minY + (vbHeight - curH) / 2 - pan.y;
 
-  // Convert a world CAD coordinate to live viewport pixel coordinates for AnchoredSpeechBubble
-  const worldToClient = (wx: number, wy: number): { x: number; y: number } | null => {
+  // Convert an SVG-space coordinate (already y-flipped) to live viewport pixel coordinates
+  const svgPointToClient = (svgX: number, svgY: number): { x: number; y: number } | null => {
     const svg = svgRef.current;
     if (!svg) return null;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const svgY = toSvgY(wy);
     const scale = Math.min(rect.width / curW, rect.height / curH);
     const renderedW = curW * scale;
     const renderedH = curH * scale;
     const offsetX = (rect.width - renderedW) / 2;
     const offsetY = (rect.height - renderedH) / 2;
     return {
-      x: rect.left + offsetX + (wx - curMinX) * scale,
+      x: rect.left + offsetX + (svgX - curMinX) * scale,
       y: rect.top + offsetY + (svgY - curMinY) * scale,
     };
   };
+
+  // Convert a world CAD coordinate to live viewport pixel coordinates for AnchoredSpeechBubble
+  const worldToClient = (wx: number, wy: number): { x: number; y: number } | null => {
+    return svgPointToClient(wx, toSvgY(wy));
+  };
+
+  // Zoom-adaptive label scale (shrinks naturally on zoom-out, crisp moderate size on zoom-in)
+  const labelScale = computeAdaptiveLabelScale(unitScale, zoom);
+  // Quantized zoom bucket for deterministic, zero-jitter 2-tier collision avoidance
+  const collisionZoomBucket = getCollisionZoomBucket(zoom);
 
   // Gently pan the 2D canvas so a target world point sits comfortably in view (targetRelY=0.34 leaves room below for speech bubble)
   const panToWorldPoint = (wx: number, wy: number, targetRelY = 0.34) => {
@@ -1444,7 +1536,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setMarkerEditScope(preferredScope ?? 'code');
   };
 
-  // Anti-accidental 450ms long-press (or desktop double-click) for 2D SVG markers
+  // Anti-accidental 450ms long-press (or desktop double-click) for 2D SVG markers (paused during Stamp Mode)
   const {
     pressingKey: pressingMarkerId,
     bindLongPress: bindMarkerLongPress,
@@ -1453,8 +1545,395 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     (m) => {
       openMarkerSpeechBubble(m, undefined, false);
     },
-    { enabled: toolMode === 'browse' }
+    { enabled: toolMode === 'browse' && !stampCategory }
   );
+
+  // =========================================================================
+  // LEFT RAIL 4-BUTTON INTERACTION (Short-Tap Toggle with Memory / 450ms Long-Press or Right-Click Menu)
+  // =========================================================================
+  const cancelLeftBtnPress = useCallback(() => {
+    const s = leftBtnPressRef.current;
+    if (s.feedbackTimer !== null) {
+      window.clearTimeout(s.feedbackTimer);
+      s.feedbackTimer = null;
+    }
+    if (s.triggerTimer !== null) {
+      window.clearTimeout(s.triggerTimer);
+      s.triggerTimer = null;
+    }
+    s.pointerId = null;
+    s.key = null;
+    setPressingLeftBtn(null);
+  }, []);
+
+  useEffect(() => {
+    const onWinEnd = () => cancelLeftBtnPress();
+    window.addEventListener('pointerup', onWinEnd, { passive: true });
+    window.addEventListener('pointercancel', onWinEnd, { passive: true });
+    window.addEventListener('blur', onWinEnd);
+    return () => {
+      window.removeEventListener('pointerup', onWinEnd);
+      window.removeEventListener('pointercancel', onWinEnd);
+      window.removeEventListener('blur', onWinEnd);
+      cancelLeftBtnPress();
+    };
+  }, [cancelLeftBtnPress]);
+
+  const bindLeftLayerButton = (
+    key: 'units' | 'spaces' | 'doors' | 'zones_filter',
+    onShortTap: () => void,
+    onOpenMenu: () => void
+  ) => ({
+    onPointerDown: (e: React.PointerEvent) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      clearBrowserSelection();
+      cancelLeftBtnPress();
+      const s = leftBtnPressRef.current;
+      s.key = key;
+      s.pointerId = e.pointerId;
+      s.startX = e.clientX;
+      s.startY = e.clientY;
+      s.startTime = performance.now();
+      s.longTriggered = false;
+      s.lastElapsed = 0;
+
+      s.feedbackTimer = window.setTimeout(() => {
+        if (leftBtnPressRef.current.pointerId === e.pointerId) {
+          setPressingLeftBtn(key);
+        }
+      }, 150);
+
+      s.triggerTimer = window.setTimeout(() => {
+        if (leftBtnPressRef.current.pointerId === e.pointerId) {
+          leftBtnPressRef.current.longTriggered = true;
+          clearBrowserSelection();
+          cancelLeftBtnPress();
+          try {
+            if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+              navigator.vibrate(30);
+            }
+          } catch {
+            // ignore unsupported vibration API
+          }
+          onOpenMenu();
+        }
+      }, 450);
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      const s = leftBtnPressRef.current;
+      if (s.pointerId !== e.pointerId) return;
+      if (Math.hypot(e.clientX - s.startX, e.clientY - s.startY) >= 8) {
+        cancelLeftBtnPress();
+      }
+    },
+    onPointerUp: (e: React.PointerEvent) => {
+      const s = leftBtnPressRef.current;
+      if (s.pointerId === e.pointerId) {
+        s.lastElapsed = performance.now() - s.startTime;
+        cancelLeftBtnPress();
+      }
+    },
+    onPointerCancel: () => {
+      cancelLeftBtnPress();
+    },
+    onContextMenu: (e: React.MouseEvent) => {
+      e.preventDefault();
+      clearBrowserSelection();
+      // On desktop mouse right-click, open the individual filter popover directly
+      if (!leftBtnPressRef.current.longTriggered) {
+        cancelLeftBtnPress();
+        onOpenMenu();
+      }
+    },
+    onClick: (e: React.MouseEvent) => {
+      e.stopPropagation();
+      const s = leftBtnPressRef.current;
+      if (s.longTriggered) {
+        s.longTriggered = false;
+        return;
+      }
+      // Accept short taps (< 350ms) and keyboard/programmatic clicks (lastElapsed === 0)
+      if (s.lastElapsed === 0 || s.lastElapsed < 350) {
+        onShortTap();
+      }
+      s.lastElapsed = 0;
+    },
+  });
+
+  // Short-tap toggle-all with selection memory for each of the 4 left-rail layer buttons
+  const visibleUnitBadgeCount = useMemo(
+    () =>
+      showUnitBadges
+        ? computedUnitBadges.filter((ub) => !hiddenUnits.has(ub.unit)).length
+        : 0,
+    [showUnitBadges, computedUnitBadges, hiddenUnits]
+  );
+
+  const visibleZonesCount = useMemo(
+    () => (showZones ? floor.zones.filter((z) => !hiddenZoneIds.has(z.id)).length : 0),
+    [showZones, floor.zones, hiddenZoneIds]
+  );
+
+  const handleShortTapUnits = () => {
+    setLeftPopover('none');
+    if (showUnitBadges && visibleUnitBadgeCount > 0) {
+      lastHiddenUnitsRef.current = new Set(hiddenUnits);
+      setShowUnitBadges(false);
+    } else {
+      const mem = lastHiddenUnitsRef.current;
+      if (mem && computedUnitBadges.some((ub) => !mem.has(ub.unit))) {
+        setHiddenUnits(new Set(mem));
+      } else {
+        setHiddenUnits(new Set());
+      }
+      setShowUnitBadges(true);
+    }
+  };
+
+  const handleShortTapSpaces = () => {
+    setLeftPopover('none');
+    if (activeLabelVisCount > 0) {
+      lastLabelVisRef.current = { ...labelVis };
+      setLabelVis({
+        bath: false,
+        kitchen: false,
+        living: false,
+        bedroom: false,
+        balcony: false,
+        public: false,
+      });
+      setHighlightBaths(false);
+    } else {
+      const mem = lastLabelVisRef.current;
+      const memHasAny = mem && Object.values(mem).some(Boolean);
+      setLabelVis(
+        memHasAny
+          ? { ...mem! }
+          : {
+              bath: true,
+              kitchen: true,
+              living: true,
+              bedroom: true,
+              balcony: true,
+              public: true,
+            }
+      );
+    }
+  };
+
+  const handleShortTapDoors = () => {
+    setLeftPopover('none');
+    if (visibleFloorDoorCount > 0) {
+      lastHiddenRowKeysRef.current = new Set(hiddenRowKeys);
+      setHiddenRowKeys(new Set(allFloorRowKeys));
+    } else {
+      const mem = lastHiddenRowKeysRef.current;
+      if (mem && allFloorRowKeys.some((k) => !mem.has(k))) {
+        setHiddenRowKeys(new Set(mem));
+      } else {
+        setHiddenRowKeys(new Set());
+      }
+    }
+  };
+
+  const handleShortTapZones = () => {
+    setLeftPopover('none');
+    if (showZones && (visibleZonesCount > 0 || floor.zones.length === 0)) {
+      lastHiddenZoneIdsRef.current = new Set(hiddenZoneIds);
+      setShowZones(false);
+    } else {
+      const mem = lastHiddenZoneIdsRef.current;
+      if (mem && floor.zones.some((z) => !mem.has(z.id))) {
+        setHiddenZoneIds(new Set(mem));
+      } else {
+        setHiddenZoneIds(new Set());
+      }
+      setShowZones(true);
+    }
+  };
+
+  // =========================================================================
+  // STAMP MODE HANDLER & UNDO (Single-Marker or Project-Wide Apply-All)
+  // =========================================================================
+  const handleStampMarker = (marker: FloorMarker) => {
+    if (!stampCategory) return;
+    const displayCode = normalizeCode(marker.code) || marker.code;
+    const shortLbl = getCategoryShortLabel(stampCategory);
+    const dictEntry = findScheduleEntry(scheduleDict, marker.code)?.entry;
+
+    if (stampScope === 'code' && onUpdateScheduleEntry) {
+      // Save full-project snapshot for Stamp Mode Undo
+      if (allFloors && allFloors.length > 0 && onRestoreStampSnapshot) {
+        const stdFl = allFloors.find((f) => f.is_standard) || floor;
+        const nonStdFls = allFloors.filter((f) => !f.is_standard);
+        setStampUndoStack((prev) => [
+          ...prev.slice(-19),
+          {
+            kind: 'project',
+            code: displayCode,
+            snapshot: {
+              schedule_dict: structuredClone(scheduleDict),
+              standard_floor: structuredClone(stdFl),
+              non_standard_floors: structuredClone(nonStdFls),
+            },
+          },
+        ]);
+      }
+
+      const wet = dictEntry ? isScheduleEntryWetZone(dictEntry) : false;
+      const nextAllocs = buildDefaultAllocationsForCategory(stampCategory, billingItems, {
+        isWetZone: wet,
+        codePrefix: `alloc_${displayCode}`,
+      });
+      const floorsScope = allFloors && allFloors.length > 0 ? allFloors : [floor];
+      const totalCnt = countCodeOccurrencesAcrossFloors(
+        floorsScope,
+        spaceBases.standard_floors,
+        marker.code
+      ).displayTotal;
+
+      onUpdateScheduleEntry(marker.code, {
+        category: stampCategory,
+        quoteAllocations: nextAllocs,
+      });
+      onNotify?.(
+        'success',
+        `✓ 全案 ${totalCnt} 處 ${displayCode} 已改為【${shortLbl}】`
+      );
+    } else {
+      const wet = isMarkerInWetSpace(marker, floor);
+      const nextAllocs = buildDefaultAllocationsForCategory(stampCategory, billingItems, {
+        isWetZone: wet,
+        codePrefix: `m_${marker.id}`,
+      });
+      commitFloorChange((prev) => ({
+        ...prev,
+        markers: prev.markers.map((m) =>
+          m.id === marker.id
+            ? {
+                ...m,
+                override_category: stampCategory,
+                override_quote_allocations: nextAllocs,
+                raw_category: undefined,
+              }
+            : m
+        ),
+      }));
+      setStampUndoStack((prev) => [...prev.slice(-19), { kind: 'single' }]);
+      onNotify?.('success', `✓ ${displayCode} 已改為【${shortLbl}】`);
+    }
+  };
+
+  const handleStampUndo = () => {
+    if (stampUndoStack.length === 0) {
+      if (undoStack.length > 0) handleUndo();
+      return;
+    }
+    const last = stampUndoStack[stampUndoStack.length - 1];
+    setStampUndoStack((prev) => prev.slice(0, -1));
+    if (last.kind === 'project' && onRestoreStampSnapshot) {
+      onRestoreStampSnapshot(last.snapshot);
+      onNotify?.('info', `↩️ 已復原全案 ${last.code} 蓋章修改`);
+    } else if (undoStack.length > 0) {
+      handleUndo();
+      onNotify?.('info', '↩️ 已復原上一筆蓋章修改');
+    }
+  };
+
+  // =========================================================================
+  // 2-TIER COLLISION AVOIDANCE LAYOUT (Zero-jitter, pure world-space, quantized zoom >= 1.4)
+  // =========================================================================
+  const layeredLayout = useMemo(() => {
+    const layoutScale = computeAdaptiveLabelScale(
+      unitScale,
+      collisionZoomBucket > 0 ? collisionZoomBucket : 1
+    );
+    const primaryNodes: PrimaryMarkerNode[] = [];
+    for (const m of floor.markers) {
+      const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+      const normCode = normalizeCode(m.code) || m.code;
+      const rk = `${spec.category}__${normCode}`;
+      if (hiddenRowKeys.has(rk)) continue;
+      const baseR = (displayMode === 'category' ? 12.2 : 10.8) * layoutScale;
+      primaryNodes.push({
+        id: m.id,
+        x: m.x,
+        y: yUp ? paddedBounds.maxY - (m.y - paddedBounds.minY) : m.y,
+        radius: baseR,
+      });
+    }
+
+    const secondaryNodes: SecondaryBoxNode[] = [];
+
+    // Space labels
+    (floor.spaces || []).forEach((sp, idx) => {
+      const spaceCat = classifySpaceLabel(sp.name);
+      if (spaceCat === 'bath' && floor.bathrooms.length > 0) return;
+      if (!labelVis[spaceCat]) return;
+      const displayName = spaceCat === 'bath' ? '浴廁' : sp.name;
+      const charLen = Math.max(2, Array.from(displayName).length);
+      const pillH = 19 * layoutScale;
+      const pillW = Math.max(30, charLen * 11 + 12) * layoutScale;
+      secondaryNodes.push({
+        id: `sp_${idx}`,
+        x: sp.x,
+        y: yUp ? paddedBounds.maxY - (sp.y - paddedBounds.minY) : sp.y,
+        halfW: pillW / 2,
+        halfH: pillH / 2,
+      });
+    });
+
+    // Bathroom markers
+    if (labelVis.bath) {
+      for (const b of floor.bathrooms) {
+        if (b.deleted && !showDeletedBaths && !highlightBaths) continue;
+        const r = 14 * layoutScale;
+        secondaryNodes.push({
+          id: `bath_${b.id}`,
+          x: b.x,
+          y: yUp ? paddedBounds.maxY - (b.y - paddedBounds.minY) : b.y,
+          halfW: r * 1.15,
+          halfH: r * 0.95,
+        });
+      }
+    }
+
+    // Triangle unit badges
+    if (showUnitBadges) {
+      computedUnitBadges.forEach((ub, idx) => {
+        if (hiddenUnits.has(ub.unit)) return;
+        const triH = 34 * layoutScale;
+        const halfBase = 23 * layoutScale;
+        secondaryNodes.push({
+          id: `ub_${ub.unit}_${idx}`,
+          x: ub.x,
+          y: yUp ? paddedBounds.maxY - (ub.y - paddedBounds.minY) : ub.y,
+          halfW: halfBase * 0.9,
+          halfH: triH * 0.52,
+        });
+      });
+    }
+
+    return computeLayeredLabelLayout(collisionZoomBucket, primaryNodes, secondaryNodes);
+  }, [
+    collisionZoomBucket,
+    unitScale,
+    floor.markers,
+    floor.spaces,
+    floor.bathrooms,
+    scheduleDict,
+    hiddenRowKeys,
+    displayMode,
+    labelVis,
+    showDeletedBaths,
+    highlightBaths,
+    showUnitBadges,
+    computedUnitBadges,
+    hiddenUnits,
+    yUp,
+    paddedBounds.minY,
+    paddedBounds.maxY,
+  ]);
 
   const closeMarkerSpeechBubble = useCallback(() => {
     setSelectedMarkerId(null);
@@ -1686,288 +2165,120 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     <div
       className={
         fullscreen
-          ? 'fixed inset-0 z-40 bg-slate-950 flex flex-col p-2.5 sm:p-4 overflow-hidden'
+          ? 'fixed inset-0 z-40 bg-slate-950 flex flex-col p-2 sm:p-3 overflow-hidden gap-2'
           : 'space-y-3 pb-6'
       }
     >
-      {/* Optional Non-Standard Modal Header */}
-      {onCloseModal && (
-        <div className="flex items-center justify-between bg-slate-900 border border-slate-800 rounded-2xl px-4 py-3">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded-md bg-sky-500/20 text-sky-300 text-xs font-bold">
-              {headerBadge || '樓層 2D 微調'}
+      {/* MINIMAL TOP HEADER BAR (Standard / Non-Standard / Fullscreen — ONLY Floor Title, Plan Name, Floor Multiplier, & Code/Category Mode Toggle) */}
+      <div className="rounded-2xl bg-slate-900/95 border border-slate-800 px-3 py-2 sm:px-3.5 sm:py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        {/* Left: Floor Title + Plan Name */}
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          {floor.is_standard ? (
+            <h2 className="text-sm sm:text-base font-extrabold text-white tracking-tight shrink-0">
+              標準層
+            </h2>
+          ) : (
+            <span className="px-2 py-0.5 rounded-md bg-sky-500/20 text-sky-300 text-xs font-extrabold shrink-0">
+              {headerBadge || '非標準層'}
             </span>
-            <h3 className="text-sm font-bold text-white">{floor.name}</h3>
-          </div>
-          <button
-            onClick={onCloseModal}
-            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
-
-      {/* Standard Floor Sanity Bar */}
-      {!fullscreen && (
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              {floor.is_standard && (
-                <div className="flex items-center gap-2">
-                  <h2 className="text-base font-extrabold text-white tracking-tight">標準層</h2>
-                  <span className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-semibold text-sky-300">
-                    {floor.name}
-                  </span>
-                </div>
-              )}
-              {/* Clickable Parity Verification Light -> One-click enables Bath Highlight Mode */}
-              <button
-                type="button"
-                onClick={() => {
-                  setToolMode('browse');
-                  setHighlightBaths((prev) => {
-                    const next = !prev;
-                    if (next) {
-                      setLabelVis((lv) => ({ ...lv, bath: true }));
-                    }
-                    return next;
-                  });
-                }}
-                title="點擊一鍵在 2D 平面圖高亮所有偵測浴廁座標"
-                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition active:scale-[0.99] ${
-                  highlightBaths
-                    ? 'bg-amber-400 text-slate-950 border-amber-200 shadow-lg shadow-amber-950/40'
-                    : bathParityMatch
-                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
-                      : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/45 text-amber-300'
-                }`}
-              >
-                {bathParityMatch ? (
-                  <CheckCircle2
-                    className={`w-4 h-4 shrink-0 ${
-                      highlightBaths ? 'text-slate-950' : 'text-emerald-400'
-                    }`}
-                  />
-                ) : (
-                  <AlertTriangle
-                    className={`w-4 h-4 shrink-0 ${
-                      highlightBaths ? 'text-slate-950' : 'text-amber-400'
-                    }`}
-                  />
-                )}
-                <span>
-                  浴廁 {activeBathsCount} 間 vs. 廁所木門 {activeToiletDoorsCount} 樘
-                </span>
-                <span className="text-[11px] opacity-90">
-                  {bathParityMatch
-                    ? '核對一致'
-                    : `差 ${Math.abs(activeBathsCount - activeToiletDoorsCount)}`}
-                </span>
-                {hasManualBathOverride && (
-                  <span
-                    className={`text-[10px] px-1.5 py-0.5 rounded font-extrabold ${
-                      highlightBaths
-                        ? 'bg-slate-950/20 text-slate-950'
-                        : 'bg-sky-500/20 text-sky-300'
-                    }`}
-                  >
-                    已手動調整
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setBathAdjustOpen((v) => !v)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition ${
-                  bathAdjustOpen
-                    ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                    : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-300'
-                }`}
-              >
-                <Pencil className="w-3.5 h-3.5 text-amber-400" />
-                調整浴廁數
-              </button>
-            </div>
-
-            {/* Standard Floor Count Stepper */}
-            {floor.is_standard && onChangeStdFloors && (
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-400">標準層數</span>
-                <div className="flex items-center rounded-xl bg-slate-950 border border-slate-700 overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => onChangeStdFloors(Math.max(1, floor.multiplier - 1))}
-                    className="w-8 h-8 flex items-center justify-center text-slate-200 hover:bg-slate-800 active:bg-slate-700"
-                    aria-label="減少標準層數"
-                  >
-                    <Minus className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="px-2.5 font-mono text-sm font-extrabold text-sky-300">
-                    {floor.multiplier} 層
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onChangeStdFloors(floor.multiplier + 1)}
-                    className="w-8 h-8 flex items-center justify-center text-slate-200 hover:bg-slate-800 active:bg-slate-700"
-                    aria-label="增加標準層數"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Expandable Manual Bath Count & Per-Unit Adjuster Panel */}
-          {bathAdjustOpen && (
-            <div className="rounded-xl bg-slate-950/90 border border-amber-500/35 p-3 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-bold text-amber-300">
-                  ✏️ 指定本層實際浴廁數（即時連動總浴廁基數與請款報價台）
-                </div>
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={handleAlignBathsToToiletDoors}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs transition"
-                  >
-                    ⚡ 以廁所木門數為準一鍵對齊（設為 {activeToiletDoorsCount} 間）
-                  </button>
-                  {(hasManualBathOverride || deletedBathsCount > 0) && (
-                    <button
-                      type="button"
-                      onClick={handleResetBathOverrides}
-                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      還原自動偵測
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-800">
-                <div className="flex items-center gap-2 text-xs text-slate-300">
-                  <span>本層實際浴廁總數</span>
-                  <div className="flex items-center rounded-xl bg-slate-900 border border-slate-700 overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => handleSetFloorBathTotalOverride(Math.max(0, activeBathsCount - 1))}
-                      className="w-8 h-8 flex items-center justify-center text-slate-200 hover:bg-slate-800"
-                      aria-label="減少本層實際浴廁總數"
-                    >
-                      <Minus className="w-3.5 h-3.5" />
-                    </button>
-                    <span className="px-3 font-mono text-sm font-extrabold text-amber-300">
-                      {activeBathsCount} 間
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleSetFloorBathTotalOverride(activeBathsCount + 1)}
-                      className="w-8 h-8 flex items-center justify-center text-slate-200 hover:bg-slate-800"
-                      aria-label="增加本層實際浴廁總數"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <span className="text-[11px] text-slate-500">
-                    （圖面有效標記：{detectedActiveBathsRaw} 間）
-                  </span>
-                </div>
-              </div>
-
-              {/* Per-Unit Bath Count Micro-Steppers */}
-              {Object.keys(floorBathStats.unitBathDistribution).length > 0 && (
-                <div className="space-y-1.5 pt-2 border-t border-slate-800">
-                  <div className="text-[11px] text-slate-400">各戶浴廁數微調：</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {Object.entries(floorBathStats.unitBathDistribution)
-                      .sort(([a], [b]) => a.localeCompare(b, 'zh-Hant', { numeric: true }))
-                      .map(([u, cnt]) => (
-                        <div
-                          key={u}
-                          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-xl bg-slate-900 border border-slate-800 text-xs"
-                        >
-                          <span
-                            className="w-2 h-2 rounded-full"
-                            style={{ backgroundColor: getUnitColor(u) }}
-                          />
-                          <span className="font-mono font-bold text-slate-200">{u}</span>
-                          <button
-                            type="button"
-                            onClick={() => handleSetUnitBathOverride(u, Math.max(0, cnt - 1))}
-                            className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center"
-                            aria-label={`減少 ${u} 浴廁數`}
-                          >
-                            -
-                          </button>
-                          <span className="font-mono font-bold text-cyan-300 min-w-[16px] text-center">
-                            {cnt}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleSetUnitBathOverride(u, cnt + 1)}
-                            className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center"
-                            aria-label={`增加 ${u} 浴廁數`}
-                          >
-                            +
-                          </button>
-                        </div>
-                      ))}
-                  </div>
-                </div>
-              )}
-            </div>
           )}
+          <span className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-semibold text-sky-300 truncate max-w-[160px] sm:max-w-[260px]">
+            {floor.name}
+          </span>
 
-          {/* Per-unit bathroom distribution pills */}
-          {floor.is_standard && (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-              <span className="text-[11px] text-slate-500 shrink-0 mr-1">各戶浴廁：</span>
-              {Object.entries(spaceBases.unit_bath_distribution).map(([unit, cnt]) => (
-                <span
-                  key={unit}
-                  className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px]"
-                >
-                  <span
-                    className="w-2 h-2 rounded-full"
-                    style={{ backgroundColor: getUnitColor(unit) }}
-                  />
-                  <span className="font-mono font-bold text-slate-200">{unit}</span>
-                  <span className="text-cyan-300 font-semibold">{cnt}浴</span>
-                </span>
-              ))}
-              {deletedBathsCount > 0 && (
+          {/* Floor Multiplier Stepper (Standard Floor Count / Non-Standard Multiplier) */}
+          {onChangeStdFloors && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-[11px] text-slate-400 hidden sm:inline">
+                {floor.is_standard ? '標準層數' : '樓層數'}
+              </span>
+              <div className="flex items-center rounded-xl bg-slate-950 border border-slate-700 overflow-hidden">
                 <button
                   type="button"
-                  onClick={() => setShowDeletedBaths((v) => !v)}
-                  className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-[11px] text-rose-300 font-semibold"
+                  onClick={() => onChangeStdFloors(Math.max(1, floor.multiplier - 1))}
+                  className="w-7 h-7 flex items-center justify-center text-slate-200 hover:bg-slate-800 active:bg-slate-700"
+                  aria-label={floor.is_standard ? '減少標準層數' : '減少樓層乘數'}
                 >
-                  {showDeletedBaths ? '隱藏已刪浴廁' : `顯示已刪 (${deletedBathsCount})`}
+                  <Minus className="w-3 h-3" />
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setUnitMgrFeedback(null);
-                  setUnitManagerOpen(true);
-                }}
-                className="shrink-0 ml-auto inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
-              >
-                <Settings2 className="w-3 h-3" />
-                管理戶別
-                {removableEmptyUnits.length > 0 && (
-                  <span className="px-1 rounded bg-amber-500/20 text-amber-300 text-[10px]">
-                    可清{removableEmptyUnits.length}
-                  </span>
-                )}
-              </button>
+                <span className="px-2 font-mono text-xs font-extrabold text-sky-300 whitespace-nowrap">
+                  {floor.multiplier} 層
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onChangeStdFloors(floor.multiplier + 1)}
+                  className="w-7 h-7 flex items-center justify-center text-slate-200 hover:bg-slate-800 active:bg-slate-700"
+                  aria-label={floor.is_standard ? '增加標準層數' : '增加樓層乘數'}
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+              </div>
             </div>
           )}
         </div>
-      )}
+
+        {/* Right: Segmented [ 🔢 編號模式 | 🏷️ 分類模式 ] Toggle + Optional Close/Exit */}
+        <div className="flex items-center gap-1.5 ml-auto shrink-0">
+          <div
+            role="group"
+            aria-label="圖面顯示模式切換"
+            className="inline-flex items-center rounded-xl bg-slate-950 border border-slate-700/90 p-0.5"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setDisplayMode('code');
+                setStampCategory(null);
+              }}
+              aria-pressed={displayMode === 'code'}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition whitespace-nowrap ${
+                displayMode === 'code'
+                  ? 'bg-sky-500 text-slate-950 shadow'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              🔢 編號模式
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDisplayMode('category');
+              }}
+              aria-pressed={displayMode === 'category'}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition whitespace-nowrap ${
+                displayMode === 'category'
+                  ? 'bg-emerald-400 text-slate-950 shadow'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              🏷️ 分類模式
+            </button>
+          </div>
+
+          {fullscreen && (
+            <button
+              type="button"
+              onClick={() => setFullscreen(false)}
+              aria-label="退出全螢幕"
+              className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+              title="退出全螢幕"
+            >
+              <Minimize2 className="w-4 h-4" />
+            </button>
+          )}
+
+          {onCloseModal && !fullscreen && (
+            <button
+              type="button"
+              onClick={onCloseModal}
+              aria-label="關閉樓層視窗"
+              className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
 
       {/* Main Container: Full-width 2D Map on Top + Full-width Matrix/Cards Panel Below */}
       <div className={fullscreen ? 'flex-1 flex flex-col min-h-0 gap-2' : 'space-y-3.5'}>
@@ -2137,9 +2448,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 }}
               />
 
-              {/* Existing Unit Zone Shapes (Clickable in Browse mode with generous hit area) */}
+              {/* Existing Unit Zone Shapes (Respecting individual hiddenZoneIds & showZones) */}
               {showZones &&
                 floor.zones.map((z) => {
+                  if (hiddenZoneIds.has(z.id)) return null;
                   const col = getUnitColor(z.unit);
                   const isSel = selectedZoneId === z.id;
                   const ptsStr = z.points.map((p) => `${p.x},${toSvgY(p.y)}`).join(' ');
@@ -2147,13 +2459,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     <g
                       key={z.id}
                       onClick={(ev) => {
-                        if (toolMode !== 'browse' || gestureRef.current.moved) return;
+                        if (toolMode !== 'browse' || stampCategory || gestureRef.current.moved) return;
                         ev.stopPropagation();
                         setSelectedMarkerId(null);
                         setSelectedBathId(null);
                         setSelectedZoneId((prev) => (prev === z.id ? null : z.id));
                       }}
-                      className={toolMode === 'browse' ? 'cursor-pointer' : 'pointer-events-none'}
+                      className={toolMode === 'browse' && !stampCategory ? 'cursor-pointer' : 'pointer-events-none'}
                     >
                       {/* Wide invisible border stroke for forgiving touch/mouse selection */}
                       <polygon
@@ -2207,21 +2519,77 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 );
               })}
 
-              {/* Unified High-Contrast Blue-Pill Space Labels (Controlled by 🏷️ 空間顯示; skips bath spaces when floor.bathrooms exists to eliminate overlap) */}
+              {/* Subtle Leader Lines for Collision-Avoided Secondary Labels & Markers (zoom >= 1.4) */}
+              {layeredLayout.active && (
+                <g data-layer="leader-lines" className="pointer-events-none">
+                  {Array.from(layeredLayout.secondary.entries()).map(([id, node]) =>
+                    node.shifted ? (
+                      <g key={`ll_s_${id}`}>
+                        <line
+                          x1={node.origX}
+                          y1={node.origY}
+                          x2={node.x}
+                          y2={node.y}
+                          stroke="#93c5fd"
+                          strokeOpacity={0.55}
+                          strokeWidth={1}
+                          strokeDasharray="2 2"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        <circle
+                          cx={node.origX}
+                          cy={node.origY}
+                          r={2.2 * labelScale}
+                          fill="#93c5fd"
+                          fillOpacity={0.78}
+                        />
+                      </g>
+                    ) : null
+                  )}
+                  {Array.from(layeredLayout.markers.entries()).map(([id, node]) =>
+                    node.shifted ? (
+                      <g key={`ll_m_${id}`}>
+                        <line
+                          x1={node.origX}
+                          y1={node.origY}
+                          x2={node.x}
+                          y2={node.y}
+                          stroke="#38bdf8"
+                          strokeOpacity={0.65}
+                          strokeWidth={1}
+                          strokeDasharray="2 2"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        <circle
+                          cx={node.origX}
+                          cy={node.origY}
+                          r={2.4 * labelScale}
+                          fill="#38bdf8"
+                          fillOpacity={0.85}
+                        />
+                      </g>
+                    ) : null
+                  )}
+                </g>
+              )}
+
+              {/* Unified High-Contrast Blue-Pill Space Labels (Zoom-adaptive & Tier 2 collision-avoided) */}
               {(floor.spaces || []).map((sp, idx) => {
                 const spaceCat = classifySpaceLabel(sp.name);
                 if (spaceCat === 'bath' && floor.bathrooms.length > 0) return null;
                 if (!labelVis[spaceCat]) return null;
                 const displayName = spaceCat === 'bath' ? '浴廁' : sp.name;
-                const scaleInv = unitScale / Math.sqrt(zoom);
+                const placed = layeredLayout.secondary.get(`sp_${idx}`);
+                const px = placed ? placed.x : sp.x;
+                const py = placed ? placed.y : toSvgY(sp.y);
                 const charLen = Math.max(2, Array.from(displayName).length);
-                const pillH = 19 * scaleInv;
-                const pillW = Math.max(30, charLen * 11 + 12) * scaleInv;
+                const pillH = 19 * labelScale;
+                const pillW = Math.max(30, charLen * 11 + 12) * labelScale;
                 return (
                   <g
                     key={`sp_${idx}`}
                     data-space-category={spaceCat}
-                    transform={`translate(${sp.x}, ${toSvgY(sp.y)})`}
+                    transform={`translate(${px}, ${py})`}
                     className="pointer-events-none select-none"
                   >
                     <rect
@@ -2229,19 +2597,19 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       y={-pillH / 2}
                       width={pillW}
                       height={pillH}
-                      rx={5.5 * scaleInv}
+                      rx={5.5 * labelScale}
                       fill="#1d4ed8"
                       fillOpacity={0.94}
                       stroke="#93c5fd"
-                      strokeWidth={1.35 * scaleInv}
+                      strokeWidth={1.35 * labelScale}
                       filter="url(#labelShadow)"
                     />
                     <text
-                      y={0.6 * scaleInv}
+                      y={0.6 * labelScale}
                       textAnchor="middle"
                       dominantBaseline="central"
                       fill="#ffffff"
-                      fontSize={9.6 * scaleInv}
+                      fontSize={9.6 * labelScale}
                       fontWeight="800"
                     >
                       {displayName}
@@ -2250,12 +2618,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 );
               })}
 
-              {/* Enlarged Equilateral Triangle Unit Code Badges (▲ A1..B7 / 公設; Controlled by 🔺 戶別顯示) */}
+              {/* Enlarged Equilateral Triangle Unit Code Badges (▲ A1..B7 / 公設; Individual unit filter + Tier 2 collision-avoided) */}
               {showUnitBadges &&
                 computedUnitBadges.map((ub, idx) => {
-                  const scaleInv = unitScale / Math.sqrt(zoom);
-                  const triH = 34 * scaleInv;
-                  const halfBase = 23 * scaleInv;
+                  if (hiddenUnits.has(ub.unit)) return null;
+                  const placed = layeredLayout.secondary.get(`ub_${ub.unit}_${idx}`);
+                  const px = placed ? placed.x : ub.x;
+                  const py = placed ? placed.y : toSvgY(ub.y);
+                  const triH = 34 * labelScale;
+                  const halfBase = 23 * labelScale;
                   const triPts = `0,${-triH * 0.6} ${-halfBase},${triH * 0.4} ${halfBase},${triH * 0.4}`;
                   const fillCol = ub.isPublic ? '#7c3aed' : '#ea580c';
                   const strokeCol = ub.isPublic ? '#ddd6fe' : '#fde68a';
@@ -2264,7 +2635,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     <g
                       key={`ub_${ub.unit}_${idx}`}
                       data-unit-badge={ub.unit}
-                      transform={`translate(${ub.x}, ${toSvgY(ub.y)})`}
+                      transform={`translate(${px}, ${py})`}
                       className="pointer-events-none select-none"
                     >
                       <polygon
@@ -2272,7 +2643,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         fill={fillCol}
                         fillOpacity={0.95}
                         stroke={strokeCol}
-                        strokeWidth={1.8 * scaleInv}
+                        strokeWidth={1.8 * labelScale}
                         strokeLinejoin="round"
                         filter="url(#labelShadow)"
                       />
@@ -2281,7 +2652,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         textAnchor="middle"
                         dominantBaseline="central"
                         fill="#ffffff"
-                        fontSize={(labelLen >= 3 ? 8.8 : 10.5) * scaleInv}
+                        fontSize={(labelLen >= 3 ? 8.8 : 10.5) * labelScale}
                         fontWeight="900"
                       >
                         {ub.unit}
@@ -2339,15 +2710,17 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </g>
               )}
 
-              {/* Bathroom Markers (Controlled by 🏷️ 空間顯示 -> 浴廁; Unified high-contrast blue pill normally, pulsing amber when highlightBaths ON) */}
+              {/* Bathroom Markers (Controlled by 🏷️ 空間顯示 -> 浴廁; Tier 2 collision-avoided + zoom-adaptive) */}
               {labelVis.bath &&
                 floor.bathrooms.map((b) => {
                 if (b.deleted && !showDeletedBaths && !highlightBaths) return null;
                 const effUnit = getEffectiveBathroomUnit(b, floor.zones);
                 const isSelected = selectedBathId === b.id;
                 const isDraftGlow = draftHighlightIds.bathIds.has(b.id);
-                const scaleInv = unitScale / Math.sqrt(zoom);
-                const r = (isSelected || isDraftGlow || highlightBaths ? 16.5 : 14) * scaleInv;
+                const placed = layeredLayout.secondary.get(`bath_${b.id}`);
+                const px = placed ? placed.x : b.x;
+                const py = placed ? placed.y : toSvgY(b.y);
+                const r = (isSelected || isDraftGlow || highlightBaths ? 16.5 : 14) * labelScale;
 
                 const fillCol = b.deleted
                   ? '#475569'
@@ -2374,15 +2747,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     key={b.id}
                     data-bath-label="浴廁"
                     data-bath-id={b.id}
-                    transform={`translate(${b.x}, ${toSvgY(b.y)})`}
+                    transform={`translate(${px}, ${py})`}
                     onClick={(ev) => {
-                      if (toolMode !== 'browse' || gestureRef.current.moved) return;
+                      if (toolMode !== 'browse' || stampCategory || gestureRef.current.moved) return;
                       ev.stopPropagation();
                       setSelectedMarkerId(null);
                       setSelectedZoneId(null);
                       setSelectedBathId(b.id);
                     }}
-                    className={toolMode === 'browse' ? 'cursor-pointer' : 'pointer-events-none'}
+                    className={toolMode === 'browse' && !stampCategory ? 'cursor-pointer' : 'pointer-events-none'}
                     opacity={b.deleted ? 0.42 : 1}
                   >
                     {/* High-visibility amber/orange pulsing halo in Bath Highlight Mode */}
@@ -2393,8 +2766,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           fill="#f97316"
                           fillOpacity={0.22}
                           stroke="#fbbf24"
-                          strokeWidth={2 * scaleInv}
-                          strokeDasharray={`${4 * scaleInv} ${3 * scaleInv}`}
+                          strokeWidth={2 * labelScale}
+                          strokeDasharray={`${4 * labelScale} ${3 * labelScale}`}
                         />
                         <circle
                           r={r * 1.5}
@@ -2410,7 +2783,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         fill="#22d3ee"
                         fillOpacity={0.35}
                         stroke="#67e8f9"
-                        strokeWidth={1.8 * scaleInv}
+                        strokeWidth={1.8 * labelScale}
                       />
                     )}
                     <rect
@@ -2422,15 +2795,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       fill={fillCol}
                       fillOpacity={b.deleted ? 0.55 : 0.96}
                       stroke={strokeCol}
-                      strokeWidth={(isSelected || isDraftGlow || highlightBaths ? 2.6 : 1.45) * scaleInv}
+                      strokeWidth={(isSelected || isDraftGlow || highlightBaths ? 2.6 : 1.45) * labelScale}
                       filter="url(#labelShadow)"
                     />
                     <text
-                      y={0.8 * scaleInv}
+                      y={0.8 * labelScale}
                       textAnchor="middle"
                       dominantBaseline="central"
                       fill={textCol}
-                      fontSize={9.6 * scaleInv}
+                      fontSize={9.6 * labelScale}
                       fontWeight="900"
                       textDecoration={b.deleted ? 'line-through' : undefined}
                     >
@@ -2440,7 +2813,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       y={r * 1.28}
                       textAnchor="middle"
                       fill={highlightBaths && !b.deleted ? '#fde047' : '#93c5fd'}
-                      fontSize={7.8 * scaleInv}
+                      fontSize={7.8 * labelScale}
                       fontWeight="800"
                     >
                       {effUnit}
@@ -2472,7 +2845,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </g>
               )}
 
-              {/* Door & Window Markers (Respecting category & per-code visibility eye toggles) */}
+              {/* Door & Window Markers (Tier 1 highest priority; supports Code Mode, Category Mode & Stamp Mode) */}
               {floor.markers.map((m) => {
                 const spec = getEffectiveMarkerSchedule(m, scheduleDict);
                 const normMarkerCode = normalizeCode(m.code) || m.code;
@@ -2486,10 +2859,25 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 const isCodeHighlighted =
                   Boolean(highlightedCode) && normalizeCode(highlightedCode) === normMarkerCode;
                 const isDraftGlow = draftHighlightIds.markerIds.has(m.id);
-                const scaleInv = unitScale / Math.sqrt(zoom);
-                const r = (isSelected || isPressing || isCodeHighlighted || isDraftGlow ? 13.5 : 10.5) * scaleInv;
+                const placed = layeredLayout.markers.get(m.id);
+                const px = placed ? placed.x : m.x;
+                const py = placed ? placed.y : toSvgY(m.y);
+
+                const isCatMode = displayMode === 'category';
+                const catPalette = getCategorySvgPalette(spec.category, customCategories);
+                const shortCatLabel = getCategoryShortLabel(spec.category);
+                const shortCharLen = Array.from(shortCatLabel).length;
+
+                const baseRadius = isCatMode ? 12.2 : 10.5;
+                const activeRadius = isCatMode ? 14.5 : 13.5;
+                const r =
+                  (isSelected || isPressing || isCodeHighlighted || isDraftGlow
+                    ? activeRadius
+                    : baseRadius) * labelScale;
+
+                const isStamping = Boolean(stampCategory) && toolMode === 'browse';
                 const lpHandlers =
-                  toolMode === 'browse'
+                  toolMode === 'browse' && !isStamping
                     ? bindMarkerLongPress(m.id, m, () => {
                         if (gestureRef.current.moved) return;
                         setHighlightedCode((prev) =>
@@ -2498,11 +2886,80 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       })
                     : {};
 
+                const stampHandlers = isStamping
+                  ? {
+                      onPointerDown: (e: React.PointerEvent) => {
+                        if (e.pointerType === 'mouse' && e.button !== 0) return;
+                        if (pointersRef.current.size >= 1) {
+                          stampTapRef.current = null;
+                          return;
+                        }
+                        stampTapRef.current = {
+                          markerId: m.id,
+                          pointerId: e.pointerId,
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          startTime: performance.now(),
+                          maxTouches: 1,
+                        };
+                      },
+                      onPointerMove: (e: React.PointerEvent) => {
+                        const st = stampTapRef.current;
+                        if (!st || st.pointerId !== e.pointerId) return;
+                        if (
+                          pointersRef.current.size >= 2 ||
+                          Math.hypot(e.clientX - st.startX, e.clientY - st.startY) >= 8
+                        ) {
+                          stampTapRef.current = null;
+                        }
+                      },
+                      onPointerUp: (e: React.PointerEvent) => {
+                        const st = stampTapRef.current;
+                        stampTapRef.current = null;
+                        if (!st || st.markerId !== m.id || st.pointerId !== e.pointerId) return;
+                        const dist = Math.hypot(e.clientX - st.startX, e.clientY - st.startY);
+                        const elapsed = performance.now() - st.startTime;
+                        if (
+                          !gestureRef.current.moved &&
+                          gestureRef.current.type !== 'pinch' &&
+                          st.maxTouches === 1 &&
+                          pointersRef.current.size <= 1 &&
+                          dist < 8 &&
+                          elapsed < 350
+                        ) {
+                          e.stopPropagation();
+                          handleStampMarker(m);
+                        }
+                      },
+                    }
+                  : {};
+
+                const circleFill = m.ignored
+                  ? '#334155'
+                  : isCatMode
+                    ? catPalette.fill
+                    : '#0f172a';
+                const circleStroke = isSelected
+                  ? '#ffffff'
+                  : isDraftGlow
+                    ? '#fde047'
+                    : isCatMode
+                      ? catPalette.stroke
+                      : unitCol;
+                const labelText = isCatMode ? shortCatLabel : m.code;
+                const labelFontSize = isCatMode
+                  ? (shortCharLen <= 1 ? 10.6 : shortCharLen === 2 ? 8.6 : 6.7) * labelScale
+                  : 8.2 * labelScale;
+
                 return (
                   <g
                     key={m.id}
-                    transform={`translate(${m.x}, ${toSvgY(m.y)})`}
+                    data-marker-id={m.id}
+                    data-marker-code={normMarkerCode}
+                    data-marker-category={spec.category}
+                    transform={`translate(${px}, ${py})`}
                     {...lpHandlers}
+                    {...stampHandlers}
                     className={`no-select-touch ${
                       toolMode === 'browse' ? 'cursor-pointer' : 'pointer-events-none'
                     }`}
@@ -2511,31 +2968,47 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     {(isCodeHighlighted || isDraftGlow || isSelected || isPressing) && (
                       <circle
                         r={r * (isSelected ? 2.15 : isPressing ? 1.95 : 1.65)}
-                        fill={isDraftGlow ? '#fde047' : isSelected ? '#38bdf8' : '#38bdf8'}
+                        fill={isDraftGlow ? '#fde047' : '#38bdf8'}
                         fillOpacity={isSelected ? 0.35 : isPressing ? 0.45 : 0.28}
                         stroke={isDraftGlow ? '#fde047' : isSelected ? '#7dd3fc' : '#38bdf8'}
-                        strokeWidth={(isSelected || isPressing ? 2.8 : 1.6) * scaleInv}
+                        strokeWidth={(isSelected || isPressing ? 2.8 : 1.6) * labelScale}
                         className={isSelected || isPressing ? 'marker-target-pulse' : undefined}
                       />
                     )}
                     <circle
                       r={r}
-                      fill={m.ignored ? '#334155' : '#0f172a'}
-                      stroke={isSelected ? '#ffffff' : isDraftGlow ? '#fde047' : unitCol}
-                      strokeWidth={(isSelected || isDraftGlow ? 2.8 : 2.1) * scaleInv}
+                      fill={circleFill}
+                      stroke={circleStroke}
+                      strokeWidth={(isSelected || isDraftGlow ? 2.8 : 2.1) * labelScale}
                     />
                     <text
-                      y={0.5 * scaleInv}
+                      y={0.5 * labelScale}
                       textAnchor="middle"
                       dominantBaseline="central"
-                      fill={m.ignored ? '#94a3b8' : '#f8fafc'}
-                      fontSize={8.2 * scaleInv}
+                      fill={m.ignored ? '#94a3b8' : isCatMode ? catPalette.text : '#f8fafc'}
+                      fontSize={labelFontSize}
                       fontWeight="800"
-                      fontFamily="monospace"
+                      fontFamily={isCatMode ? undefined : 'monospace'}
                       style={{ pointerEvents: 'none', userSelect: 'none' }}
                     >
-                      {m.code}
+                      {labelText}
                     </text>
+                    {/* Subtle alphanumeric code subtitle beneath circle in zoomed Category Mode */}
+                    {isCatMode && zoom >= 1.35 && (
+                      <text
+                        y={r + 5.6 * labelScale}
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fill="#e2e8f0"
+                        fillOpacity={0.9}
+                        fontSize={6.4 * labelScale}
+                        fontWeight="800"
+                        fontFamily="monospace"
+                        style={{ pointerEvents: 'none', userSelect: 'none' }}
+                      >
+                        {normMarkerCode}
+                      </text>
+                    )}
                   </g>
                 );
               })}
@@ -2543,43 +3016,153 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
             {/* ============================================================= */}
             {/* LEFT VERTICAL FLOATING RAIL — Layer & View Controls           */}
+            {/* 4 Layer Buttons: Short-Tap Toggle-All w/ Memory; Long-Press 450ms (or Right-Click) Individual Popover */}
             {/* ============================================================= */}
             <div
               ref={leftRailRef}
+              onContextMenu={(e) => e.preventDefault()}
               aria-label="圖層與檢視工具列"
-              className="absolute left-2 top-3 z-30 flex flex-col items-center gap-1 rounded-2xl bg-slate-950/82 backdrop-blur-md border border-slate-700/75 p-1 shadow-2xl"
+              className="no-select-touch absolute left-2 top-3 z-30 flex flex-col items-center gap-1 rounded-2xl bg-slate-950/82 backdrop-blur-md border border-slate-700/75 p-1 shadow-2xl"
             >
-              {/* 1. 🔺 戶別顯示 */}
-              <button
-                type="button"
-                onClick={() => setShowUnitBadges((v) => !v)}
-                aria-pressed={showUnitBadges}
-                aria-label="戶別顯示"
-                title="切換顯示所有大型三角形戶別碼"
-                className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                  showUnitBadges
-                    ? 'bg-amber-500/25 border-amber-400/70 text-amber-200 shadow'
-                    : 'bg-slate-900/70 border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/80'
-                }`}
-              >
-                <span className="text-sm leading-none">🔺</span>
-                <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">戶別顯示</span>
-              </button>
-
-              {/* 2. 🏷️ 空間顯示 (Floating Multi-Select Popover) */}
+              {/* 1. 🔺 戶別顯示 (Short-tap toggle w/ memory; Long-press / Right-click individual unit menu + 管理戶別清單) */}
               <div className="relative">
                 <button
                   type="button"
-                  onClick={() =>
-                    setLeftPopover((prev) => (prev === 'spaces' ? 'none' : 'spaces'))
-                  }
+                  {...bindLeftLayerButton(
+                    'units',
+                    handleShortTapUnits,
+                    () => setLeftPopover((prev) => (prev === 'units' ? 'none' : 'units'))
+                  )}
+                  aria-pressed={showUnitBadges && visibleUnitBadgeCount > 0}
+                  aria-expanded={leftPopover === 'units'}
+                  aria-label="戶別顯示"
+                  title="單擊全開／全隱藏（記憶上次勾選）；長按或右鍵開啟個別戶別選單"
+                  className={`no-select-touch w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    pressingLeftBtn === 'units'
+                      ? 'long-press-ring bg-amber-500/35 border-amber-300 text-amber-100'
+                      : leftPopover === 'units' || (showUnitBadges && visibleUnitBadgeCount > 0)
+                        ? 'bg-amber-500/25 border-amber-400/70 text-amber-200 shadow'
+                        : 'bg-slate-900/70 border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <span className="text-sm leading-none">🔺</span>
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">戶別顯示</span>
+                  <span className="text-[8.5px] font-mono text-amber-300/90 leading-none">
+                    {visibleUnitBadgeCount}/{computedUnitBadges.length}
+                  </span>
+                </button>
+
+                {leftPopover === 'units' && (
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="absolute left-full ml-1.5 sm:ml-2 top-0 w-[196px] sm:w-60 rounded-2xl bg-slate-900/96 backdrop-blur-md border border-amber-500/50 shadow-2xl p-2.5 sm:p-3 z-40 space-y-2 max-h-[330px] flex flex-col"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800 shrink-0">
+                      <span className="text-xs font-extrabold text-white">🔺 戶別顯示</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHiddenUnits(new Set());
+                            setShowUnitBadges(true);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-[11px] font-bold"
+                        >
+                          全開
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowUnitBadges(false);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-bold"
+                        >
+                          全關
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 overflow-y-auto pr-0.5">
+                      {computedUnitBadges.map((ub) => {
+                        const checked = showUnitBadges && !hiddenUnits.has(ub.unit);
+                        return (
+                          <label
+                            key={ub.unit}
+                            className={`flex items-center gap-1.5 px-2 py-1.5 rounded-xl border cursor-pointer text-xs font-bold transition ${
+                              checked
+                                ? 'bg-amber-500/20 border-amber-400/60 text-amber-100'
+                                : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                const wantOn = e.target.checked;
+                                if (!showUnitBadges && wantOn) {
+                                  const allExceptThis = new Set(
+                                    computedUnitBadges
+                                      .map((x) => x.unit)
+                                      .filter((u) => u !== ub.unit)
+                                  );
+                                  setHiddenUnits(allExceptThis);
+                                  setShowUnitBadges(true);
+                                } else {
+                                  setHiddenUnits((prev) => {
+                                    const next = new Set(prev);
+                                    if (wantOn) next.delete(ub.unit);
+                                    else next.add(ub.unit);
+                                    return next;
+                                  });
+                                }
+                              }}
+                              className="rounded border-slate-600 bg-slate-900 text-amber-400 shrink-0"
+                            />
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: ub.isPublic ? '#7c3aed' : getUnitColor(ub.unit) }}
+                            />
+                            <span className="truncate font-mono">{ub.unit}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLeftPopover('none');
+                        setUnitMgrFeedback(null);
+                        setUnitManagerOpen(true);
+                      }}
+                      className="w-full py-1.5 px-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/45 text-amber-200 text-[11px] font-extrabold flex items-center justify-center gap-1.5 shrink-0 transition"
+                    >
+                      <Settings2 className="w-3.5 h-3.5" />
+                      ⚙️ 管理戶別清單
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* 2. 🏷️ 空間顯示 (Short-tap toggle w/ memory; Long-press / Right-click 6-category menu) */}
+              <div className="relative">
+                <button
+                  type="button"
+                  {...bindLeftLayerButton(
+                    'spaces',
+                    handleShortTapSpaces,
+                    () => setLeftPopover((prev) => (prev === 'spaces' ? 'none' : 'spaces'))
+                  )}
+                  aria-pressed={activeLabelVisCount > 0}
                   aria-expanded={leftPopover === 'spaces'}
                   aria-label="空間顯示設定"
-                  title="自由勾選圖面要顯示的空間標籤"
-                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                    leftPopover === 'spaces' || activeLabelVisCount < totalLabelVisCount
-                      ? 'bg-blue-600/30 border-blue-400/70 text-blue-100 shadow'
-                      : 'bg-slate-900/70 border-transparent text-slate-200 hover:bg-slate-800/80'
+                  title="單擊全開／全隱藏（記憶上次勾選）；長按或右鍵個別勾選空間標籤"
+                  className={`no-select-touch w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    pressingLeftBtn === 'spaces'
+                      ? 'long-press-ring bg-blue-500/35 border-blue-300 text-blue-100'
+                      : leftPopover === 'spaces' || activeLabelVisCount > 0
+                        ? 'bg-blue-600/30 border-blue-400/70 text-blue-100 shadow'
+                        : 'bg-slate-900/70 border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/80'
                   }`}
                 >
                   <Tag className="w-3.5 h-3.5 text-blue-400" />
@@ -2590,7 +3173,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </button>
 
                 {leftPopover === 'spaces' && (
-                  <div className="absolute left-full ml-1.5 sm:ml-2 top-0 w-[188px] sm:w-56 rounded-2xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl p-2.5 sm:p-3 z-40 space-y-2">
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="absolute left-full ml-1.5 sm:ml-2 top-0 w-[188px] sm:w-56 rounded-2xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl p-2.5 sm:p-3 z-40 space-y-2"
+                  >
                     <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
                       <span className="text-xs font-extrabold text-white">🏷️ 空間顯示</span>
                       <div className="flex items-center gap-1">
@@ -2663,23 +3249,28 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 )}
               </div>
 
-              {/* 3. 👁️ 門窗顯示 (New Floating Multi-Select Popover mirroring 空間顯示) */}
+              {/* 3. 👁️ 門窗顯示 (Short-tap toggle w/ memory; Long-press / Right-click 12-category menu) */}
               <div className="relative">
                 <button
                   type="button"
-                  onClick={() =>
-                    setLeftPopover((prev) => (prev === 'doors' ? 'none' : 'doors'))
-                  }
+                  {...bindLeftLayerButton(
+                    'doors',
+                    handleShortTapDoors,
+                    () => setLeftPopover((prev) => (prev === 'doors' ? 'none' : 'doors'))
+                  )}
+                  aria-pressed={visibleFloorDoorCount > 0}
                   aria-expanded={leftPopover === 'doors'}
                   aria-label="門窗顯示設定"
-                  title="自由勾選圖面要顯示或隱藏的門窗分類標點"
-                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                    leftPopover === 'doors' || hiddenRowKeys.size > 0
-                      ? 'bg-sky-500/25 border-sky-400/70 text-sky-100 shadow'
-                      : 'bg-slate-900/70 border-transparent text-slate-200 hover:bg-slate-800/80'
+                  title="單擊全開／全隱藏（記憶上次勾選）；長按或右鍵個別勾選 12 項分類"
+                  className={`no-select-touch w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    pressingLeftBtn === 'doors'
+                      ? 'long-press-ring bg-sky-500/35 border-sky-300 text-sky-100'
+                      : leftPopover === 'doors' || visibleFloorDoorCount > 0
+                        ? 'bg-sky-500/25 border-sky-400/70 text-sky-100 shadow'
+                        : 'bg-slate-900/70 border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/80'
                   }`}
                 >
-                  {hiddenRowKeys.size >= allFloorRowKeys.length && allFloorRowKeys.length > 0 ? (
+                  {visibleFloorDoorCount === 0 && allFloorRowKeys.length > 0 ? (
                     <EyeOff className="w-3.5 h-3.5 text-amber-300" />
                   ) : (
                     <Eye className="w-3.5 h-3.5 text-sky-400" />
@@ -2691,7 +3282,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </button>
 
                 {leftPopover === 'doors' && (
-                  <div className="absolute left-full ml-1.5 sm:ml-2 top-0 w-[188px] sm:w-60 rounded-2xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl p-2.5 sm:p-3 z-40 space-y-2 max-h-[320px] flex flex-col">
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="absolute left-full ml-1.5 sm:ml-2 top-0 w-[196px] sm:w-60 rounded-2xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl p-2.5 sm:p-3 z-40 space-y-2 max-h-[320px] flex flex-col"
+                  >
                     <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800 shrink-0">
                       <span className="text-xs font-extrabold text-white">👁️ 門窗顯示</span>
                       <div className="flex items-center gap-1">
@@ -2756,24 +3350,127 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 )}
               </div>
 
-              {/* 4. 🗂️ 框線 */}
-              <button
-                type="button"
-                onClick={() => setShowZones((v) => !v)}
-                aria-pressed={showZones}
-                aria-label="顯示或隱藏分戶框線"
-                title="切換顯示分戶框線"
-                className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                  showZones
-                    ? 'bg-sky-500/20 border-sky-400/55 text-sky-200'
-                    : 'bg-slate-900/70 border-transparent text-slate-500 hover:text-slate-200 hover:bg-slate-800/80'
-                }`}
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">框線</span>
-              </button>
+              {/* 4. 🗂️ 框線 (Short-tap toggle w/ memory; Long-press / Right-click individual zone visibility menu) */}
+              <div className="relative">
+                <button
+                  type="button"
+                  {...bindLeftLayerButton(
+                    'zones_filter',
+                    handleShortTapZones,
+                    () =>
+                      setLeftPopover((prev) =>
+                        prev === 'zones_filter' ? 'none' : 'zones_filter'
+                      )
+                  )}
+                  aria-pressed={showZones && (visibleZonesCount > 0 || floor.zones.length === 0)}
+                  aria-expanded={leftPopover === 'zones_filter'}
+                  aria-label="顯示或隱藏分戶框線"
+                  title="單擊全開／全隱藏（記憶上次勾選）；長按或右鍵個別勾選已畫框線"
+                  className={`no-select-touch w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    pressingLeftBtn === 'zones_filter'
+                      ? 'long-press-ring bg-sky-500/35 border-sky-300 text-sky-100'
+                      : leftPopover === 'zones_filter' ||
+                          (showZones && (visibleZonesCount > 0 || floor.zones.length === 0))
+                        ? 'bg-sky-500/20 border-sky-400/55 text-sky-200'
+                        : 'bg-slate-900/70 border-transparent text-slate-500 hover:text-slate-200 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">框線</span>
+                  {floor.zones.length > 0 && (
+                    <span className="text-[8.5px] font-mono text-sky-300/90 leading-none">
+                      {visibleZonesCount}/{floor.zones.length}
+                    </span>
+                  )}
+                </button>
 
-              {/* 5. ☰ 已畫框線 (N) */}
+                {leftPopover === 'zones_filter' && (
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="absolute left-full ml-1.5 sm:ml-2 bottom-0 w-[196px] sm:w-60 rounded-2xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl p-2.5 sm:p-3 z-40 space-y-2 max-h-[280px] flex flex-col"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800 shrink-0">
+                      <span className="text-xs font-extrabold text-white">🗂️ 框線顯示</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHiddenZoneIds(new Set());
+                            setShowZones(true);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 text-[11px] font-bold"
+                        >
+                          全開
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowZones(false)}
+                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-bold"
+                        >
+                          全關
+                        </button>
+                      </div>
+                    </div>
+
+                    {floor.zones.length === 0 ? (
+                      <div className="text-[11px] text-slate-500 text-center py-3">
+                        尚未繪製分戶框線
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 overflow-y-auto pr-0.5">
+                        {floor.zones.map((z, idx) => {
+                          const checked = showZones && !hiddenZoneIds.has(z.id);
+                          return (
+                            <label
+                              key={z.id}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border cursor-pointer text-xs font-bold transition ${
+                                checked
+                                  ? 'bg-sky-500/15 border-sky-400/55 text-sky-100'
+                                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    const wantOn = e.target.checked;
+                                    if (!showZones && wantOn) {
+                                      setHiddenZoneIds(
+                                        new Set(
+                                          floor.zones.map((x) => x.id).filter((id) => id !== z.id)
+                                        )
+                                      );
+                                      setShowZones(true);
+                                    } else {
+                                      setHiddenZoneIds((prev) => {
+                                        const next = new Set(prev);
+                                        if (wantOn) next.delete(z.id);
+                                        else next.add(z.id);
+                                        return next;
+                                      });
+                                    }
+                                  }}
+                                  className="rounded border-slate-600 bg-slate-900 text-sky-500 shrink-0"
+                                />
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: getUnitColor(z.unit) }}
+                                />
+                                <span className="truncate">
+                                  #{idx + 1} {z.unit}
+                                </span>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 5. ☰ 已畫框線 (N) — Remains single-click to open zone list */}
               <div className="relative">
                 <button
                   type="button"
@@ -2868,145 +3565,288 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             </div>
 
             {/* ============================================================= */}
-            {/* RIGHT VERTICAL FLOATING RAIL — Operation Modes & Fullscreen   */}
+            {/* RIGHT VERTICAL FLOATING COLUMN — Operation Modes + Category Stamp Palette */}
             {/* ============================================================= */}
-            <div
-              aria-label="操作模式工具列"
-              className="absolute right-2 top-3 z-20 flex flex-col items-center gap-1 rounded-2xl bg-slate-950/82 backdrop-blur-md border border-slate-700/75 p-1 shadow-2xl"
-            >
-              {/* 1. 🖐️ 瀏覽點選 */}
-              <button
-                type="button"
-                onClick={() => {
-                  setToolMode('browse');
-                  setRectDraft(null);
-                  setPolyPoints([]);
-                  setAddMarkerDraft(null);
-                }}
-                aria-pressed={toolMode === 'browse'}
-                aria-label="瀏覽點選"
-                className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                  toolMode === 'browse'
-                    ? 'bg-sky-500 text-slate-950 border-sky-300 shadow'
-                    : 'bg-slate-900/70 border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
-                }`}
+            <div className="absolute right-2 top-3 bottom-3 z-20 flex flex-col items-end gap-1.5 pointer-events-none">
+              <div
+                aria-label="操作模式工具列"
+                className="pointer-events-auto flex flex-col items-center gap-1 rounded-2xl bg-slate-950/82 backdrop-blur-md border border-slate-700/75 p-1 shadow-2xl shrink-0"
               >
-                <Hand className="w-4 h-4" />
-                <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">瀏覽點選</span>
-              </button>
+                {/* 1. 🖐️ 瀏覽點選 (Also exits Stamp Mode) */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode('browse');
+                    setStampCategory(null);
+                    setRectDraft(null);
+                    setPolyPoints([]);
+                    setAddMarkerDraft(null);
+                  }}
+                  aria-pressed={toolMode === 'browse' && !stampCategory}
+                  aria-label="瀏覽點選"
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    toolMode === 'browse' && !stampCategory
+                      ? 'bg-sky-500 text-slate-950 border-sky-300 shadow'
+                      : 'bg-slate-900/70 border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Hand className="w-4 h-4" />
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">瀏覽點選</span>
+                </button>
 
-              {/* 2. ⬜ 矩形分戶 */}
-              <button
-                type="button"
-                onClick={() => {
-                  setToolMode('rect');
-                  setPolyPoints([]);
-                  setAddMarkerDraft(null);
-                  setSelectedMarkerId(null);
-                  setSelectedBathId(null);
-                  setSelectedZoneId(null);
-                }}
-                aria-pressed={toolMode === 'rect'}
-                aria-label="矩形分戶"
-                className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                  toolMode === 'rect'
-                    ? 'bg-amber-400 text-slate-950 border-amber-200 shadow'
-                    : 'bg-slate-900/70 border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
-                }`}
-              >
-                <Square className="w-4 h-4" />
-                <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">矩形分戶</span>
-              </button>
+                {/* 2. ⬜ 矩形分戶 */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode('rect');
+                    setStampCategory(null);
+                    setPolyPoints([]);
+                    setAddMarkerDraft(null);
+                    setSelectedMarkerId(null);
+                    setSelectedBathId(null);
+                    setSelectedZoneId(null);
+                  }}
+                  aria-pressed={toolMode === 'rect'}
+                  aria-label="矩形分戶"
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    toolMode === 'rect'
+                      ? 'bg-amber-400 text-slate-950 border-amber-200 shadow'
+                      : 'bg-slate-900/70 border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Square className="w-4 h-4" />
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">矩形分戶</span>
+                </button>
 
-              {/* 3. ⬠ 逐點多邊形 */}
-              <button
-                type="button"
-                onClick={() => {
-                  setToolMode('polygon');
-                  setRectDraft(null);
-                  setAddMarkerDraft(null);
-                  setSelectedMarkerId(null);
-                  setSelectedBathId(null);
-                  setSelectedZoneId(null);
-                }}
-                aria-pressed={toolMode === 'polygon'}
-                aria-label="逐點多邊形"
-                className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                  toolMode === 'polygon'
-                    ? 'bg-emerald-400 text-slate-950 border-emerald-200 shadow'
-                    : 'bg-slate-900/70 border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
-                }`}
-              >
-                <Pentagon className="w-4 h-4" />
-                <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">多邊形</span>
-              </button>
+                {/* 3. ⬠ 逐點多邊形 */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode('polygon');
+                    setStampCategory(null);
+                    setRectDraft(null);
+                    setAddMarkerDraft(null);
+                    setSelectedMarkerId(null);
+                    setSelectedBathId(null);
+                    setSelectedZoneId(null);
+                  }}
+                  aria-pressed={toolMode === 'polygon'}
+                  aria-label="逐點多邊形"
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    toolMode === 'polygon'
+                      ? 'bg-emerald-400 text-slate-950 border-emerald-200 shadow'
+                      : 'bg-slate-900/70 border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Pentagon className="w-4 h-4" />
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">多邊形</span>
+                </button>
 
-              {/* 4. ⊕ 手動補點 */}
-              <button
-                type="button"
-                onClick={() => {
-                  setToolMode('add_marker');
-                  setRectDraft(null);
-                  setPolyPoints([]);
-                  setHighlightBaths(false);
-                  setSelectedMarkerId(null);
-                  setSelectedBathId(null);
-                  setSelectedZoneId(null);
-                }}
-                aria-pressed={toolMode === 'add_marker'}
-                aria-label="手動補點"
-                className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                  toolMode === 'add_marker'
-                    ? 'bg-violet-400 text-slate-950 border-violet-200 shadow'
-                    : 'bg-slate-900/70 border-transparent text-violet-300 hover:text-white hover:bg-slate-800/80'
-                }`}
-              >
-                <PlusCircle className="w-4 h-4" />
-                <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">手動補點</span>
-              </button>
+                {/* 4. ⊕ 手動補點 */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode('add_marker');
+                    setStampCategory(null);
+                    setRectDraft(null);
+                    setPolyPoints([]);
+                    setHighlightBaths(false);
+                    setSelectedMarkerId(null);
+                    setSelectedBathId(null);
+                    setSelectedZoneId(null);
+                  }}
+                  aria-pressed={toolMode === 'add_marker'}
+                  aria-label="手動補點"
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    toolMode === 'add_marker'
+                      ? 'bg-violet-400 text-slate-950 border-violet-200 shadow'
+                      : 'bg-slate-900/70 border-transparent text-violet-300 hover:text-white hover:bg-slate-800/80'
+                  }`}
+                >
+                  <PlusCircle className="w-4 h-4" />
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">手動補點</span>
+                </button>
 
-              <div className="w-8 h-px bg-slate-700/80 my-0.5" />
+                <div className="w-8 h-px bg-slate-700/80 my-0.5" />
 
-              {/* 5. ⛶ 全螢幕 */}
-              <button
-                type="button"
-                onClick={() => setFullscreen((v) => !v)}
-                aria-pressed={fullscreen}
-                aria-label={fullscreen ? '退出全螢幕' : '全螢幕'}
-                className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                  fullscreen
-                    ? 'bg-slate-200 text-slate-950 border-white shadow'
-                    : 'bg-slate-900/70 border-transparent text-slate-200 hover:bg-slate-800/80'
-                }`}
-              >
-                {fullscreen ? (
-                  <>
-                    <Minimize2 className="w-4 h-4" />
-                    <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">退出</span>
-                  </>
-                ) : (
-                  <>
-                    <Maximize2 className="w-4 h-4" />
-                    <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">全螢幕</span>
-                  </>
-                )}
-              </button>
+                {/* 5. ⛶ 全螢幕 */}
+                <button
+                  type="button"
+                  onClick={() => setFullscreen((v) => !v)}
+                  aria-pressed={fullscreen}
+                  aria-label={fullscreen ? '退出全螢幕' : '全螢幕'}
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                    fullscreen
+                      ? 'bg-slate-200 text-slate-950 border-white shadow'
+                      : 'bg-slate-900/70 border-transparent text-slate-200 hover:bg-slate-800/80'
+                  }`}
+                >
+                  {fullscreen ? (
+                    <>
+                      <Minimize2 className="w-4 h-4" />
+                      <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">退出</span>
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="w-4 h-4" />
+                      <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">全螢幕</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* Compact 2-Column Scrollable Category Stamp Palette (Visible ONLY in 分類模式; synced across Standard / Non-Standard / Fullscreen) */}
+              {displayMode === 'category' && (
+                <div
+                  aria-label="分類蓋章表"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onPointerMove={(e) => e.stopPropagation()}
+                  onPointerUp={(e) => e.stopPropagation()}
+                  onTouchStart={(e) => e.stopPropagation()}
+                  onTouchMove={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  onContextMenu={(e) => e.preventDefault()}
+                  style={{ touchAction: 'pan-y' }}
+                  className="no-select-touch pointer-events-auto w-[104px] sm:w-[112px] min-h-0 flex-1 max-h-[260px] rounded-2xl bg-slate-950/90 backdrop-blur-md border border-emerald-500/45 p-1.5 shadow-2xl flex flex-col gap-1 overflow-hidden"
+                >
+                  <div className="flex items-center justify-between px-1 pb-0.5 border-b border-slate-800 shrink-0">
+                    <span className="text-[9.5px] font-extrabold text-emerald-300 flex items-center gap-1">
+                      <Stamp className="w-2.5 h-2.5" />
+                      分類表
+                    </span>
+                    {stampCategory && (
+                      <button
+                        type="button"
+                        onClick={() => setStampCategory(null)}
+                        className="text-[9px] text-slate-400 hover:text-white font-bold"
+                        title="退出蓋章模式"
+                      >
+                        退出
+                      </button>
+                    )}
+                  </div>
+                  <div
+                    style={{ touchAction: 'pan-y' }}
+                    className="grid grid-cols-2 gap-1 overflow-y-auto overscroll-contain pr-0.5"
+                  >
+                    {allCategories.map((cat) => {
+                      const shortLbl = getCategoryShortLabel(cat);
+                      const pal = getCategorySvgPalette(cat, customCategories);
+                      const isActive = stampCategory === cat;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          title={`${cat}（點擊進入蓋章模式）`}
+                          aria-pressed={isActive}
+                          onClick={() => {
+                            if (isActive) {
+                              setStampCategory(null);
+                            } else {
+                              setToolMode('browse');
+                              setSelectedMarkerId(null);
+                              setSelectedBathId(null);
+                              setSelectedZoneId(null);
+                              setStampCategory(cat);
+                            }
+                          }}
+                          className={`px-0.5 py-1.5 rounded-lg border text-[9.5px] sm:text-[10px] tracking-tight font-extrabold leading-none text-center truncate transition active:scale-95 ${
+                            isActive ? `${pal.chipActive} ring-1 ring-white shadow` : pal.chipIdle
+                          }`}
+                        >
+                          {shortLbl}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
-            {/* Compact Top-Center Mode Helper Pill (Clear of both left & right floating rails) */}
-            <div className="absolute top-2.5 left-16 right-16 z-10 flex flex-wrap items-center justify-center gap-1.5 pointer-events-none">
-              <span className="px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-800/90 text-[10.5px] sm:text-[11px] font-semibold text-slate-300 backdrop-blur truncate max-w-full">
-                {highlightBaths
-                  ? '🚽 點擊亮黃浴廁可忽略誤判或改戶別'
-                  : toolMode === 'add_marker'
-                    ? '⊕ 手動補點：單擊圖面門窗位置即可補標'
-                    : toolMode === 'browse'
-                      ? '🖐️ 單指平移 · 雙指縮放 · 長按標點(或雙擊)編輯'
-                      : toolMode === 'rect'
-                        ? `⬜ 拖曳框選歸入「${targetUnit}」`
-                        : `⬠ 單指點擊放頂點歸入「${targetUnit}」(${polyPoints.length} 點) · 雙指可縮放`}
-              </span>
-              {hiddenRowKeys.size > 0 && (
+            {/* Compact Top-Center Mode Helper Pill OR Active Stamp Mode Status Bar */}
+            <div
+              className={`absolute top-2.5 left-16 ${
+                displayMode === 'category' ? 'right-[108px] sm:right-[118px]' : 'right-16'
+              } z-20 flex flex-wrap items-center justify-center gap-1.5 pointer-events-none`}
+            >
+              {stampCategory ? (
+                <div
+                  aria-label="蓋章模式狀態條"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="pointer-events-auto rounded-xl bg-slate-950/92 border border-emerald-400/70 shadow-2xl backdrop-blur-md px-2.5 py-1.5 flex flex-wrap items-center justify-center gap-1.5"
+                >
+                  <span className="text-[11px] font-extrabold text-emerald-300 whitespace-nowrap">
+                    🖋️ 蓋章中：【{getCategoryShortLabel(stampCategory)}】點標點直接修改
+                  </span>
+
+                  {/* [ 📍 單點蓋章 | 🌐 同編號全案 ] Toggle */}
+                  <div
+                    role="group"
+                    aria-label="蓋章範圍切換"
+                    className="inline-flex items-center rounded-lg bg-slate-900 border border-slate-700 p-0.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setStampScope('single')}
+                      aria-pressed={stampScope === 'single'}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold transition whitespace-nowrap ${
+                        stampScope === 'single'
+                          ? 'bg-amber-400 text-slate-950 shadow'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      📍 單點蓋章
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStampScope('code')}
+                      aria-pressed={stampScope === 'code'}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold transition whitespace-nowrap ${
+                        stampScope === 'code'
+                          ? 'bg-sky-500 text-slate-950 shadow'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      🌐 同編號全案
+                    </button>
+                  </div>
+
+                  {/* Undo Last Stamp */}
+                  <button
+                    type="button"
+                    disabled={stampUndoStack.length === 0 && undoStack.length === 0}
+                    onClick={handleStampUndo}
+                    className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-600 text-amber-300 text-[10.5px] font-extrabold flex items-center gap-1 transition whitespace-nowrap"
+                  >
+                    <Undo2 className="w-3 h-3" />
+                    復原
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setStampCategory(null)}
+                    aria-label="退出蓋章模式"
+                    className="p-0.5 rounded-md text-slate-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <span className="px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-800/90 text-[10.5px] sm:text-[11px] font-semibold text-slate-300 backdrop-blur truncate max-w-full">
+                  {highlightBaths
+                    ? '🚽 點擊亮黃浴廁可忽略誤判或改戶別'
+                    : toolMode === 'add_marker'
+                      ? '⊕ 手動補點：單擊圖面門窗位置即可補標'
+                      : toolMode === 'browse'
+                        ? displayMode === 'category'
+                          ? '🏷️ 分類模式 · 點右側分類表進入蓋章 · 長按標點編輯'
+                          : '🖐️ 單指平移 · 雙指縮放 · 長按標點(或雙擊)編輯'
+                        : toolMode === 'rect'
+                          ? `⬜ 拖曳框選歸入「${targetUnit}」`
+                          : `⬠ 單指點擊放頂點歸入「${targetUnit}」(${polyPoints.length} 點) · 雙指可縮放`}
+                </span>
+              )}
+              {hiddenRowKeys.size > 0 && !stampCategory && (
                 <button
                   type="button"
                   onClick={() => setHiddenRowKeys(new Set())}
@@ -3155,6 +3995,244 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             )}
           </div>
         </div>
+
+        {/* MIDDLE: Relocated Bath Space vs. Toilet Door Parity Bar (Single-line compact by default; click to expand per-unit breakdown) */}
+        {!fullscreen && (
+          <div
+            aria-label="浴廁與廁所木門核對列"
+            className="rounded-2xl bg-slate-900/90 border border-slate-800 px-3 py-2 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              {/* Clickable Compact Parity Pill -> Expands/Collapses Per-Unit Bath Breakdown */}
+              <button
+                type="button"
+                onClick={() => setBathBreakdownOpen((v) => !v)}
+                aria-expanded={bathBreakdownOpen}
+                title="點擊展開／收合各戶浴廁明細"
+                className={`flex-1 min-w-0 inline-flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition ${
+                  bathParityMatch
+                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                    : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/45 text-amber-300'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                  {bathParityMatch ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+                  )}
+                  <span className="truncate">
+                    浴廁 {activeBathsCount} 間 vs. 廁所木門 {activeToiletDoorsCount} 樘
+                  </span>
+                  <span className="text-[11px] opacity-90 shrink-0">
+                    {bathParityMatch
+                      ? '核對一致'
+                      : `差 ${Math.abs(activeBathsCount - activeToiletDoorsCount)}`}
+                  </span>
+                  {hasManualBathOverride && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-extrabold shrink-0">
+                      已手動
+                    </span>
+                  )}
+                </span>
+                {bathBreakdownOpen ? (
+                  <ChevronUp className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                )}
+              </button>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode('browse');
+                    setStampCategory(null);
+                    setHighlightBaths((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        setLabelVis((lv) => ({ ...lv, bath: true }));
+                      }
+                      return next;
+                    });
+                  }}
+                  aria-pressed={highlightBaths}
+                  title="在 2D 平面圖高亮所有偵測浴廁座標"
+                  className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-xl border text-[11px] font-bold transition ${
+                    highlightBaths
+                      ? 'bg-amber-400 text-slate-950 border-amber-200 shadow'
+                      : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  <span>🚽</span>
+                  <span className="hidden sm:inline">定位浴廁</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setBathAdjustOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-[11px] font-bold transition ${
+                    bathAdjustOpen
+                      ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                      : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  <Pencil className="w-3 h-3 text-amber-400" />
+                  調整浴廁數
+                </button>
+              </div>
+            </div>
+
+            {/* Collapsible Per-Unit Bathroom Distribution Dots (Hidden by default for compact single-line height on 360px) */}
+            {bathBreakdownOpen && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pt-1 border-t border-slate-800/80 pb-0.5">
+                <span className="text-[11px] text-slate-500 shrink-0 mr-1">各戶浴廁：</span>
+                {Object.entries(floorBathStats.unitBathDistribution)
+                  .sort(([a], [b]) => a.localeCompare(b, 'zh-Hant', { numeric: true }))
+                  .map(([unit, cnt]) => (
+                    <span
+                      key={unit}
+                      className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px]"
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full"
+                        style={{ backgroundColor: getUnitColor(unit) }}
+                      />
+                      <span className="font-mono font-bold text-slate-200">{unit}</span>
+                      <span className="text-cyan-300 font-semibold">{cnt}浴</span>
+                    </span>
+                  ))}
+                {deletedBathsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowDeletedBaths((v) => !v)}
+                    className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-[11px] text-rose-300 font-semibold"
+                  >
+                    {showDeletedBaths ? '隱藏已刪浴廁' : `顯示已刪 (${deletedBathsCount})`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnitMgrFeedback(null);
+                    setUnitManagerOpen(true);
+                  }}
+                  className="shrink-0 ml-auto inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
+                >
+                  <Settings2 className="w-3 h-3" />
+                  管理戶別
+                  {removableEmptyUnits.length > 0 && (
+                    <span className="px-1 rounded bg-amber-500/20 text-amber-300 text-[10px]">
+                      可清{removableEmptyUnits.length}
+                    </span>
+                  )}
+                </button>
+              </div>
+            )}
+
+            {/* Expandable Manual Bath Count & Per-Unit Adjuster Panel */}
+            {bathAdjustOpen && (
+              <div className="rounded-xl bg-slate-950/90 border border-amber-500/35 p-3 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-amber-300">
+                    ✏️ 指定本層實際浴廁數（即時連動總浴廁基數與請款報價台）
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleAlignBathsToToiletDoors}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs transition"
+                    >
+                      ⚡ 以廁所木門數為準一鍵對齊（設為 {activeToiletDoorsCount} 間）
+                    </button>
+                    {(hasManualBathOverride || deletedBathsCount > 0) && (
+                      <button
+                        type="button"
+                        onClick={handleResetBathOverrides}
+                        className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        還原自動偵測
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-800">
+                  <div className="flex items-center gap-2 text-xs text-slate-300">
+                    <span>本層實際浴廁總數</span>
+                    <div className="flex items-center rounded-xl bg-slate-900 border border-slate-700 overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => handleSetFloorBathTotalOverride(Math.max(0, activeBathsCount - 1))}
+                        className="w-8 h-8 flex items-center justify-center text-slate-200 hover:bg-slate-800"
+                        aria-label="減少本層實際浴廁總數"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="px-3 font-mono text-sm font-extrabold text-amber-300">
+                        {activeBathsCount} 間
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleSetFloorBathTotalOverride(activeBathsCount + 1)}
+                        className="w-8 h-8 flex items-center justify-center text-slate-200 hover:bg-slate-800"
+                        aria-label="增加本層實際浴廁總數"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <span className="text-[11px] text-slate-500">
+                      （圖面有效標記：{detectedActiveBathsRaw} 間）
+                    </span>
+                  </div>
+                </div>
+
+                {/* Per-Unit Bath Count Micro-Steppers */}
+                {Object.keys(floorBathStats.unitBathDistribution).length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                    <div className="text-[11px] text-slate-400">各戶浴廁數微調：</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {Object.entries(floorBathStats.unitBathDistribution)
+                        .sort(([a], [b]) => a.localeCompare(b, 'zh-Hant', { numeric: true }))
+                        .map(([u, cnt]) => (
+                          <div
+                            key={u}
+                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-xl bg-slate-900 border border-slate-800 text-xs"
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full"
+                              style={{ backgroundColor: getUnitColor(u) }}
+                            />
+                            <span className="font-mono font-bold text-slate-200">{u}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleSetUnitBathOverride(u, Math.max(0, cnt - 1))}
+                              className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center"
+                              aria-label={`減少 ${u} 浴廁數`}
+                            >
+                              -
+                            </button>
+                            <span className="font-mono font-bold text-cyan-300 min-w-[16px] text-center">
+                              {cnt}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleSetUnitBathOverride(u, cnt + 1)}
+                              className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center"
+                              aria-label={`增加 ${u} 浴廁數`}
+                            >
+                              +
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* BOTTOM: Full-width Door & Window Summary (Matrix Table Only; top Hide-All moved to Left Rail 👁️ 門窗顯示) */}
         {!fullscreen && (
@@ -3407,7 +4485,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       {/* Anchored Speech-Bubble Popover for Selected Door/Window Marker (No dark full-screen backdrop!) */}
       {selectedMarker && (() => {
         void anchorTick;
-        const anchorPt = worldToClient(selectedMarker.x, selectedMarker.y) ?? {
+        const placedSel = layeredLayout.markers.get(selectedMarker.id);
+        const anchorPt = (placedSel
+          ? svgPointToClient(placedSel.x, placedSel.y)
+          : worldToClient(selectedMarker.x, selectedMarker.y)) ?? {
           x: typeof window !== 'undefined' ? window.innerWidth / 2 : 200,
           y: 260,
         };

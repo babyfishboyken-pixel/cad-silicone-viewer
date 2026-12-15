@@ -693,6 +693,19 @@ export function App() {
     showToast('success', `已新增門窗編號 ${entry.code}`);
   };
 
+  const handleRestoreStampSnapshot = (snap: {
+    schedule_dict: Record<string, ScheduleEntry>;
+    standard_floor: FloorPlanData;
+    non_standard_floors: FloorPlanData[];
+  }) => {
+    mutateWorkspace((prev) => ({
+      ...prev,
+      schedule_dict: snap.schedule_dict,
+      standard_floor: snap.standard_floor,
+      non_standard_floors: snap.non_standard_floors,
+    }));
+  };
+
   // Tab 2 & 3 floor handlers
   const handleUpdateStandardFloor = (updater: (prev: FloorPlanData) => FloorPlanData) => {
     mutateWorkspace((prev) => ({
@@ -1412,6 +1425,7 @@ export function App() {
             onAddCustomCategory={handleAddCustomCategory}
             onAddScheduleEntry={handleAddScheduleEntry}
             onNotify={showToast}
+            onRestoreStampSnapshot={handleRestoreStampSnapshot}
             onChangeStdFloors={(n) =>
               handleUpdateStandardFloor((prev) => ({ ...prev, multiplier: n }))
             }
@@ -1517,6 +1531,13 @@ export function App() {
               onAddCustomCategory={handleAddCustomCategory}
               onAddScheduleEntry={handleAddScheduleEntry}
               onNotify={showToast}
+              onRestoreStampSnapshot={handleRestoreStampSnapshot}
+              onChangeStdFloors={(n) =>
+                handleUpdateNonStandardFloor(inspectedFloor.id, (prev) => ({
+                  ...prev,
+                  multiplier: n,
+                }))
+              }
               headerBadge={`非標準層 ×${inspectedFloor.multiplier}`}
               onCloseModal={() => {
                 setInspectFloorId(null);
