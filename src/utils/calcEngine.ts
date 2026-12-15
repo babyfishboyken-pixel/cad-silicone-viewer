@@ -71,7 +71,7 @@ export function getEffectiveMarkerSchedule(
   return {
     width: entry?.width ?? marker.width_m ?? 1.0,
     height: entry?.height ?? marker.height_m ?? 2.1,
-    category: marker.override_category ?? entry?.category ?? '其他',
+    category: marker.override_category ?? entry?.category ?? '鐵製門窗',
     need_interior_caulk:
       marker.override_interior_caulk !== undefined
         ? marker.override_interior_caulk
@@ -306,9 +306,14 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
       let extEach = 0;
       let intEach = 0;
 
-      if (spec.category === '鋁門窗') {
+      if (
+        spec.category === '落地窗、房間窗' ||
+        spec.category === '工作陽台二次窗' ||
+        spec.category === '廁所窗' ||
+        spec.category === '梯廳排煙窗'
+      ) {
         extEach = perim4;
-        intEach = spec.need_interior_caulk ? perim4 : 0;
+        intEach = spec.category === '廁所窗' || spec.need_interior_caulk ? perim4 : 0;
         metrics.alum_exterior_m += extEach * floorMult;
         metrics.alum_interior_m += intEach * floorMult;
         metrics.alum_area_m2 += areaM2 * floorMult;
@@ -337,27 +342,29 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         metrics.wood_door_cnt += floorMult;
         metrics.room_door_m += intEach * floorMult;
         metrics.wood_door_base_m += spec.width * floorMult;
-      } else if (spec.category === '玄關大門') {
+      } else if (spec.category === '玄關門') {
         extEach = perim3;
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.entry_door_cnt += floorMult;
         metrics.entry_door_m += (extEach + intEach) * floorMult;
-      } else if (spec.category === '防火門') {
+      } else if (spec.category === '梯廳防火門') {
         extEach = perim3;
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.fire_door_cnt += floorMult;
         metrics.fire_door_m += (extEach + intEach) * floorMult;
-      } else if (spec.category === '金屬門框') {
+      } else if (spec.category === '鐵製門窗' || spec.category === '電梯門') {
         extEach = perim3;
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.metal_frame_cnt += floorMult;
         metrics.metal_frame_m += (extEach + intEach) * floorMult;
-      } else if (spec.category === '廚房門') {
+      } else if (spec.category === '廚房木門') {
         extEach = perim3;
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.kitchen_door_cnt += floorMult;
+        metrics.wood_door_cnt += floorMult;
         metrics.kitchen_door_m += (extEach + intEach) * floorMult;
         metrics.bath_kitchen_m += (extEach + intEach) * floorMult;
+        metrics.wood_door_base_m += spec.width * floorMult;
       } else {
         const isWindowLike = spec.category.includes('窗');
         const basePerim = isWindowLike ? perim4 : perim3;
@@ -490,13 +497,14 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   };
 
   // 4. Build per-item matrix sheets (for both allocation-driven CAD items & Equipment items)
-  //    and evaluate each enabled billing item so 1. 總表 matches every detail sheet 1:1.
+  //    Strictly respect state.units_list minus state.deletedUnits so removed units NEVER reappear!
+  const deletedUnitsSet = new Set(state.deletedUnits || []);
   const residentialUnits = Array.from(
-    new Set([
-      ...state.units_list.filter((u) => !isPublicUnit(u)),
-      ...Array.from(residentialUnitsSet),
-    ])
+    new Set(
+      state.units_list.filter((u) => !isPublicUnit(u) && !deletedUnitsSet.has(u))
+    )
   ).sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true }));
+  const validResidentialSet = new Set(residentialUnits);
 
   const hasAnyAllocations =
     Object.values(state.schedule_dict).some(
@@ -517,7 +525,10 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     if (!item.enabled) continue;
 
     if (item.kind.startsWith('cad_')) {
-      const rowMap = new Map<string, AllocationMatrixRow & { _allOverride: boolean }>();
+      const rowMap = new Map<
+        string,
+        AllocationMatrixRow & { _overrideMarkerIds: Set<string> }
+      >();
 
       for (const floor of activeFloors) {
         const floorMult = floor.is_standard ? standard_floors : floor.multiplier;
@@ -537,7 +548,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
           const effUnit = getEffectiveMarkerUnit(marker, floor.zones);
           const spec = getEffectiveMarkerSchedule(marker, state.schedule_dict);
           const entry = state.schedule_dict[marker.code];
-          const isPub = isPublicUnit(effUnit);
+          const isPub = isPublicUnit(effUnit) || !validResidentialSet.has(effUnit);
 
           for (const alloc of matchedAllocs) {
             const singleSize = computeSingleAllocationMeasure(
@@ -545,7 +556,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
               spec.height,
               alloc.perimeterMode
             );
-            const rowKey = `${marker.code}__${spec.width}__${spec.height}__${alloc.perimeterMode}__${alloc.multiplier}`;
+            // Separate per-marker override rows cleanly so e.g. `W1` and `W1 (局部客製)` never collide!
+            const rowKey = `${marker.code}__${spec.category}__${spec.width}__${spec.height}__${alloc.perimeterMode}__${alloc.multiplier}__${isOverride ? 'ov' : 'base'}`;
             let row = rowMap.get(rowKey);
             if (!row) {
               const initUnits: Record<string, number> = {};
@@ -568,12 +580,12 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
                 totalQty: 0,
                 totalMeasure: 0,
                 isPerMarkerOverride: isOverride,
-                _allOverride: isOverride,
+                _overrideMarkerIds: new Set<string>(),
               };
               rowMap.set(rowKey, row);
-            } else if (!isOverride) {
-              row._allOverride = false;
-              row.isPerMarkerOverride = false;
+            }
+            if (isOverride) {
+              row._overrideMarkerIds.add(marker.id);
             }
 
             if (floor.is_standard) {
@@ -611,12 +623,17 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
             floors: standard_floors,
             totalQty,
             totalMeasure,
-            isPerMarkerOverride: r._allOverride,
+            isPerMarkerOverride: r.isPerMarkerOverride,
+            overrideMarkerIds:
+              r._overrideMarkerIds.size > 0 ? Array.from(r._overrideMarkerIds) : undefined,
           };
         })
         .sort((a, b) => {
           const c = a.code.localeCompare(b.code, 'zh-Hant', { numeric: true });
           if (c !== 0) return c;
+          if (Boolean(a.isPerMarkerOverride) !== Boolean(b.isPerMarkerOverride)) {
+            return a.isPerMarkerOverride ? 1 : -1;
+          }
           return a.multiplier - b.multiplier;
         });
 

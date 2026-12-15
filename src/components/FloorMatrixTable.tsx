@@ -4,38 +4,35 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
-  MapPin,
 } from 'lucide-react';
-import type {
-  DoorCategory,
-  FloorMarker,
-  FloorPlanData,
-  ScheduleEntry,
+import {
+  DEFAULT_DOOR_CATEGORIES,
+  type DoorCategory,
+  type FloorMarker,
+  type FloorPlanData,
+  type ScheduleEntry,
 } from '../types/project';
 import {
   getEffectiveMarkerSchedule,
   getEffectiveMarkerUnit,
   roundTo,
 } from '../utils/calcEngine';
-import {
-  ADD_CUSTOM_CATEGORY_SENTINEL,
-  getCategoryBadgeClass,
-} from '../utils/categories';
+import { getCategoryBadgeClass } from '../utils/categories';
 import { getUnitColor, isPublicUnit } from '../utils/geometry';
+import { useLongPressManager } from '../utils/useLongPress';
 
 const SQM_TO_CAI = 10.89;
 
-const BASE_CATEGORY_ORDER: DoorCategory[] = [
-  '鋁門窗',
-  '玄關大門',
-  '防火門',
-  '金屬門框',
-  '廁所木門',
-  '房間木門',
-  '廚房門',
-  '工作陽台三合一門',
-  '其他',
-];
+const BASE_CATEGORY_ORDER: DoorCategory[] = [...DEFAULT_DOOR_CATEGORIES];
+
+function isWindowCategory(cat: DoorCategory): boolean {
+  return (
+    cat === '落地窗、房間窗' ||
+    cat === '工作陽台二次窗' ||
+    cat === '廁所窗' ||
+    cat === '梯廳排煙窗'
+  );
+}
 
 interface MatrixGroupRow {
   key: string;
@@ -72,28 +69,31 @@ interface FloorMatrixTableProps {
   onToggleRowVisibility: (rowKey: string) => void;
   onToggleCategoryVisibility: (rowKeys: string[], showAll: boolean) => void;
   onHighlightCode: (code: string | null) => void;
-  onUpdateMarker: (markerId: string, patch: Partial<FloorMarker>) => void;
-  onRequestNewCategoryForMarker?: (markerId: string) => void;
+  onLongPressEditMarker: (markerId: string, scope: 'code' | 'single') => void;
 }
 
 export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
   floor,
   residentialUnits,
-  allUnitsList,
   scheduleDict,
   customCategories,
-  allCategories,
   searchQuery,
   highlightedCode,
   hiddenRowKeys,
   onToggleRowVisibility,
   onToggleCategoryVisibility,
   onHighlightCode,
-  onUpdateMarker,
-  onRequestNewCategoryForMarker,
+  onLongPressEditMarker,
 }) => {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [expandedRowKey, setExpandedRowKey] = useState<string | null>(null);
+  const validResidentialSet = useMemo(() => new Set(residentialUnits), [residentialUnits]);
+
+  const { pressingKey, bindLongPress } = useLongPressManager<MatrixGroupRow>((row) => {
+    const firstActive = row.markers.find((m) => !m.ignored) || row.markers[0];
+    if (firstActive) {
+      onLongPressEditMarker(firstActive.id, 'code');
+    }
+  });
 
   const floorsMult = Math.max(1, floor.multiplier || 1);
 
@@ -117,43 +117,35 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
       }
 
       const key = `${spec.category}__${m.code}`;
-      const isAlum = spec.category === '鋁門窗';
+      const isWin = isWindowCategory(spec.category);
       const is3In1 = spec.category === '工作陽台三合一門';
       const perim4 = 2 * (spec.width + spec.height);
       const perim3 = spec.width + 2 * spec.height;
 
       let singleM = 0;
       let formulaLabel = '';
-      if (isAlum) {
-        const sides = spec.need_interior_caulk ? 2 : 1;
+      if (isWin) {
+        const sides = spec.category === '廁所窗' || spec.need_interior_caulk ? 2 : 1;
         singleM = roundTo(perim4 * sides, 2);
         formulaLabel = sides === 2 ? '(H+W)×2×雙面' : '(H+W)×2';
       } else if (is3In1) {
         const sides = spec.need_interior_caulk ? 2 : 1;
         singleM = roundTo(perim3 * sides, 2);
         formulaLabel = sides === 2 ? '(H×2+W)×雙面' : 'H×2+W';
-      } else if (spec.category === '廁所木門' || spec.category === '房間木門') {
-        singleM = spec.need_interior_caulk ? roundTo(perim3, 2) : roundTo(spec.width, 2);
-        formulaLabel = spec.need_interior_caulk ? 'H×2+W' : 'W (底座)';
-      } else if (spec.category === '玄關大門' || spec.category === '防火門') {
-        const sides = spec.need_interior_caulk ? 2 : 1;
-        singleM = roundTo(perim3 * sides, 2);
-        formulaLabel = sides === 2 ? '(H×2+W)×雙面' : 'H×2+W';
+      } else if (
+        spec.category === '廁所木門' ||
+        spec.category === '房間木門' ||
+        spec.category === '廚房木門'
+      ) {
+        singleM = roundTo(perim3 * 2, 2);
+        formulaLabel = '(H×2+W)×雙面';
       } else {
-        const isWin = spec.category.includes('窗');
-        const sides = spec.need_interior_caulk ? 2 : 1;
-        singleM = roundTo((isWin ? perim4 : perim3) * sides, 2);
-        formulaLabel = isWin
-          ? sides === 2
-            ? '(H+W)×2×雙面'
-            : '(H+W)×2'
-          : sides === 2
-            ? '(H×2+W)×雙面'
-            : 'H×2+W';
+        singleM = roundTo(perim3, 2);
+        formulaLabel = 'H×2+W';
       }
 
       const singleCai =
-        isAlum || is3In1 ? roundTo(spec.width * spec.height * SQM_TO_CAI, 1) : 0;
+        isWin || is3In1 ? roundTo(spec.width * spec.height * SQM_TO_CAI, 1) : 0;
 
       let row = rowMap.get(key);
       if (!row) {
@@ -186,7 +178,7 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
         row.ignoredCount += 1;
       } else {
         row.perFloorCount += 1;
-        if (isPublicUnit(effUnit)) {
+        if (isPublicUnit(effUnit) || !validResidentialSet.has(effUnit)) {
           row.publicCount += 1;
         } else {
           row.unitCounts[effUnit] = (row.unitCounts[effUnit] || 0) + 1;
@@ -209,12 +201,8 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
       ...BASE_CATEGORY_ORDER,
       ...customCategories,
       ...Array.from(byCat.keys()).filter(
-        (c) =>
-          !BASE_CATEGORY_ORDER.includes(c) &&
-          c !== '其他' &&
-          !customCategories.includes(c)
+        (c) => !BASE_CATEGORY_ORDER.includes(c) && !customCategories.includes(c)
       ),
-      '其他',
     ];
 
     return orderedCategories.filter((cat) => (byCat.get(cat)?.length ?? 0) > 0).map((cat) => {
@@ -232,10 +220,18 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
         sumTotal,
         sumM,
         sumCai,
-        showCai: cat === '鋁門窗' || cat === '工作陽台三合一門',
+        showCai: isWindowCategory(cat) || cat === '工作陽台三合一門',
       };
     });
-  }, [floor.markers, floor.zones, scheduleDict, customCategories, searchQuery, floorsMult]);
+  }, [
+    floor.markers,
+    floor.zones,
+    scheduleDict,
+    customCategories,
+    searchQuery,
+    floorsMult,
+    validResidentialSet,
+  ]);
 
   const toggleGroup = (cat: string) => {
     setCollapsedGroups((prev) => ({ ...prev, [cat]: !prev[cat] }));
@@ -249,10 +245,13 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
     );
   }
 
-  const totalColSpan = 7 + residentialUnits.length + 1;
-
   return (
     <div className="space-y-3">
+      <div className="text-[11px] text-slate-400 px-1 flex items-center justify-between gap-2 flex-wrap">
+        <span>
+          💡 單擊列於上方 2D 圖高亮；<strong className="text-sky-300">長按 0.45 秒（或電腦雙擊）</strong>編輯歸戶、分類與請款品項
+        </span>
+      </div>
       {groupedData.map((group) => {
         const collapsed = Boolean(collapsedGroups[group.category]);
         const groupRowKeys = group.rows.map((r) => r.key);
@@ -397,35 +396,38 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {group.rows.map((row) => {
-                      const isExpanded = expandedRowKey === row.key;
                       const isHl = highlightedCode === row.code;
                       const isRowHidden = hiddenRowKeys.has(row.key);
+                      const isPressing = pressingKey === row.key;
+                      const lpHandlers = bindLongPress(row.key, row, () => {
+                        onHighlightCode(isHl ? null : row.code);
+                      });
 
                       return (
                         <React.Fragment key={row.key}>
                           <tr
-                            onClick={() => {
-                              const nextExpanded = isExpanded ? null : row.key;
-                              setExpandedRowKey(nextExpanded);
-                              onHighlightCode(nextExpanded ? row.code : null);
-                            }}
-                            className={`cursor-pointer transition ${
-                              isRowHidden
-                                ? 'opacity-50 hover:opacity-80'
-                                : isHl || isExpanded
-                                  ? 'bg-sky-500/15 hover:bg-sky-500/20'
-                                  : 'hover:bg-slate-900/70'
+                            {...lpHandlers}
+                            className={`no-select-touch cursor-pointer transition ${
+                              isPressing
+                                ? 'long-press-ring bg-sky-500/20'
+                                : isRowHidden
+                                  ? 'opacity-50 hover:opacity-80'
+                                  : isHl
+                                    ? 'bg-sky-500/15 hover:bg-sky-500/20'
+                                    : 'hover:bg-slate-900/70'
                             }`}
                           >
                             {/* Frozen Left Column: Per-Code Eye Toggle + Code & Dimensions */}
                             <td
                               className={`sticky left-0 z-10 py-2.5 pl-2.5 pr-2.5 border-r border-slate-800/90 ${
-                                isHl || isExpanded ? 'bg-[#0e2238]' : 'bg-slate-950'
+                                isHl || isPressing ? 'bg-[#0e2238]' : 'bg-slate-950'
                               }`}
                             >
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onDoubleClick={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     onToggleRowVisibility(row.key);
@@ -452,11 +454,6 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                                     <Eye className="w-3.5 h-3.5" />
                                   )}
                                 </button>
-                                {isExpanded ? (
-                                  <ChevronDown className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                                ) : (
-                                  <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                                )}
                                 <div className="min-w-0">
                                   <div className="font-mono font-extrabold text-white text-xs flex items-center gap-1">
                                     <span className={isRowHidden ? 'line-through text-slate-400' : ''}>
@@ -535,114 +532,6 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
                               )}
                             </td>
                           </tr>
-
-                          {/* Expanded Per-Marker Inline Micro-Editor */}
-                          {isExpanded && (
-                            <tr className="bg-slate-900/90">
-                              <td colSpan={totalColSpan} className="p-3 whitespace-normal">
-                                <div className="space-y-2">
-                                  <div className="flex items-center justify-between text-[11px] text-sky-300 font-semibold">
-                                    <span className="flex items-center gap-1.5">
-                                      <MapPin className="w-3.5 h-3.5" />
-                                      {row.code} 逐顆微調（共 {row.markers.length} 顆，已在上方 2D 圖高亮顯示）
-                                    </span>
-                                  </div>
-                                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                                    {row.markers.map((mk, idx) => {
-                                      const effUnit = getEffectiveMarkerUnit(mk, floor.zones);
-                                      const spec = getEffectiveMarkerSchedule(mk, scheduleDict);
-                                      return (
-                                        <div
-                                          key={mk.id}
-                                          className={`rounded-xl border p-2.5 flex flex-wrap items-center justify-between gap-2 ${
-                                            mk.ignored
-                                              ? 'bg-slate-950/40 border-slate-800 opacity-55'
-                                              : 'bg-slate-950 border-slate-800'
-                                          }`}
-                                        >
-                                          <div className="text-[11px] font-mono text-slate-400">
-                                            <span className="text-white font-bold mr-1">
-                                              #{idx + 1}
-                                            </span>
-                                            ({Math.round(mk.x)}, {Math.round(mk.y)})
-                                          </div>
-                                          <div className="flex items-center gap-1.5">
-                                            <select
-                                              aria-label="修改歸屬戶別"
-                                              value={effUnit}
-                                              onChange={(e) =>
-                                                onUpdateMarker(mk.id, {
-                                                  override_unit: e.target.value,
-                                                })
-                                              }
-                                              className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-[11px] font-bold text-sky-200 focus:border-sky-400 focus:outline-none"
-                                            >
-                                              {allUnitsList.map((u) => (
-                                                <option key={u} value={u}>
-                                                  {u}
-                                                </option>
-                                              ))}
-                                              {!allUnitsList.includes(effUnit) && (
-                                                <option value={effUnit}>{effUnit}</option>
-                                              )}
-                                            </select>
-
-                                            <select
-                                              aria-label="修改工項分類"
-                                              value={spec.category}
-                                              onChange={(e) => {
-                                                if (
-                                                  e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL
-                                                ) {
-                                                  onRequestNewCategoryForMarker?.(mk.id);
-                                                } else {
-                                                  onUpdateMarker(mk.id, {
-                                                    override_category: e.target
-                                                      .value as DoorCategory,
-                                                  });
-                                                }
-                                              }}
-                                              className="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-[11px] text-slate-200 focus:border-sky-400 focus:outline-none"
-                                            >
-                                              {allCategories.map((c) => (
-                                                <option key={c} value={c}>
-                                                  {c}
-                                                </option>
-                                              ))}
-                                              {onRequestNewCategoryForMarker && (
-                                                <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>
-                                                  ＋ 新增自訂分類...
-                                                </option>
-                                              )}
-                                            </select>
-
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                onUpdateMarker(mk.id, { ignored: !mk.ignored })
-                                              }
-                                              className={`p-1.5 rounded-lg border ${
-                                                mk.ignored
-                                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                                                  : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-rose-300'
-                                              }`}
-                                              title={mk.ignored ? '取消忽略' : '標記忽略'}
-                                            >
-                                              {mk.ignored ? (
-                                                <Eye className="w-3.5 h-3.5" />
-                                              ) : (
-                                                <EyeOff className="w-3.5 h-3.5" />
-                                              )}
-                                            </button>
-                                          </div>
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                              </td>
-                            </tr>
-                          )}
                         </React.Fragment>
                       );
                     })}

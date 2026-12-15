@@ -62,6 +62,7 @@ import {
   isMarkerInWetSpace,
   isScheduleEntryWetZone,
 } from '../utils/quoteAllocations';
+import { useLongPressManager } from '../utils/useLongPress';
 
 type ToolMode = 'browse' | 'rect' | 'polygon' | 'add_marker';
 type SpaceCategoryKey = 'bath' | 'kitchen' | 'living' | 'bedroom' | 'balcony' | 'public';
@@ -99,6 +100,7 @@ const TAN_1_DEG = Math.tan(Math.PI / 180); // ~0.017455
 interface FloorPlanTabProps {
   floor: FloorPlanData;
   unitsList: string[];
+  deletedUnits?: string[];
   scheduleDict: Record<string, ScheduleEntry>;
   billingItems: BillingItemConfig[];
   customCategories: string[];
@@ -108,6 +110,7 @@ interface FloorPlanTabProps {
   onUpdateScheduleEntry?: (code: string, patch: Partial<ScheduleEntry>) => void;
   onAddUnit: (unitName: string) => void;
   onUpdateUnitsList?: (nextUnits: string[]) => void;
+  onDeleteUnits?: (unitsToDelete: string[]) => void;
   onAddCustomCategory?: (name: string) => DoorCategory | null;
   onAddScheduleEntry?: (entry: ScheduleEntry) => void;
   onChangeStdFloors?: (floors: number) => void;
@@ -119,6 +122,7 @@ interface FloorPlanTabProps {
 export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   floor,
   unitsList,
+  deletedUnits = [],
   scheduleDict,
   billingItems,
   customCategories,
@@ -128,6 +132,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   onUpdateScheduleEntry,
   onAddUnit,
   onUpdateUnitsList,
+  onDeleteUnits,
   onAddCustomCategory,
   onAddScheduleEntry,
   onChangeStdFloors,
@@ -1169,11 +1174,25 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     return stats;
   }, [floor.markers, floor.bathrooms, floor.zones]);
 
-  // Prioritized units list: populated/manual residential units -> public -> remaining empty units
+  // Anti-accidental 450ms long-press (or desktop double-click) for 2D SVG markers
+  const {
+    pressingKey: pressingMarkerId,
+    bindLongPress: bindMarkerLongPress,
+  } = useLongPressManager<FloorMarker>(
+    (m) => {
+      setSelectedBathId(null);
+      setSelectedMarkerId(m.id);
+    },
+    { enabled: toolMode === 'browse' }
+  );
+
+  // Prioritized units list: STRICTLY respects unitsList minus deletedUnits (never resurrects removed units!)
   const { prioritizedUnits, activeResidentialUnits, removableEmptyUnits } = useMemo(() => {
-    const allSet = new Set<string>(unitsList);
-    for (const u of Object.keys(unitStats)) allSet.add(u);
-    for (const u of manualUnits) allSet.add(u);
+    const deletedSet = new Set<string>(deletedUnits);
+    const allSet = new Set<string>(unitsList.filter((u) => !deletedSet.has(u)));
+    for (const u of manualUnits) {
+      if (!deletedSet.has(u)) allSet.add(u);
+    }
 
     const activeRes: string[] = [];
     const pubUnits: string[] = [];
@@ -1204,7 +1223,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       activeResidentialUnits: activeRes,
       removableEmptyUnits: emptyRes,
     };
-  }, [unitsList, unitStats, manualUnits]);
+  }, [unitsList, deletedUnits, unitStats, manualUnits]);
 
   // Keep targetUnit valid and synced to first prioritized residential unit when floor/units change
   useEffect(() => {
@@ -1253,12 +1272,19 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       setUnitMgrFeedback('目前沒有需要清理的空／非住宅異常戶別');
       return;
     }
-    const removeSet = new Set(removableEmptyUnits);
-    const cleaned = unitsList.filter((u) => !removeSet.has(u));
-    if (onUpdateUnitsList) {
-      onUpdateUnitsList(cleaned);
+    const nextManual = new Set(manualUnits);
+    for (const u of removableEmptyUnits) nextManual.delete(u);
+    setManualUnits(nextManual);
+
+    if (onDeleteUnits) {
+      onDeleteUnits(removableEmptyUnits);
+    } else if (onUpdateUnitsList) {
+      const removeSet = new Set(removableEmptyUnits);
+      onUpdateUnitsList(unitsList.filter((u) => !removeSet.has(u)));
     }
-    setUnitMgrFeedback(`🧹 已清除 ${removableEmptyUnits.length} 個無門窗／異常編號`);
+    setUnitMgrFeedback(
+      `🧹 已永久清除 ${removableEmptyUnits.length} 個無門窗／異常編號（存檔後不再復現）`
+    );
   };
 
   const handleDeleteSingleUnit = (unitToDelete: string) => {
@@ -1267,31 +1293,35 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     nextManual.delete(unitToDelete);
     setManualUnits(nextManual);
 
-    const publicFallback =
-      prioritizedUnits.find((u) => isPublicUnit(u)) || '公設/梯廳';
+    if (onDeleteUnits) {
+      onDeleteUnits([unitToDelete]);
+    } else {
+      const publicFallback =
+        prioritizedUnits.find((u) => isPublicUnit(u)) || '公設/梯廳';
 
-    // Reassign any markers/bathrooms/zones referencing this removed unit so it disappears cleanly
-    commitFloorChange((prev) => ({
-      ...prev,
-      markers: prev.markers.map((m) => {
-        const eff = getEffectiveMarkerUnit(m, prev.zones);
-        return eff === unitToDelete || m.unit === unitToDelete || m.override_unit === unitToDelete
-          ? { ...m, unit: publicFallback, override_unit: publicFallback }
-          : m;
-      }),
-      bathrooms: prev.bathrooms.map((b) => {
-        const eff = getEffectiveBathroomUnit(b, prev.zones);
-        return eff === unitToDelete || b.unit === unitToDelete || b.override_unit === unitToDelete
-          ? { ...b, unit: publicFallback, override_unit: publicFallback }
-          : b;
-      }),
-      zones: prev.zones.filter((z) => z.unit !== unitToDelete),
-    }));
+      commitFloorChange((prev) => ({
+        ...prev,
+        unit_markers: (prev.unit_markers || []).filter((u) => u.unit !== unitToDelete),
+        markers: prev.markers.map((m) => {
+          const eff = getEffectiveMarkerUnit(m, prev.zones);
+          return eff === unitToDelete || m.unit === unitToDelete || m.override_unit === unitToDelete
+            ? { ...m, unit: publicFallback, override_unit: publicFallback }
+            : m;
+        }),
+        bathrooms: prev.bathrooms.map((b) => {
+          const eff = getEffectiveBathroomUnit(b, prev.zones);
+          return eff === unitToDelete || b.unit === unitToDelete || b.override_unit === unitToDelete
+            ? { ...b, unit: publicFallback, override_unit: publicFallback }
+            : b;
+        }),
+        zones: prev.zones.filter((z) => z.unit !== unitToDelete),
+      }));
 
-    if (onUpdateUnitsList) {
-      onUpdateUnitsList(unitsList.filter((u) => u !== unitToDelete));
+      if (onUpdateUnitsList) {
+        onUpdateUnitsList(unitsList.filter((u) => u !== unitToDelete));
+      }
     }
-    setUnitMgrFeedback(`已移除戶別「${unitToDelete}」`);
+    setUnitMgrFeedback(`已永久移除戶別「${unitToDelete}」並歸入公設/梯廳`);
   };
 
   const handleRenameUnit = (oldName: string, rawNewName: string) => {
@@ -2142,31 +2172,37 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 const effUnit = getEffectiveMarkerUnit(m, floor.zones);
                 const unitCol = getUnitColor(effUnit);
                 const isSelected = selectedMarkerId === m.id;
+                const isPressing = pressingMarkerId === m.id;
                 const isCodeHighlighted = highlightedCode === m.code;
                 const isDraftGlow = draftHighlightIds.markerIds.has(m.id);
                 const scaleInv = unitScale / Math.sqrt(zoom);
-                const r = (isSelected || isCodeHighlighted || isDraftGlow ? 13.5 : 10.5) * scaleInv;
+                const r = (isSelected || isPressing || isCodeHighlighted || isDraftGlow ? 13.5 : 10.5) * scaleInv;
+                const lpHandlers =
+                  toolMode === 'browse'
+                    ? bindMarkerLongPress(m.id, m, () => {
+                        if (gestureRef.current.moved) return;
+                        setHighlightedCode((prev) => (prev === m.code ? null : m.code));
+                      })
+                    : {};
 
                 return (
                   <g
                     key={m.id}
                     transform={`translate(${m.x}, ${toSvgY(m.y)})`}
-                    onClick={(ev) => {
-                      if (toolMode !== 'browse' || gestureRef.current.moved) return;
-                      ev.stopPropagation();
-                      setSelectedBathId(null);
-                      setSelectedMarkerId(m.id);
-                    }}
-                    className={toolMode === 'browse' ? 'cursor-pointer' : 'pointer-events-none'}
+                    {...lpHandlers}
+                    className={`no-select-touch ${
+                      toolMode === 'browse' ? 'cursor-pointer' : 'pointer-events-none'
+                    }`}
                     opacity={m.ignored ? 0.38 : 1}
                   >
-                    {(isCodeHighlighted || isDraftGlow || isSelected) && (
+                    {(isCodeHighlighted || isDraftGlow || isSelected || isPressing) && (
                       <circle
-                        r={r * 1.65}
+                        r={r * (isPressing ? 1.95 : 1.65)}
                         fill={isDraftGlow ? '#fde047' : '#38bdf8'}
-                        fillOpacity={0.32}
+                        fillOpacity={isPressing ? 0.45 : 0.32}
                         stroke={isDraftGlow ? '#fde047' : '#38bdf8'}
-                        strokeWidth={1.6 * scaleInv}
+                        strokeWidth={(isPressing ? 2.6 : 1.6) * scaleInv}
+                        className={isPressing ? 'animate-pulse' : undefined}
                       />
                     )}
                     <circle
@@ -2651,7 +2687,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   : toolMode === 'add_marker'
                     ? '⊕ 手動補點：單擊圖面門窗位置即可補標'
                     : toolMode === 'browse'
-                      ? '🖐️ 單指平移 · 雙指縮放 · 點標點/框線編輯'
+                      ? '🖐️ 單指平移 · 雙指縮放 · 長按標點(或雙擊)編輯'
                       : toolMode === 'rect'
                         ? `⬜ 拖曳框選歸入「${targetUnit}」`
                         : `⬠ 單指點擊放頂點歸入「${targetUnit}」(${polyPoints.length} 點) · 雙指可縮放`}
@@ -2851,15 +2887,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               onToggleRowVisibility={toggleRowVisibility}
               onToggleCategoryVisibility={toggleCategoryVisibility}
               onHighlightCode={setHighlightedCode}
-              onUpdateMarker={updateMarker}
-              onRequestNewCategoryForMarker={
-                onAddCustomCategory
-                  ? (markerId) => {
-                      setNewCatDraft('');
-                      setNewCatMarkerId(markerId);
-                    }
-                  : undefined
-              }
+              onLongPressEditMarker={(markerId, scope) => {
+                setSelectedBathId(null);
+                setSelectedMarkerId(markerId);
+                setMarkerEditScope(scope);
+              }}
             />
           </div>
         )}
@@ -3165,9 +3197,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     </div>
                   )}
 
-                  {/* Multi-Quote Item Allocations Editor */}
-                  <div className="rounded-2xl bg-slate-950/60 border border-slate-800 p-3">
+                  {/* 3. Multi-Quote Item Allocations (Items ONLY — multiplier & formula edited in 請款報價台) */}
+                  <div className="rounded-2xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
                     <QuoteAllocationsEditor
+                      mode="items_only"
                       allocations={activeAllocations}
                       width={spec.width}
                       height={spec.height}
@@ -3176,10 +3209,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       onChange={handleAllocationsChange}
                       title={
                         markerEditScope === 'single'
-                          ? `本位置（${effUnit}）已掛載請款品項`
-                          : `全案 ${selectedMarker.code} 已掛載請款品項`
+                          ? `本位置（${effUnit}）掛載請款品項`
+                          : `全案 ${selectedMarker.code} 掛載請款品項`
                       }
                     />
+                    <div className="text-[10.5px] text-slate-500">
+                      💡 施作次數與計算公式請於「請款報價台」各分頁明細列長按調整
+                    </div>
                   </div>
 
                   {/* 1-Second Unit Assignment Pills */}

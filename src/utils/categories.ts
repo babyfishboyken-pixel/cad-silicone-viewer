@@ -10,16 +10,86 @@ import {
 export const ADD_CUSTOM_CATEGORY_SENTINEL = '__ADD_CUSTOM_CATEGORY__';
 
 export const DEFAULT_CATEGORY_BADGE_COLORS: Record<string, string> = {
-  鋁門窗: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
-  玄關大門: 'bg-violet-500/20 text-violet-300 border-violet-500/40',
-  防火門: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
-  金屬門框: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',
-  廁所木門: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40',
-  房間木門: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
-  廚房門: 'bg-orange-500/20 text-orange-300 border-orange-500/40',
+  '落地窗、房間窗': 'bg-sky-500/20 text-sky-300 border-sky-500/40',
   工作陽台三合一門: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
-  其他: 'bg-slate-600/30 text-slate-300 border-slate-500/40',
+  工作陽台二次窗: 'bg-teal-500/20 text-teal-300 border-teal-500/40',
+  廁所窗: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40',
+  廁所木門: 'bg-blue-500/20 text-blue-300 border-blue-500/40',
+  房間木門: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+  廚房木門: 'bg-orange-500/20 text-orange-300 border-orange-500/40',
+  玄關門: 'bg-violet-500/20 text-violet-300 border-violet-500/40',
+  梯廳防火門: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
+  梯廳排煙窗: 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/40',
+  電梯門: 'bg-purple-500/20 text-purple-300 border-purple-500/40',
+  鐵製門窗: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',
 };
+
+/**
+ * Smoothly migrates legacy category names (e.g. 鋁門窗, 玄關大門, 防火門, 金屬門框, 廚房門, 其他)
+ * into the 12 standardized physical categories without resetting saved quoteAllocations.
+ */
+export function migrateLegacyCategoryName(
+  rawCategory: string | undefined | null,
+  labelHint?: string,
+  noteHint?: string
+): DoorCategory {
+  const cat = (rawCategory || '').trim();
+  if (isDefaultCategory(cat)) return cat as DoorCategory;
+
+  const hint = `${labelHint || ''} ${noteHint || ''}`;
+
+  if (cat === '鋁門窗' || cat === 'aluminum_window' || cat === 'exterior_window') {
+    if (/浴|廁|衛|WC|BATH|TOILET/i.test(hint)) return '廁所窗';
+    if (/排煙|梯廳/i.test(hint)) return '梯廳排煙窗';
+    if (/二次/i.test(hint)) return '工作陽台二次窗';
+    return '落地窗、房間窗';
+  }
+  if (cat === 'three_in_one_door' || cat === '三合一門' || cat.includes('三合一')) {
+    return '工作陽台三合一門';
+  }
+  if (cat.includes('二次窗')) return '工作陽台二次窗';
+  if (cat.includes('排煙窗')) return '梯廳排煙窗';
+  if (cat === 'bath_door' || cat === '廁所門') return '廁所木門';
+  if (cat === 'room_door' || cat === '房間門') return '房間木門';
+  if (cat === 'kitchen_door' || cat === '廚房門' || cat === '廚房木門') return '廚房木門';
+  if (cat === 'entrance_door' || cat === '玄關大門' || cat === '玄關門') return '玄關門';
+  if (
+    cat === '防火門' ||
+    cat === 'fire_door' ||
+    cat === 'fire_door_double' ||
+    cat === 'fire_door_single' ||
+    cat.includes('防火') ||
+    cat.includes('安全梯')
+  ) {
+    return '梯廳防火門';
+  }
+  if (cat.includes('電梯')) return '電梯門';
+  if (
+    cat === '金屬門框' ||
+    cat === 'metal_frame' ||
+    cat === 'metal_door' ||
+    cat === '金屬門' ||
+    cat === '鐵製門窗' ||
+    cat === '其他' ||
+    cat === 'shower_door'
+  ) {
+    return '鐵製門窗';
+  }
+
+  // Heuristic fallback for unfamiliar labels
+  if (cat.includes('窗')) {
+    if (/浴|廁|衛/i.test(cat + hint)) return '廁所窗';
+    if (/排煙/i.test(cat + hint)) return '梯廳排煙窗';
+    if (/二次/i.test(cat + hint)) return '工作陽台二次窗';
+    return '落地窗、房間窗';
+  }
+  if (/廁|浴/i.test(cat)) return '廁所木門';
+  if (/廚/i.test(cat)) return '廚房木門';
+  if (/玄關|大門/i.test(cat)) return '玄關門';
+  if (/房|臥/i.test(cat)) return '房間木門';
+
+  return cat || '鐵製門窗';
+}
 
 const CUSTOM_BADGE_PALETTE: string[] = [
   'bg-orange-500/20 text-orange-300 border-orange-500/45',

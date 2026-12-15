@@ -22,6 +22,8 @@ interface QuoteAllocationsEditorProps {
   billingItems: BillingItemConfig[];
   onChange: (next: QuoteAllocation[]) => void;
   title?: string;
+  /** 'items_only' hides multiplier & perimeterMode (used in 2D & floor list long-press modals) */
+  mode?: 'full' | 'items_only';
 }
 
 const PERIMETER_MODES: PerimeterMode[] = [
@@ -38,7 +40,8 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
   category,
   billingItems,
   onChange,
-  title = '已掛載請款品項（品項 × 施作次數）',
+  title = '已掛載請款品項',
+  mode = 'full',
 }) => {
   const [showAddPicker, setShowAddPicker] = useState(false);
 
@@ -135,9 +138,11 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="text-[11px] font-mono font-bold text-sky-300 whitespace-nowrap">
-                      {totalSingleOpening} {unitLabel}
-                    </span>
+                    {mode === 'full' && (
+                      <span className="text-[11px] font-mono font-bold text-sky-300 whitespace-nowrap">
+                        {totalSingleOpening} {unitLabel}
+                      </span>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleRemoveRow(alloc.id)}
@@ -150,69 +155,71 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
                   </div>
                 </div>
 
-                {/* Row 2: Perimeter Mode + Single-Pass Preview + 1次/2次 Multiplier */}
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <div className="flex items-center gap-1.5 flex-1 min-w-[165px]">
-                    <select
-                      aria-label={`${displayName} 計算基準`}
-                      value={alloc.perimeterMode}
-                      onChange={(e) =>
-                        handleUpdateRow(alloc.id, {
-                          perimeterMode: e.target.value as PerimeterMode,
-                        })
-                      }
-                      className="flex-1 min-w-0 h-8 rounded-lg bg-slate-900 border border-slate-700 px-2 text-[11px] text-slate-100 focus:border-sky-400 focus:outline-none"
-                    >
-                      {PERIMETER_MODES.map((m) => (
-                        <option key={m} value={m}>
-                          {PERIMETER_MODE_LABELS[m]}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap shrink-0">
-                      單次 {singlePass}
-                    </span>
-                  </div>
-
-                  <div className="inline-flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => handleUpdateRow(alloc.id, { multiplier: 1 })}
-                      className={`h-8 px-2.5 rounded-lg text-[11px] font-extrabold border transition ${
-                        alloc.multiplier === 1
-                          ? 'bg-sky-500 text-slate-950 border-sky-400'
-                          : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
-                      }`}
-                    >
-                      1次
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleUpdateRow(alloc.id, { multiplier: 2 })}
-                      className={`h-8 px-2.5 rounded-lg text-[11px] font-extrabold border transition ${
-                        alloc.multiplier === 2
-                          ? 'bg-amber-400 text-slate-950 border-amber-300'
-                          : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
-                      }`}
-                    >
-                      2次
-                    </button>
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      aria-label={`${displayName} 施作次數`}
-                      value={alloc.multiplier}
-                      onChange={(e) => {
-                        const v = parseFloat(e.target.value);
-                        if (Number.isFinite(v) && v >= 0) {
-                          handleUpdateRow(alloc.id, { multiplier: v });
+                {/* Row 2: Perimeter Mode + Multiplier (ONLY shown in 'full' mode) */}
+                {mode === 'full' && (
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[165px]">
+                      <select
+                        aria-label={`${displayName} 計算基準`}
+                        value={alloc.perimeterMode}
+                        onChange={(e) =>
+                          handleUpdateRow(alloc.id, {
+                            perimeterMode: e.target.value as PerimeterMode,
+                          })
                         }
-                      }}
-                      className="w-12 h-8 text-center rounded-lg bg-slate-900 border border-slate-700 text-[11px] font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
-                    />
+                        className="flex-1 min-w-0 h-8 rounded-lg bg-slate-900 border border-slate-700 px-2 text-[11px] text-slate-100 focus:border-sky-400 focus:outline-none"
+                      >
+                        {PERIMETER_MODES.map((m) => (
+                          <option key={m} value={m}>
+                            {PERIMETER_MODE_LABELS[m]}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap shrink-0">
+                        單次 {singlePass}
+                      </span>
+                    </div>
+
+                    <div className="inline-flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateRow(alloc.id, { multiplier: 1 })}
+                        className={`h-8 px-2.5 rounded-lg text-[11px] font-extrabold border transition ${
+                          alloc.multiplier === 1
+                            ? 'bg-sky-500 text-slate-950 border-sky-400'
+                            : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                        }`}
+                      >
+                        1次
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateRow(alloc.id, { multiplier: 2 })}
+                        className={`h-8 px-2.5 rounded-lg text-[11px] font-extrabold border transition ${
+                          alloc.multiplier === 2
+                            ? 'bg-amber-400 text-slate-950 border-amber-300'
+                            : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                        }`}
+                      >
+                        2次
+                      </button>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        aria-label={`${displayName} 施作次數`}
+                        value={alloc.multiplier}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (Number.isFinite(v) && v >= 0) {
+                            handleUpdateRow(alloc.id, { multiplier: v });
+                          }
+                        }}
+                        className="w-12 h-8 text-center rounded-lg bg-slate-900 border border-slate-700 text-[11px] font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
+                      />
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             );
           })}

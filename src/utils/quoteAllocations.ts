@@ -81,16 +81,22 @@ export function inferDefaultPerimeterModeForBillingItem(
   ) {
     return 'count';
   }
-  if (category === '鋁門窗') {
+  if (
+    category === '落地窗、房間窗' ||
+    category === '工作陽台二次窗' ||
+    category === '廁所窗' ||
+    category === '梯廳排煙窗'
+  ) {
     return 'four_sides';
   }
   if (
     category === '廁所木門' ||
     category === '房間木門' ||
-    category === '廚房門' ||
-    category === '玄關大門' ||
-    category === '防火門' ||
-    category === '金屬門框' ||
+    category === '廚房木門' ||
+    category === '玄關門' ||
+    category === '梯廳防火門' ||
+    category === '電梯門' ||
+    category === '鐵製門窗' ||
     category === '工作陽台三合一門'
   ) {
     return 'three_sides';
@@ -108,6 +114,7 @@ type QuoteItemRole =
   | 'wood_door_base'
   | 'entry_door'
   | 'fire_door'
+  | 'elevator_door'
   | 'metal_frame';
 
 /**
@@ -201,6 +208,17 @@ export function findBestBillingItemForRole(
             Boolean(b.source_keys?.includes('fire_door_m'))
         ) ||
         byPredicate((_, n) => n.includes('一般型'))
+      );
+
+    case 'elevator_door':
+      return (
+        billingItems.find((b) => b.enabled && (b.name || '').replace(/\s+/g, '').includes('電梯門')) ||
+        byPredicate(
+          (b, n) =>
+            n.includes('金屬門') ||
+            n.includes('一般型') ||
+            Boolean(b.source_keys?.includes('metal_frame_m'))
+        )
       );
 
     case 'metal_frame':
@@ -301,9 +319,23 @@ export function buildDefaultAllocationsForCategory(
   const woodBase = findBestBillingItemForRole(billingItems, 'wood_door_base');
   const entryDoor = findBestBillingItemForRole(billingItems, 'entry_door');
   const fireDoor = findBestBillingItemForRole(billingItems, 'fire_door');
+  const elevatorDoor = findBestBillingItemForRole(billingItems, 'elevator_door');
   const metalFrame = findBestBillingItemForRole(billingItems, 'metal_frame');
 
-  if (category === '鋁門窗') {
+  // 1. 廁所窗：鋁門窗矽膠 (×1) + 浴廚室內門窗矽膠 (×1) + 鋁窗拆紙工程 (×1)
+  if (category === '廁所窗') {
+    pushOrMerge(alumSilicone, 'four_sides', 1);
+    pushOrMerge(bathKitchen, 'four_sides', 1);
+    pushOrMerge(alumPeel, 'area_cai', 1);
+    return result;
+  }
+
+  // 2. 一般鋁窗類：落地窗、房間窗 / 工作陽台二次窗 / 梯廳排煙窗
+  if (
+    category === '落地窗、房間窗' ||
+    category === '工作陽台二次窗' ||
+    category === '梯廳排煙窗'
+  ) {
     pushOrMerge(alumSilicone, 'four_sides', 1);
     if (options?.isWetZone) {
       pushOrMerge(bathKitchen, 'four_sides', 1);
@@ -312,6 +344,7 @@ export function buildDefaultAllocationsForCategory(
     return result;
   }
 
+  // 3. 工作陽台三合一門：鋁門窗矽膠 (×1) + 浴廚室內門窗矽膠 (×1) + 鋁窗拆紙工程 (×1)
   if (category === '工作陽台三合一門') {
     pushOrMerge(alumSilicone, 'three_sides', 1);
     pushOrMerge(bathKitchen, 'three_sides', 1);
@@ -319,23 +352,30 @@ export function buildDefaultAllocationsForCategory(
     return result;
   }
 
-  if (category === '廁所木門' || category === '房間木門' || category === '廚房門') {
+  // 4. 木門類（廁所木門 / 房間木門 / 廚房木門）：浴廚室內門窗矽膠 (三邊 × 2次) + 木門框底座矽膠 (×1)
+  if (category === '廁所木門' || category === '房間木門' || category === '廚房木門') {
     pushOrMerge(bathKitchen, 'three_sides', 2);
     pushOrMerge(woodBase, 'count', 1);
     return result;
   }
 
-  if (category === '玄關大門') {
+  // 5. 玄關門 / 梯廳防火門 / 電梯門 / 鐵製門窗
+  if (category === '玄關門') {
     pushOrMerge(entryDoor, 'three_sides', 1);
     return result;
   }
 
-  if (category === '防火門') {
+  if (category === '梯廳防火門') {
     pushOrMerge(fireDoor, 'three_sides', 1);
     return result;
   }
 
-  if (category === '金屬門框') {
+  if (category === '電梯門') {
+    pushOrMerge(elevatorDoor, 'three_sides', 1);
+    return result;
+  }
+
+  if (category === '鐵製門窗') {
     pushOrMerge(metalFrame, 'three_sides', 1);
     return result;
   }
@@ -390,7 +430,7 @@ export function applyDefaultAllocationsToWorkspace(
         return m;
       }
       const entry = nextSchedule[m.code];
-      const effCat = m.override_category ?? entry?.category ?? '鋁門窗';
+      const effCat = m.override_category ?? entry?.category ?? '落地窗、房間窗';
       if (m.override_category && entry && m.override_category !== entry.category) {
         return {
           ...m,
@@ -405,7 +445,7 @@ export function applyDefaultAllocationsToWorkspace(
         };
       }
       if (
-        effCat === '鋁門窗' &&
+        (effCat === '落地窗、房間窗' || effCat === '工作陽台二次窗') &&
         entry &&
         !isScheduleEntryWetZone(entry) &&
         isMarkerInWetSpace(m, fl)
@@ -413,7 +453,7 @@ export function applyDefaultAllocationsToWorkspace(
         return {
           ...m,
           override_quote_allocations: buildDefaultAllocationsForCategory(
-            '鋁門窗',
+            effCat,
             state.billing_items,
             {
               isWetZone: true,

@@ -474,7 +474,12 @@ function buildSourceBreakdownLine(
 
   if (sourceKey === 'alum_exterior_m') {
     const rows = matrix_rows.filter(
-      (r) => r.category === '鋁門窗' || r.category === '工作陽台三合一門'
+      (r) =>
+        r.category === '落地窗、房間窗' ||
+        r.category === '工作陽台二次窗' ||
+        r.category === '廁所窗' ||
+        r.category === '梯廳排煙窗' ||
+        r.category === '工作陽台三合一門'
     );
     const s = summarizeCodes(rows, (r) => r.exterior_m);
     return {
@@ -484,7 +489,14 @@ function buildSourceBreakdownLine(
     };
   }
   if (sourceKey === 'alum_interior_m') {
-    const rows = matrix_rows.filter((r) => r.category === '鋁門窗' && r.need_interior_caulk);
+    const rows = matrix_rows.filter(
+      (r) =>
+        (r.category === '落地窗、房間窗' ||
+          r.category === '工作陽台二次窗' ||
+          r.category === '廁所窗' ||
+          r.category === '梯廳排煙窗') &&
+        r.need_interior_caulk
+    );
     const s = summarizeCodes(rows, (r) => r.interior_m);
     return {
       label: '鋁門窗（含室內側）',
@@ -494,7 +506,12 @@ function buildSourceBreakdownLine(
   }
   if (sourceKey === 'alum_cai') {
     const rows = matrix_rows.filter(
-      (r) => r.category === '鋁門窗' || r.category === '工作陽台三合一門'
+      (r) =>
+        r.category === '落地窗、房間窗' ||
+        r.category === '工作陽台二次窗' ||
+        r.category === '廁所窗' ||
+        r.category === '梯廳排煙窗' ||
+        r.category === '工作陽台三合一門'
     );
     const s = summarizeCodes(rows, (r) => r.cai);
     return {
@@ -533,30 +550,32 @@ function buildSourceBreakdownLine(
     };
   }
   if (sourceKey === 'entry_door_m') {
-    const rows = matrix_rows.filter((r) => r.category === '玄關大門');
+    const rows = matrix_rows.filter((r) => r.category === '玄關門');
     const s = summarizeCodes(rows, (r) => r.total_m);
     return {
-      label: '玄關大門',
+      label: '玄關門',
       detail: s.codesText,
       valueText: `${cad_metrics.entry_door_m.toLocaleString()} 米`,
     };
   }
   if (sourceKey === 'fire_door_m') {
-    const rows = matrix_rows.filter((r) => r.category === '防火門');
+    const rows = matrix_rows.filter((r) => r.category === '梯廳防火門');
     const s = summarizeCodes(rows, (r) => r.total_m);
     return {
-      label: '防火門',
+      label: '梯廳防火門',
       detail: s.codesText,
       valueText: `${cad_metrics.fire_door_m.toLocaleString()} 米`,
     };
   }
   if (sourceKey === 'metal_frame_m' || sourceKey === 'metal_frame_cnt') {
-    const rows = matrix_rows.filter((r) => r.category === '金屬門框');
+    const rows = matrix_rows.filter(
+      (r) => r.category === '鐵製門窗' || r.category === '電梯門'
+    );
     const s = summarizeCodes(rows, (r) =>
       sourceKey === 'metal_frame_cnt' ? r.total_qty : r.total_m
     );
     return {
-      label: sourceKey === 'metal_frame_cnt' ? '金屬門框（樘數）' : '金屬門框',
+      label: sourceKey === 'metal_frame_cnt' ? '鐵製門窗／電梯門（樘數）' : '鐵製門窗／電梯門',
       detail: s.codesText,
       valueText:
         sourceKey === 'metal_frame_cnt'
@@ -565,12 +584,12 @@ function buildSourceBreakdownLine(
     };
   }
   if (sourceKey === 'kitchen_door_m' || sourceKey === 'kitchen_door_cnt') {
-    const rows = matrix_rows.filter((r) => r.category === '廚房門');
+    const rows = matrix_rows.filter((r) => r.category === '廚房木門');
     const s = summarizeCodes(rows, (r) =>
       sourceKey === 'kitchen_door_cnt' ? r.total_qty : r.total_m
     );
     return {
-      label: sourceKey === 'kitchen_door_cnt' ? '廚房門（樘數）' : '廚房門',
+      label: sourceKey === 'kitchen_door_cnt' ? '廚房木門（樘數）' : '廚房木門',
       detail: s.codesText,
       valueText:
         sourceKey === 'kitchen_door_cnt'

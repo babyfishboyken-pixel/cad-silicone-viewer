@@ -27,6 +27,7 @@ import {
 import {
   collectCustomCategories,
   isDefaultCategory,
+  migrateLegacyCategoryName,
   syncCustomCategoriesAndBilling,
 } from './categories';
 import { isPublicUnit } from './geometry';
@@ -37,90 +38,91 @@ import { applyDefaultAllocationsToWorkspace } from './quoteAllocations';
 // =========================================================================
 
 const DESKTOP_CAT_TO_VIEWER: Record<string, DoorCategory> = {
-  aluminum_window: '鋁門窗',
-  exterior_window: '鋁門窗',
-  鋁門窗: '鋁門窗',
+  aluminum_window: '落地窗、房間窗',
+  exterior_window: '落地窗、房間窗',
+  '落地窗、房間窗': '落地窗、房間窗',
   three_in_one_door: '工作陽台三合一門',
   三合一門: '工作陽台三合一門',
   工作陽台三合一門: '工作陽台三合一門',
+  工作陽台二次窗: '工作陽台二次窗',
+  廁所窗: '廁所窗',
   bath_door: '廁所木門',
   廁所門: '廁所木門',
   廁所木門: '廁所木門',
   room_door: '房間木門',
   房間門: '房間木門',
   房間木門: '房間木門',
-  kitchen_door: '廚房門',
-  廚房門: '廚房門',
-  metal_frame: '金屬門框',
-  metal_door: '金屬門框',
-  金屬門框: '金屬門框',
-  金屬門: '金屬門框',
-  entrance_door: '玄關大門',
-  玄關門: '玄關大門',
-  玄關大門: '玄關大門',
-  fire_door_double: '防火門',
-  fire_door_single: '防火門',
-  fire_door: '防火門',
-  排煙防火門: '防火門',
-  安全梯防火門: '防火門',
-  防火門: '防火門',
-  shower_door: '其他',
-  淋浴拉門: '其他',
-  其他: '其他',
+  kitchen_door: '廚房木門',
+  廚房門: '廚房木門',
+  廚房木門: '廚房木門',
+  entrance_door: '玄關門',
+  玄關門: '玄關門',
+  玄關大門: '玄關門',
+  fire_door_double: '梯廳防火門',
+  fire_door_single: '梯廳防火門',
+  fire_door: '梯廳防火門',
+  排煙防火門: '梯廳防火門',
+  安全梯防火門: '梯廳防火門',
+  防火門: '梯廳防火門',
+  梯廳防火門: '梯廳防火門',
+  梯廳排煙窗: '梯廳排煙窗',
+  電梯門: '電梯門',
+  metal_frame: '鐵製門窗',
+  metal_door: '鐵製門窗',
+  金屬門框: '鐵製門窗',
+  金屬門: '鐵製門窗',
+  鐵製門窗: '鐵製門窗',
+  shower_door: '鐵製門窗',
+  淋浴拉門: '鐵製門窗',
+  其他: '鐵製門窗',
 };
 
 const VIEWER_CAT_TO_DESKTOP: Record<string, string> = {
-  鋁門窗: 'aluminum_window',
+  '落地窗、房間窗': 'aluminum_window',
   工作陽台三合一門: 'three_in_one_door',
+  工作陽台二次窗: 'aluminum_window',
+  廁所窗: 'aluminum_window',
   廁所木門: 'bath_door',
   房間木門: 'room_door',
-  廚房門: 'kitchen_door',
-  金屬門框: 'metal_frame',
-  玄關大門: 'entrance_door',
-  防火門: 'fire_door_double',
-  其他: 'shower_door',
+  廚房木門: 'kitchen_door',
+  玄關門: 'entrance_door',
+  梯廳防火門: 'fire_door_double',
+  梯廳排煙窗: 'aluminum_window',
+  電梯門: 'metal_frame',
+  鐵製門窗: 'metal_frame',
 };
 
 function mapDesktopCategory(
   rawCat: unknown,
   rawLabel?: unknown,
-  customCategories?: Set<string>
+  customCategories?: Set<string>,
+  rawNote?: unknown
 ): DoorCategory {
-  // 1. Respect explicit user-defined custom categories first (before built-in alias mapping)
+  const labelStr = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+  const noteStr = typeof rawNote === 'string' ? rawNote.trim() : '';
+  const catStr = typeof rawCat === 'string' ? rawCat.trim() : '';
+
+  // 1. Respect explicit user-defined custom categories first
   if (customCategories && customCategories.size > 0) {
-    if (typeof rawLabel === 'string' && customCategories.has(rawLabel.trim())) {
-      return rawLabel.trim();
-    }
-    if (typeof rawCat === 'string' && customCategories.has(rawCat.trim())) {
-      return rawCat.trim();
-    }
+    if (labelStr && customCategories.has(labelStr)) return labelStr;
+    if (catStr && customCategories.has(catStr)) return catStr;
   }
 
-  if (typeof rawCat === 'string' && rawCat.trim()) {
-    const key = rawCat.trim();
-    if (DESKTOP_CAT_TO_VIEWER[key]) return DESKTOP_CAT_TO_VIEWER[key];
-    // Preserve unknown custom Chinese category names verbatim
-    if (/[\u4e00-\u9fff]/.test(key) && !isDefaultCategory(key)) {
-      if (key.includes('鋁') && key.includes('窗')) return '鋁門窗';
-      if (key.includes('三合一')) return '工作陽台三合一門';
-      if (key.includes('廁') || key.includes('浴')) return '廁所木門';
-      if (key.includes('玄關') || key.includes('大門')) return '玄關大門';
-      if (key.includes('防火') || key.includes('逃生') || key.includes('安全梯')) return '防火門';
-      return key;
+  // 2. Smooth migration of all legacy / desktop categories into the 12 standard physical categories
+  if (catStr) {
+    if (catStr === '鋁門窗' || catStr === 'aluminum_window' || catStr === 'exterior_window') {
+      return migrateLegacyCategoryName(catStr, labelStr, noteStr);
     }
-    if (key.includes('鋁') || key.includes('窗')) return '鋁門窗';
-    if (key.includes('三合一')) return '工作陽台三合一門';
-    if (key.includes('廁') || key.includes('浴')) return '廁所木門';
-    if (key.includes('廚')) return '廚房門';
-    if (key.includes('金屬')) return '金屬門框';
-    if (key.includes('房') || key.includes('臥')) return '房間木門';
-    if (key.includes('玄關') || key.includes('大門')) return '玄關大門';
-    if (key.includes('防火') || key.includes('逃生') || key.includes('安全梯')) return '防火門';
+    if (DESKTOP_CAT_TO_VIEWER[catStr]) {
+      return DESKTOP_CAT_TO_VIEWER[catStr];
+    }
+    return migrateLegacyCategoryName(catStr, labelStr, noteStr);
   }
-  if (typeof rawLabel === 'string' && rawLabel.trim()) {
-    return mapDesktopCategory(rawLabel, undefined, customCategories);
+
+  if (labelStr) {
+    return migrateLegacyCategoryName(labelStr, labelStr, noteStr);
   }
-  return '其他';
+  return '鐵製門窗';
 }
 
 function mapResponsibility(val: unknown): ResponsibilityStatus {
@@ -506,7 +508,12 @@ function parseScheduleDict(
       if (!o) continue;
       const code = String(o.code ?? '').trim();
       if (!code) continue;
-      const cat = mapDesktopCategory(o.category, o.category_label, customCategories);
+      const cat = mapDesktopCategory(
+        o.category,
+        o.category_label ?? o.label ?? o.description,
+        customCategories,
+        o.note ?? o.source_note
+      );
       dict[code] = {
         code,
         label: String(o.label ?? o.description ?? o.category_label ?? ''),
@@ -528,7 +535,12 @@ function parseScheduleDict(
         if (!o) continue;
         const code = String(o.code ?? key).trim();
         if (!code) continue;
-        const cat = mapDesktopCategory(o.category, o.category_label, customCategories);
+        const cat = mapDesktopCategory(
+        o.category,
+        o.category_label ?? o.label ?? o.description,
+        customCategories,
+        o.note ?? o.source_note
+      );
         dict[code] = {
           code,
           label: String(o.label ?? o.description ?? o.category_label ?? ''),
@@ -1078,30 +1090,78 @@ export function adaptCloudPayloadToWorkspace(
   // 2. Parse schedule_dict (array or object, plus auto-synthesize from markers)
   const schedule_dict = parseScheduleDict(ws.schedule_dict, allFloors, customCategoriesSet);
 
-  // 3. Collect unified units_list
+  // 3. Collect unified units_list while STRICTLY excluding deletedUnits blacklist!
+  const rawDeleted = Array.isArray(ws.deletedUnits)
+    ? ws.deletedUnits
+    : Array.isArray(ws.deleted_units)
+      ? ws.deleted_units
+      : [];
+  const deletedUnits: string[] = Array.from(
+    new Set(
+      rawDeleted
+        .filter((u): u is string => typeof u === 'string' && u.trim() !== '')
+        .map((u) => u.trim())
+        .filter((u) => !isPublicUnit(u))
+    )
+  );
+  const deletedSet = new Set<string>(deletedUnits);
+
+  // Clean deleted units out of all floors' unit_markers, zones, markers & bathrooms
+  const publicFallback = '公設/梯廳';
+  if (deletedSet.size > 0) {
+    for (const fl of allFloors) {
+      if (fl.unit_markers) {
+        fl.unit_markers = fl.unit_markers.filter((u) => !deletedSet.has(u.unit));
+      }
+      fl.zones = fl.zones.filter((z) => !deletedSet.has(z.unit));
+      fl.markers = fl.markers.map((m) => {
+        const nextM = { ...m };
+        if (deletedSet.has(nextM.unit)) nextM.unit = publicFallback;
+        if (nextM.override_unit && deletedSet.has(nextM.override_unit)) {
+          nextM.override_unit = publicFallback;
+        }
+        return nextM;
+      });
+      fl.bathrooms = fl.bathrooms.map((b) => {
+        const nextB = { ...b };
+        if (deletedSet.has(nextB.unit)) nextB.unit = publicFallback;
+        if (nextB.override_unit && deletedSet.has(nextB.override_unit)) {
+          nextB.override_unit = publicFallback;
+        }
+        return nextB;
+      });
+    }
+  }
+
   const unitSet = new Set<string>();
-  const rawUnitsList = Array.isArray(ws.units_list)
-    ? ws.units_list
+  const hasExplicitUnitsList = Array.isArray(ws.units_list) && ws.units_list.length > 0;
+  const rawUnitsList = hasExplicitUnitsList
+    ? (ws.units_list as unknown[])
     : Array.isArray(asObj(payload.space_bases)?.units)
       ? (asObj(payload.space_bases)!.units as unknown[])
       : [];
   for (const u of rawUnitsList) {
-    if (typeof u === 'string' && u.trim()) unitSet.add(u.trim());
+    if (typeof u === 'string' && u.trim() && !deletedSet.has(u.trim())) {
+      unitSet.add(u.trim());
+    }
   }
-  for (const fl of allFloors) {
-    for (const m of fl.markers) {
-      if (m.unit) unitSet.add(m.unit);
-      if (m.override_unit) unitSet.add(m.override_unit);
-    }
-    for (const b of fl.bathrooms) {
-      if (b.unit) unitSet.add(b.unit);
-    }
-    for (const z of fl.zones) {
-      if (z.unit) unitSet.add(z.unit);
+  // Only infer units from floor markers/baths/zones if ws.units_list wasn't explicitly curated
+  if (!hasExplicitUnitsList) {
+    for (const fl of allFloors) {
+      for (const m of fl.markers) {
+        if (m.unit && !deletedSet.has(m.unit)) unitSet.add(m.unit);
+        if (m.override_unit && !deletedSet.has(m.override_unit)) unitSet.add(m.override_unit);
+      }
+      for (const b of fl.bathrooms) {
+        if (b.unit && !deletedSet.has(b.unit)) unitSet.add(b.unit);
+      }
+      for (const z of fl.zones) {
+        if (z.unit && !deletedSet.has(z.unit)) unitSet.add(z.unit);
+      }
     }
   }
   if (!Array.from(unitSet).some((u) => isPublicUnit(u))) {
-    unitSet.add('公設/梯廳');
+    unitSet.add(publicFallback);
   }
   const units_list = naturalSortUnits(unitSet);
 
@@ -1145,6 +1205,7 @@ export function adaptCloudPayloadToWorkspace(
       typeof ws.active_quote_template_id === 'string' && ws.active_quote_template_id.trim()
         ? ws.active_quote_template_id.trim()
         : null,
+    deletedUnits,
     units_list,
     schedule_dict,
     standard_floor: standardFloor,
@@ -1231,7 +1292,13 @@ export function buildGasSavePayload(
         description: entry?.label || `${r.category} ${Math.round(r.width * 100)}*${Math.round(r.height * 100)}`,
         height_m: r.height,
         width_m: r.width,
-        formula: r.category === '鋁門窗' ? '(H + W) * 2' : 'H * 2 + W',
+        formula:
+      r.category === '落地窗、房間窗' ||
+      r.category === '工作陽台二次窗' ||
+      r.category === '廁所窗' ||
+      r.category === '梯廳排煙窗'
+        ? '(H + W) * 2'
+        : 'H * 2 + W',
         unit_size: singleMeasure,
         unit_counts: { [r.unit]: r.qty_per_floor },
         per_floor_qty: r.qty_per_floor,
@@ -1448,6 +1515,7 @@ export function buildGasSavePayload(
     standard_floor_id: state.standard_floor.id,
     standard_floors_count: space_bases.standard_floors,
     units_list: state.units_list,
+    deletedUnits: state.deletedUnits || [],
     space_base_overrides: state.space_base_overrides,
     floors: [
       serializeFloor(state.standard_floor),

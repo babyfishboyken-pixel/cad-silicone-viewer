@@ -91,9 +91,15 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
           let fireCnt = 0;
           for (const m of activeMarkers) {
             const spec = getEffectiveMarkerSchedule(m, scheduleDict);
-            if (spec.category === '鋁門窗' || spec.category === '工作陽台三合一門') {
+            if (
+              spec.category === '落地窗、房間窗' ||
+              spec.category === '工作陽台二次窗' ||
+              spec.category === '廁所窗' ||
+              spec.category === '梯廳排煙窗' ||
+              spec.category === '工作陽台三合一門'
+            ) {
               alumM += 2 * (spec.width + spec.height) * (spec.need_interior_caulk ? 2 : 1);
-            } else if (spec.category === '防火門') {
+            } else if (spec.category === '梯廳防火門') {
               fireCnt += 1;
             }
           }

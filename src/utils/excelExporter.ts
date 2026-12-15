@@ -69,7 +69,7 @@ function buildCadDetailWorksheet(sheet: BillingItemSheetData): {
     [`${sheet.itemName}（單價 $${sheet.unitPrice}/${sheet.unit} · 損耗係數 ${sheet.lossFactor}）`],
     [
       '圖面編號',
-      '品項說明',
+      '分類',
       '高(m)',
       '寬(m)',
       '計算基準',
@@ -107,8 +107,8 @@ function buildCadDetailWorksheet(sheet: BillingItemSheetData): {
   } else {
     for (const r of sheet.cadRows) {
       aoa.push([
-        r.code,
-        r.label,
+        r.isPerMarkerOverride ? `${r.code} (局部客製)` : r.code,
+        r.category,
         r.height,
         r.width,
         PERIMETER_MODE_SHORT_LABELS[r.perimeterMode],

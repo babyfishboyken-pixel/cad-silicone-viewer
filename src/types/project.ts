@@ -1,13 +1,16 @@
 export const DEFAULT_DOOR_CATEGORIES = [
-  '鋁門窗',
-  '玄關大門',
-  '防火門',
-  '金屬門框',
+  '落地窗、房間窗',
+  '工作陽台三合一門',
+  '工作陽台二次窗',
+  '廁所窗',
   '廁所木門',
   '房間木門',
-  '廚房門',
-  '工作陽台三合一門',
-  '其他',
+  '廚房木門',
+  '玄關門',
+  '梯廳防火門',
+  '梯廳排煙窗',
+  '電梯門',
+  '鐵製門窗',
 ] as const;
 
 export type DefaultDoorCategory = (typeof DEFAULT_DOOR_CATEGORIES)[number];
@@ -230,6 +233,7 @@ export interface WorkspaceState {
   include_pending_in_total?: boolean;
   custom_categories?: string[];
   active_quote_template_id?: string | null;
+  deletedUnits?: string[];
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;
   standard_floor: FloorPlanData;
@@ -361,6 +365,7 @@ export interface AllocationMatrixRow {
   totalQty: number;
   totalMeasure: number;
   isPerMarkerOverride?: boolean;
+  overrideMarkerIds?: string[];
 }
 
 export interface EquipmentMatrixRow {

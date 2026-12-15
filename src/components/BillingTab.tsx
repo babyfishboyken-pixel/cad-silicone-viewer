@@ -15,10 +15,12 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  AllocationMatrixRow,
   BillingItemConfig,
   BlockLinkMode,
   ComputedBillingRow,
   ComputedProjectResult,
+  PerimeterMode,
   QuoteTemplate,
   SanitaryMode,
 } from '../types/project';
@@ -29,8 +31,26 @@ import {
   inferSourceKeysFromItem,
 } from '../utils/billingSources';
 import { evaluateBillingItem, roundTo } from '../utils/calcEngine';
+import { getCategoryBadgeClass } from '../utils/categories';
 import { isPublicUnit } from '../utils/geometry';
-import { PERIMETER_MODE_SHORT_LABELS } from '../utils/quoteAllocations';
+import {
+  computeSingleAllocationMeasure,
+  PERIMETER_MODE_LABELS,
+  PERIMETER_MODE_SHORT_LABELS,
+} from '../utils/quoteAllocations';
+import { useLongPressManager } from '../utils/useLongPress';
+
+export interface AllocationRuleUpdateParams {
+  billingItemId: string;
+  billingItemName: string;
+  code: string;
+  isPerMarkerOverride: boolean;
+  overrideMarkerIds?: string[];
+  oldPerimeterMode: PerimeterMode;
+  oldMultiplier: number;
+  nextPerimeterMode: PerimeterMode;
+  nextMultiplier: number;
+}
 
 interface BillingTabProps {
   billingItems: BillingItemConfig[];
@@ -41,6 +61,7 @@ interface BillingTabProps {
   activeQuoteTemplateId: string | null;
   isSavingCloud: boolean;
   onUpdateBillingItem: (item: BillingItemConfig, saveCloudImmediately?: boolean) => void;
+  onUpdateAllocationRule: (params: AllocationRuleUpdateParams) => void;
   onDeleteBillingItem: (itemId: string) => void;
   onApplyQuoteTemplate: (template: QuoteTemplate) => void;
   onOpenQuoteManager: () => void;
@@ -57,6 +78,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   activeQuoteTemplateId,
   isSavingCloud,
   onUpdateBillingItem,
+  onUpdateAllocationRule,
   onDeleteBillingItem,
   onApplyQuoteTemplate,
   onOpenQuoteManager,
@@ -67,6 +89,16 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   const [editingItem, setEditingItem] = useState<BillingItemConfig | null>(null);
   const [pendingSwitchTemplate, setPendingSwitchTemplate] = useState<QuoteTemplate | null>(null);
   const [syncingPriceToTemplate, setSyncingPriceToTemplate] = useState(false);
+
+  // Long-press Multiplier & Formula Modal State (for CAD detail sheet rows)
+  const [ruleModal, setRuleModal] = useState<{
+    billingItemId: string;
+    billingItemName: string;
+    billingItemUnit: string;
+    row: AllocationMatrixRow;
+    nextPerimeterMode: PerimeterMode;
+    nextMultiplier: number;
+  } | null>(null);
 
   const activeQuoteTemplate = useMemo(
     () => quoteTemplates.find((t) => t.id === activeQuoteTemplateId) || null,
@@ -101,6 +133,19 @@ export const BillingTab: React.FC<BillingTabProps> = ({
       : null;
   const activeDetailSheet =
     activeDetailItem ? computed.item_sheets[activeDetailItem.id] || null : null;
+
+  const { pressingKey: pressingRuleRowKey, bindLongPress: bindRuleLongPress } =
+    useLongPressManager<AllocationMatrixRow>((row) => {
+      if (!activeDetailItem || !activeDetailSheet) return;
+      setRuleModal({
+        billingItemId: activeDetailItem.id,
+        billingItemName: activeDetailItem.name,
+        billingItemUnit: activeDetailItem.unit,
+        row,
+        nextPerimeterMode: row.perimeterMode,
+        nextMultiplier: row.multiplier,
+      });
+    });
 
   const allSourceOptions = useMemo(
     () =>
@@ -575,167 +620,202 @@ export const BillingTab: React.FC<BillingTabProps> = ({
           {/* CAD Door/Window Allocation Matrix Table */}
           {!activeDetailSheet.isEquipment ? (
             activeDetailSheet.cadRows.length > 0 ? (
-              <div className="rounded-2xl border border-slate-800 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
-                <div className="overflow-x-auto">
-                  <table className="w-full border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
-                        <th className="sticky left-0 z-10 bg-slate-900 py-2.5 pl-3 pr-2 text-left font-bold text-slate-200 border-r border-slate-800/80">
-                          圖面編號
-                        </th>
-                        <th className="py-2.5 px-2 text-left font-semibold text-slate-300">
-                          品項說明
-                        </th>
-                        <th className="py-2.5 px-2 text-right font-semibold">高</th>
-                        <th className="py-2.5 px-2 text-right font-semibold">寬</th>
-                        <th className="py-2.5 px-2 text-right font-semibold text-sky-300">
-                          單次尺寸
-                        </th>
-                        <th className="py-2.5 px-2 text-center font-semibold text-amber-300">
-                          次數
-                        </th>
-                        {activeDetailSheet.residentialUnits.map((u) => (
-                          <th
-                            key={u}
-                            className="py-2.5 px-2 text-center font-mono font-bold text-slate-200 bg-slate-900/70"
-                          >
-                            {u}
+              <div className="space-y-2">
+                <div className="text-[11px] text-slate-400 px-1">
+                  💡 <strong className="text-sky-300">長按任一列 0.45 秒（或電腦雙擊）</strong>調整該門窗的「施作次數」與「計算公式」
+                </div>
+                <div className="rounded-2xl border border-slate-800 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
+                          <th className="sticky left-0 z-20 bg-slate-900 py-2.5 pl-3 pr-2 text-left font-bold text-slate-200 border-r border-slate-800/80 w-[84px] min-w-[84px] max-w-[84px]">
+                            圖面編號
                           </th>
-                        ))}
-                        <th className="py-2.5 px-2 text-center font-semibold text-slate-400">
-                          公設
-                        </th>
-                        <th className="py-2.5 px-2 text-center font-semibold text-violet-300">
-                          非標準層
-                        </th>
-                        <th className="py-2.5 px-2 text-right font-semibold text-slate-300">
-                          每層數
-                        </th>
-                        <th className="py-2.5 px-2 text-right font-semibold text-slate-400">
-                          樓層數
-                        </th>
-                        <th className="py-2.5 px-2 text-right font-bold text-slate-100">
-                          總數
-                        </th>
-                        <th className="py-2.5 pl-2 pr-3 text-right font-bold text-emerald-300">
-                          總{activeDetailSheet.unit}
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/75">
-                      {activeDetailSheet.cadRows.map((r) => (
-                        <tr key={r.key} className="hover:bg-slate-900/60 transition whitespace-nowrap">
-                          <td className="sticky left-0 z-10 bg-slate-950 py-2 pl-3 pr-2 border-r border-slate-800/80 font-mono font-extrabold text-white">
-                            <div className="flex items-center gap-1">
-                              <span>{r.code}</span>
-                              {r.isPerMarkerOverride && (
-                                <span className="text-[9px] font-sans font-bold px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                                  局部
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-2 px-2 text-slate-300 max-w-[140px] truncate">
-                            {r.label}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono text-slate-300">
-                            {r.height.toFixed(2)}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono text-slate-300">
-                            {r.width.toFixed(2)}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono text-sky-300">
-                            <div>{r.singleSize}</div>
-                            <div className="text-[9.5px] font-sans text-slate-500">
-                              {PERIMETER_MODE_SHORT_LABELS[r.perimeterMode]}
-                            </div>
-                          </td>
-                          <td className="py-2 px-2 text-center font-mono">
-                            <span
-                              className={`px-1.5 py-0.5 rounded-md font-extrabold text-[11px] ${
-                                r.multiplier >= 2
-                                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
-                                  : 'bg-slate-800 text-slate-200'
+                          <th className="sticky left-[84px] z-20 bg-slate-900 py-2.5 px-2.5 text-left font-bold text-slate-200 border-r border-slate-700/90 whitespace-nowrap">
+                            分類
+                          </th>
+                          <th className="py-2.5 px-2 text-right font-semibold">高</th>
+                          <th className="py-2.5 px-2 text-right font-semibold">寬</th>
+                          <th className="py-2.5 px-2 text-right font-semibold text-sky-300">
+                            單次尺寸
+                          </th>
+                          <th className="py-2.5 px-2 text-center font-semibold text-amber-300">
+                            次數
+                          </th>
+                          {activeDetailSheet.residentialUnits.map((u) => (
+                            <th
+                              key={u}
+                              className="py-2.5 px-2 text-center font-mono font-bold text-slate-200 bg-slate-900/70"
+                            >
+                              {u}
+                            </th>
+                          ))}
+                          <th className="py-2.5 px-2 text-center font-semibold text-slate-400">
+                            公設
+                          </th>
+                          <th className="py-2.5 px-2 text-center font-semibold text-violet-300">
+                            非標準層
+                          </th>
+                          <th className="py-2.5 px-2 text-right font-semibold text-slate-300">
+                            每層數
+                          </th>
+                          <th className="py-2.5 px-2 text-right font-semibold text-slate-400">
+                            樓層數
+                          </th>
+                          <th className="py-2.5 px-2 text-right font-bold text-slate-100">
+                            總數
+                          </th>
+                          <th className="py-2.5 pl-2 pr-3 text-right font-bold text-emerald-300">
+                            總{activeDetailSheet.unit}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/75">
+                        {activeDetailSheet.cadRows.map((r) => {
+                          const isPressing = pressingRuleRowKey === r.key;
+                          const lpHandlers = bindRuleLongPress(r.key, r);
+                          return (
+                            <tr
+                              key={r.key}
+                              {...lpHandlers}
+                              className={`no-select-touch cursor-pointer transition whitespace-nowrap ${
+                                isPressing
+                                  ? 'long-press-ring bg-sky-500/20'
+                                  : 'hover:bg-slate-900/65'
                               }`}
                             >
-                              ×{r.multiplier}
-                            </span>
-                          </td>
-                          {activeDetailSheet.residentialUnits.map((u) => {
-                            const cnt = r.unitCounts[u] || 0;
-                            return (
                               <td
-                                key={u}
-                                className={`py-2 px-2 text-center font-mono ${
-                                  cnt > 0 ? 'text-white font-bold' : 'text-slate-700'
+                                className={`sticky left-0 z-10 py-2 pl-3 pr-2 border-r border-slate-800/80 font-mono font-extrabold text-white w-[84px] min-w-[84px] max-w-[84px] ${
+                                  isPressing ? 'bg-[#0e2238]' : 'bg-slate-950'
                                 }`}
                               >
-                                {cnt > 0 ? cnt : '—'}
+                                <div className="flex flex-col leading-tight">
+                                  <span>{r.code}</span>
+                                  {r.isPerMarkerOverride && (
+                                    <span className="text-[9px] font-sans font-bold text-amber-300">
+                                      (局部客製)
+                                    </span>
+                                  )}
+                                </div>
                               </td>
-                            );
-                          })}
+                              <td
+                                className={`sticky left-[84px] z-10 py-2 px-2.5 border-r border-slate-700/90 whitespace-nowrap ${
+                                  isPressing ? 'bg-[#0e2238]' : 'bg-slate-950'
+                                }`}
+                              >
+                                <span
+                                  className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full border whitespace-nowrap ${getCategoryBadgeClass(
+                                    r.category,
+                                    customCategories
+                                  )}`}
+                                >
+                                  {r.category}
+                                </span>
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono text-slate-300">
+                                {r.height.toFixed(2)}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono text-slate-300">
+                                {r.width.toFixed(2)}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono text-sky-300">
+                                <div>{r.singleSize}</div>
+                                <div className="text-[9.5px] font-sans text-slate-500">
+                                  {PERIMETER_MODE_SHORT_LABELS[r.perimeterMode]}
+                                </div>
+                              </td>
+                              <td className="py-2 px-2 text-center font-mono">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded-md font-extrabold text-[11px] ${
+                                    r.multiplier >= 2
+                                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
+                                      : 'bg-slate-800 text-slate-200'
+                                  }`}
+                                >
+                                  ×{r.multiplier}
+                                </span>
+                              </td>
+                              {activeDetailSheet.residentialUnits.map((u) => {
+                                const cnt = r.unitCounts[u] || 0;
+                                return (
+                                  <td
+                                    key={u}
+                                    className={`py-2 px-2 text-center font-mono ${
+                                      cnt > 0 ? 'text-white font-bold' : 'text-slate-700'
+                                    }`}
+                                  >
+                                    {cnt > 0 ? cnt : '—'}
+                                  </td>
+                                );
+                              })}
+                              <td
+                                className={`py-2 px-2 text-center font-mono ${
+                                  r.publicCount > 0 ? 'text-cyan-300 font-bold' : 'text-slate-700'
+                                }`}
+                              >
+                                {r.publicCount > 0 ? r.publicCount : '—'}
+                              </td>
+                              <td
+                                className={`py-2 px-2 text-center font-mono ${
+                                  r.nonStandardCount > 0
+                                    ? 'text-violet-300 font-bold'
+                                    : 'text-slate-700'
+                                }`}
+                              >
+                                {r.nonStandardCount > 0 ? r.nonStandardCount : '—'}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono text-slate-200 font-semibold">
+                                {r.perFloorCount}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono text-slate-400">
+                                {r.floors}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono font-bold text-white">
+                                {r.totalQty}
+                              </td>
+                              <td className="py-2 pl-2 pr-3 text-right font-mono font-extrabold text-emerald-300">
+                                {r.totalMeasure.toLocaleString()}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot className="border-t-2 border-slate-700 bg-slate-900/95 whitespace-nowrap">
+                        <tr>
                           <td
-                            className={`py-2 px-2 text-center font-mono ${
-                              r.publicCount > 0 ? 'text-cyan-300 font-bold' : 'text-slate-700'
-                            }`}
+                            colSpan={6 + activeDetailSheet.residentialUnits.length + 4}
+                            className="py-2.5 px-3 text-right text-xs font-bold text-slate-300"
                           >
-                            {r.publicCount > 0 ? r.publicCount : '—'}
+                            本分頁合計（共 {activeDetailSheet.cadRows.length} 列）
                           </td>
-                          <td
-                            className={`py-2 px-2 text-center font-mono ${
-                              r.nonStandardCount > 0 ? 'text-violet-300 font-bold' : 'text-slate-700'
-                            }`}
-                          >
-                            {r.nonStandardCount > 0 ? r.nonStandardCount : '—'}
+                          <td className="py-2.5 px-2 text-right font-mono font-extrabold text-white">
+                            {activeDetailSheet.totalQty.toLocaleString()}
                           </td>
-                          <td className="py-2 px-2 text-right font-mono text-slate-200 font-semibold">
-                            {r.perFloorCount}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono text-slate-400">
-                            {r.floors}
-                          </td>
-                          <td className="py-2 px-2 text-right font-mono font-bold text-white">
-                            {r.totalQty}
-                          </td>
-                          <td className="py-2 pl-2 pr-3 text-right font-mono font-extrabold text-emerald-300">
-                            {r.totalMeasure.toLocaleString()}
+                          <td className="py-2.5 pl-2 pr-3 text-right font-mono text-sm font-extrabold text-sky-300">
+                            {activeDetailSheet.totalMeasure.toLocaleString()}{' '}
+                            {activeDetailSheet.unit}
                           </td>
                         </tr>
-                      ))}
-                    </tbody>
-                    <tfoot className="border-t-2 border-slate-700 bg-slate-900/95 whitespace-nowrap">
-                      <tr>
-                        <td
-                          colSpan={6 + activeDetailSheet.residentialUnits.length + 4}
-                          className="py-2.5 px-3 text-right text-xs font-bold text-slate-300"
-                        >
-                          本分頁合計（共 {activeDetailSheet.cadRows.length} 列）
-                        </td>
-                        <td className="py-2.5 px-2 text-right font-mono font-extrabold text-white">
-                          {activeDetailSheet.totalQty.toLocaleString()}
-                        </td>
-                        <td className="py-2.5 pl-2 pr-3 text-right font-mono text-sm font-extrabold text-sky-300">
-                          {activeDetailSheet.totalMeasure.toLocaleString()} {activeDetailSheet.unit}
-                        </td>
-                      </tr>
-                      <tr className="border-t border-slate-800 bg-slate-950/90">
-                        <td
-                          colSpan={6 + activeDetailSheet.residentialUnits.length + 4}
-                          className="py-2.5 px-3 text-right text-xs text-slate-400 font-mono"
-                        >
-                          小計：{activeDetailSheet.totalMeasure.toLocaleString()}{' '}
-                          {activeDetailSheet.unit} × 損耗 {activeDetailSheet.lossFactor} × $
-                          {activeDetailSheet.unitPrice.toLocaleString()}/{activeDetailSheet.unit}
-                        </td>
-                        <td
-                          colSpan={2}
-                          className="py-2.5 pl-2 pr-3 text-right font-mono text-base font-extrabold text-emerald-300"
-                        >
-                          ${activeDetailSheet.amount.toLocaleString()}
-                        </td>
-                      </tr>
-                    </tfoot>
-                  </table>
+                        <tr className="border-t border-slate-800 bg-slate-950/90">
+                          <td
+                            colSpan={6 + activeDetailSheet.residentialUnits.length + 4}
+                            className="py-2.5 px-3 text-right text-xs text-slate-400 font-mono"
+                          >
+                            小計：{activeDetailSheet.totalMeasure.toLocaleString()}{' '}
+                            {activeDetailSheet.unit} × 損耗 {activeDetailSheet.lossFactor} × $
+                            {activeDetailSheet.unitPrice.toLocaleString()}/{activeDetailSheet.unit}
+                          </td>
+                          <td
+                            colSpan={2}
+                            className="py-2.5 pl-2 pr-3 text-right font-mono text-base font-extrabold text-emerald-300"
+                          >
+                            ${activeDetailSheet.amount.toLocaleString()}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
                 </div>
               </div>
             ) : (
@@ -1470,6 +1550,188 @@ export const BillingTab: React.FC<BillingTabProps> = ({
           </div>
         </div>
       )}
+
+      {/* ================================================================ */}
+      {/* LONG-PRESS MODAL: ADJUST MULTIPLIER & PERIMETER FORMULA          */}
+      {/* ================================================================ */}
+      {ruleModal && (() => {
+        const previewSingle = computeSingleAllocationMeasure(
+          ruleModal.row.width,
+          ruleModal.row.height,
+          ruleModal.nextPerimeterMode
+        );
+        const previewTotal = roundTo(
+          previewSingle * ruleModal.nextMultiplier * ruleModal.row.totalQty,
+          2
+        );
+        const modes: PerimeterMode[] = ['four_sides', 'three_sides', 'area_cai', 'count'];
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setRuleModal(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-sky-500/50 shadow-2xl p-5 space-y-4 safe-bottom"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 space-y-1">
+                  <div className="text-[11px] font-bold text-sky-400">
+                    調整次數與計算公式 · {ruleModal.billingItemName}
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-mono text-base font-extrabold text-white">
+                      {ruleModal.row.code}
+                    </span>
+                    {ruleModal.row.isPerMarkerOverride && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                        局部客製標點
+                      </span>
+                    )}
+                    <span
+                      className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                        ruleModal.row.category,
+                        customCategories
+                      )}`}
+                    >
+                      {ruleModal.row.category}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 font-mono">
+                    寬 {ruleModal.row.width.toFixed(2)}m × 高 {ruleModal.row.height.toFixed(2)}m · 總數{' '}
+                    {ruleModal.row.totalQty} 處
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRuleModal(null)}
+                  className="p-1.5 rounded-xl bg-slate-800 text-slate-400 hover:text-white shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* 1. Multiplier Selector */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-slate-200">施作次數 (multiplier)</label>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRuleModal({ ...ruleModal, nextMultiplier: 1 })}
+                    className={`py-2.5 px-2 rounded-xl border text-xs font-extrabold transition ${
+                      ruleModal.nextMultiplier === 1
+                        ? 'bg-sky-500 text-slate-950 border-sky-400 shadow'
+                        : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+                    }`}
+                  >
+                    ×1（單面）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRuleModal({ ...ruleModal, nextMultiplier: 2 })}
+                    className={`py-2.5 px-2 rounded-xl border text-xs font-extrabold transition ${
+                      ruleModal.nextMultiplier === 2
+                        ? 'bg-amber-400 text-slate-950 border-amber-300 shadow'
+                        : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
+                    }`}
+                  >
+                    ×2（雙面）
+                  </button>
+                  <div className="flex items-center rounded-xl bg-slate-950 border border-slate-700 px-2">
+                    <span className="text-[11px] text-slate-400 mr-1">×</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.5"
+                      aria-label="自訂施作次數"
+                      value={ruleModal.nextMultiplier}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (Number.isFinite(v) && v >= 0) {
+                          setRuleModal({ ...ruleModal, nextMultiplier: v });
+                        }
+                      }}
+                      className="w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Perimeter Formula Selector */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-slate-200">計算公式 (perimeterMode)</label>
+                <div className="grid grid-cols-1 gap-1.5">
+                  {modes.map((m) => {
+                    const active = ruleModal.nextPerimeterMode === m;
+                    const singleVal = computeSingleAllocationMeasure(
+                      ruleModal.row.width,
+                      ruleModal.row.height,
+                      m
+                    );
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setRuleModal({ ...ruleModal, nextPerimeterMode: m })}
+                        className={`px-3 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between transition ${
+                          active
+                            ? 'bg-sky-500/20 border-sky-400 text-sky-100'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <span>{PERIMETER_MODE_LABELS[m]}</span>
+                        <span className="font-mono text-sky-300">單次 {singleVal}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Live Formula Subtotal Preview */}
+              <div className="rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2.5 flex items-center justify-between text-xs">
+                <span className="text-slate-400 font-mono">
+                  {previewSingle} × {ruleModal.nextMultiplier}次 × {ruleModal.row.totalQty}處
+                </span>
+                <span className="font-mono text-sm font-extrabold text-emerald-300">
+                  ＝ {previewTotal.toLocaleString()} {ruleModal.billingItemUnit}
+                </span>
+              </div>
+
+              {/* Actions */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setRuleModal(null)}
+                  className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateAllocationRule({
+                      billingItemId: ruleModal.billingItemId,
+                      billingItemName: ruleModal.billingItemName,
+                      code: ruleModal.row.code,
+                      isPerMarkerOverride: Boolean(ruleModal.row.isPerMarkerOverride),
+                      overrideMarkerIds: ruleModal.row.overrideMarkerIds,
+                      oldPerimeterMode: ruleModal.row.perimeterMode,
+                      oldMultiplier: ruleModal.row.multiplier,
+                      nextPerimeterMode: ruleModal.nextPerimeterMode,
+                      nextMultiplier: ruleModal.nextMultiplier,
+                    });
+                    setRuleModal(null);
+                  }}
+                  className="py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold"
+                >
+                  套用並即時重算
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ================================================================ */}
       {/* CONFIRMATION MODAL FOR SWITCHING BUILDER QUOTE TEMPLATE          */}

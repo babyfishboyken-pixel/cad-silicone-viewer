@@ -8,14 +8,12 @@ import {
   Plus,
   Ruler,
   Search,
-  SlidersHorizontal,
   Sparkles,
   Tag,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
-  BillingItemConfig,
   ComputedSpaceBases,
   DoorCategory,
   FloorPlanData,
@@ -29,11 +27,6 @@ import {
   getCategoryBadgeClass,
   isDefaultCategory,
 } from '../utils/categories';
-import {
-  buildDefaultAllocationsForCategory,
-  isScheduleEntryWetZone,
-} from '../utils/quoteAllocations';
-import { QuoteAllocationsEditor } from './QuoteAllocationsEditor';
 
 type DetailFilterMode = 'all' | 'ignored' | 'active';
 
@@ -51,7 +44,6 @@ interface MarkerOccurrence {
 
 interface ScheduleTabProps {
   scheduleDict: Record<string, ScheduleEntry>;
-  billingItems: BillingItemConfig[];
   matrixRows: MatrixRow[];
   standardFloor: FloorPlanData;
   nonStandardFloors: FloorPlanData[];
@@ -71,7 +63,6 @@ export const CATEGORY_BADGE_COLORS = DEFAULT_CATEGORY_BADGE_COLORS;
 
 export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   scheduleDict,
-  billingItems,
   matrixRows,
   standardFloor,
   nonStandardFloors,
@@ -109,7 +100,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   const [newLabel, setNewLabel] = useState('');
   const [newW, setNewW] = useState('1.2');
   const [newH, setNewH] = useState('2.1');
-  const [newCat, setNewCat] = useState<DoorCategory>('鋁門窗');
+  const [newCat, setNewCat] = useState<DoorCategory>('落地窗、房間窗');
   const [newInt, setNewInt] = useState(true);
 
   // Aggregate usage metrics & per-marker occurrences (total / ignored / active) across all enabled floors
@@ -496,7 +487,11 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   const singlePerim = roundTo(2 * (entry.width + entry.height), 2);
                   const singleCai = roundTo(entry.width * entry.height * 10.89, 1);
                   const showCai =
-                    entry.category === '鋁門窗' || entry.category === '工作陽台三合一門';
+                    entry.category === '落地窗、房間窗' ||
+                    entry.category === '工作陽台二次窗' ||
+                    entry.category === '廁所窗' ||
+                    entry.category === '梯廳排煙窗' ||
+                    entry.category === '工作陽台三合一門';
 
                   return (
                     <React.Fragment key={entry.code}>
@@ -709,65 +704,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                                 </div>
                               </div>
 
-                              <div className="space-y-2.5">
-                                <div className="space-y-1">
-                                  <label className="text-[11px] font-medium text-slate-400 flex items-center gap-1">
-                                    <SlidersHorizontal className="w-3 h-3" />
-                                    物理分類（更改分類自動帶入對應預設掛載）
-                                  </label>
-                                  <select
-                                    value={entry.category}
-                                    aria-label={`${entry.code} 工項分類`}
-                                    onChange={(e) => {
-                                      if (e.target.value === ADD_CUSTOM_CATEGORY_SENTINEL) {
-                                        setCatPromptDraft('');
-                                        setCatPromptTarget({ type: 'entry', code: entry.code });
-                                      } else {
-                                        const nextCat = e.target.value as DoorCategory;
-                                        const nextAllocs = buildDefaultAllocationsForCategory(
-                                          nextCat,
-                                          billingItems,
-                                          {
-                                            isWetZone: isScheduleEntryWetZone(entry),
-                                            codePrefix: `alloc_${entry.code}`,
-                                          }
-                                        );
-                                        onUpdateEntry(entry.code, {
-                                          category: nextCat,
-                                          quoteAllocations: nextAllocs,
-                                        });
-                                      }
-                                    }}
-                                    className="w-full h-9 rounded-lg bg-slate-950 border border-slate-700 px-3 text-xs sm:text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
-                                  >
-                                    {allCategories.map((cat) => (
-                                      <option key={cat} value={cat}>
-                                        {cat}
-                                      </option>
-                                    ))}
-                                    <option value={ADD_CUSTOM_CATEGORY_SENTINEL}>
-                                      ＋ 新增自訂分類...
-                                    </option>
-                                  </select>
-                                </div>
-
-                                <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-2.5">
-                                  <QuoteAllocationsEditor
-                                    allocations={entry.quoteAllocations || []}
-                                    width={entry.width}
-                                    height={entry.height}
-                                    category={entry.category}
-                                    billingItems={billingItems}
-                                    onChange={(nextAllocs) =>
-                                      onUpdateEntry(entry.code, {
-                                        quoteAllocations: nextAllocs,
-                                      })
-                                    }
-                                    title={`${entry.code} 已掛載請款品項（品項 × 次數）`}
-                                  />
-                                </div>
-                              </div>
-
                               <div className="flex items-center justify-between text-[11px] text-slate-400 bg-slate-950/90 rounded-lg px-3 py-1.5 border border-slate-800">
                                 <span>
                                   單樘四邊周長：<strong className="font-mono text-slate-200">{singlePerim} M</strong>
@@ -775,6 +711,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                                 <span>
                                   單樘面積：<strong className="font-mono text-amber-300">{singleCai} 才</strong>
                                 </span>
+                              </div>
+                              <div className="text-[10.5px] text-slate-500">
+                                💡 分類與請款品項請於「標準層」長按標點或明細列調整；次數與公式請於「請款報價台」長按調整
                               </div>
                             </div>
                           </td>

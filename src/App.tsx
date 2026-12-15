@@ -17,7 +17,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { BillingTab } from './components/BillingTab';
+import { BillingTab, type AllocationRuleUpdateParams } from './components/BillingTab';
 import { DwgImportModal } from './components/DwgImportModal';
 import { EquipmentTab } from './components/EquipmentTab';
 import { FloorPlanTab } from './components/FloorPlanTab';
@@ -84,6 +84,7 @@ import {
   buildDefaultAllocationsForCategory,
   isScheduleEntryWetZone,
 } from './utils/quoteAllocations';
+import { isPublicUnit } from './utils/geometry';
 import {
   buildBillingItemsFromQuoteTemplate,
   mergeWithBuiltinQuoteTemplates,
@@ -698,21 +699,157 @@ export function App() {
   };
 
   const handleUpdateUnitsList = (nextUnits: string[]) => {
-    mutateWorkspace((prev) => ({
-      ...prev,
-      units_list: nextUnits,
-    }));
+    mutateWorkspace((prev) => {
+      const nextSet = new Set(nextUnits);
+      // Any unit explicitly re-added into units_list is removed from deletedUnits blacklist
+      const nextDeleted = (prev.deletedUnits || []).filter((u) => !nextSet.has(u));
+      return {
+        ...prev,
+        units_list: nextUnits,
+        deletedUnits: nextDeleted,
+      };
+    });
+  };
+
+  const handleDeleteUnits = (unitsToDelete: string[]) => {
+    const cleanTargets = unitsToDelete
+      .map((u) => u.trim())
+      .filter((u) => u.length > 0 && !isPublicUnit(u));
+    if (cleanTargets.length === 0) return;
+
+    const removeSet = new Set(cleanTargets);
+
+    mutateWorkspace((prev) => {
+      const publicFallback =
+        prev.units_list.find((u) => isPublicUnit(u)) || '公設/梯廳';
+
+      const cleanFloor = (fl: FloorPlanData): FloorPlanData => ({
+        ...fl,
+        unit_markers: fl.unit_markers
+          ? fl.unit_markers.filter((u) => !removeSet.has(u.unit))
+          : undefined,
+        zones: fl.zones.filter((z) => !removeSet.has(z.unit)),
+        markers: fl.markers.map((m) => {
+          const hitUnit = removeSet.has(m.unit);
+          const hitOv = Boolean(m.override_unit && removeSet.has(m.override_unit));
+          if (!hitUnit && !hitOv) return m;
+          return {
+            ...m,
+            unit: hitUnit ? publicFallback : m.unit,
+            override_unit: hitOv ? publicFallback : m.override_unit,
+          };
+        }),
+        bathrooms: fl.bathrooms.map((b) => {
+          const hitUnit = removeSet.has(b.unit);
+          const hitOv = Boolean(b.override_unit && removeSet.has(b.override_unit));
+          if (!hitUnit && !hitOv) return b;
+          return {
+            ...b,
+            unit: hitUnit ? publicFallback : b.unit,
+            override_unit: hitOv ? publicFallback : b.override_unit,
+          };
+        }),
+      });
+
+      const nextUnitsList = prev.units_list.filter((u) => !removeSet.has(u));
+      if (!nextUnitsList.some((u) => isPublicUnit(u))) {
+        nextUnitsList.push(publicFallback);
+      }
+      const nextDeleted = Array.from(
+        new Set([...(prev.deletedUnits || []), ...cleanTargets])
+      );
+
+      return {
+        ...prev,
+        units_list: nextUnitsList,
+        deletedUnits: nextDeleted,
+        standard_floor: cleanFloor(prev.standard_floor),
+        non_standard_floors: prev.non_standard_floors.map(cleanFloor),
+      };
+    });
   };
 
   const handleAddUnit = (unitName: string) => {
     mutateWorkspace((prev) => {
-      if (prev.units_list.includes(unitName)) return prev;
+      const nextDeleted = (prev.deletedUnits || []).filter((u) => u !== unitName);
+      if (prev.units_list.includes(unitName)) {
+        return { ...prev, deletedUnits: nextDeleted };
+      }
       const next = [...prev.units_list];
       const pubIdx = next.findIndex((u) => u.includes('公設'));
       if (pubIdx >= 0) next.splice(pubIdx, 0, unitName);
       else next.push(unitName);
-      return { ...prev, units_list: next };
+      return { ...prev, units_list: next, deletedUnits: nextDeleted };
     });
+  };
+
+  const handleUpdateAllocationRule = (params: AllocationRuleUpdateParams) => {
+    mutateWorkspace((prev) => {
+      const matchAlloc = (a: {
+        quoteItemId: string;
+        quoteItemName: string;
+        perimeterMode: string;
+        multiplier: number;
+      }) =>
+        (a.quoteItemId === params.billingItemId ||
+          a.quoteItemName.trim() === params.billingItemName.trim()) &&
+        a.perimeterMode === params.oldPerimeterMode &&
+        a.multiplier === params.oldMultiplier;
+
+      if (params.isPerMarkerOverride && params.overrideMarkerIds?.length) {
+        const targetIds = new Set(params.overrideMarkerIds);
+        const patchFloor = (fl: FloorPlanData): FloorPlanData => ({
+          ...fl,
+          markers: fl.markers.map((m) => {
+            if (!targetIds.has(m.id) || !Array.isArray(m.override_quote_allocations)) {
+              return m;
+            }
+            return {
+              ...m,
+              override_quote_allocations: m.override_quote_allocations.map((a) =>
+                matchAlloc(a)
+                  ? {
+                      ...a,
+                      perimeterMode: params.nextPerimeterMode,
+                      multiplier: params.nextMultiplier,
+                    }
+                  : a
+              ),
+            };
+          }),
+        });
+        return {
+          ...prev,
+          standard_floor: patchFloor(prev.standard_floor),
+          non_standard_floors: prev.non_standard_floors.map(patchFloor),
+        };
+      }
+
+      const entry = prev.schedule_dict[params.code];
+      if (!entry || !Array.isArray(entry.quoteAllocations)) return prev;
+      return {
+        ...prev,
+        schedule_dict: {
+          ...prev.schedule_dict,
+          [params.code]: {
+            ...entry,
+            quoteAllocations: entry.quoteAllocations.map((a) =>
+              matchAlloc(a)
+                ? {
+                    ...a,
+                    perimeterMode: params.nextPerimeterMode,
+                    multiplier: params.nextMultiplier,
+                  }
+                : a
+            ),
+          },
+        },
+      };
+    });
+    showToast(
+      'success',
+      `已更新 ${params.code}${params.isPerMarkerOverride ? ' (局部客製)' : ''}：×${params.nextMultiplier} 並即時重算`
+    );
   };
 
   const handleToggleMarkerIgnored = (
@@ -1193,6 +1330,7 @@ export function App() {
           <FloorPlanTab
             floor={workspace.standard_floor}
             unitsList={workspace.units_list}
+            deletedUnits={workspace.deletedUnits || []}
             scheduleDict={workspace.schedule_dict}
             billingItems={workspace.billing_items}
             customCategories={customCategories}
@@ -1203,6 +1341,7 @@ export function App() {
             onUpdateScheduleEntry={handleUpdateScheduleEntry}
             onAddUnit={handleAddUnit}
             onUpdateUnitsList={handleUpdateUnitsList}
+            onDeleteUnits={handleDeleteUnits}
             onAddCustomCategory={handleAddCustomCategory}
             onAddScheduleEntry={handleAddScheduleEntry}
             onChangeStdFloors={(n) =>
@@ -1234,7 +1373,6 @@ export function App() {
         {activeTab === 'schedule' && (
           <ScheduleTab
             scheduleDict={workspace.schedule_dict}
-            billingItems={workspace.billing_items}
             matrixRows={computed.matrix_rows}
             standardFloor={workspace.standard_floor}
             nonStandardFloors={workspace.non_standard_floors}
@@ -1276,6 +1414,7 @@ export function App() {
             activeQuoteTemplateId={workspace.active_quote_template_id ?? null}
             isSavingCloud={savingCloud}
             onUpdateBillingItem={handleUpdateBillingItem}
+            onUpdateAllocationRule={handleUpdateAllocationRule}
             onDeleteBillingItem={handleDeleteBillingItem}
             onApplyQuoteTemplate={handleApplyQuoteTemplate}
             onOpenQuoteManager={() => setQuoteManagerOpen(true)}
@@ -1291,9 +1430,8 @@ export function App() {
           <div className="max-w-6xl mx-auto">
             <FloorPlanTab
               floor={inspectedFloor}
-              unitsList={[...workspace.units_list, '店面A', '店面B'].filter(
-                (v, i, a) => a.indexOf(v) === i
-              )}
+              unitsList={workspace.units_list}
+              deletedUnits={workspace.deletedUnits || []}
               scheduleDict={workspace.schedule_dict}
               billingItems={workspace.billing_items}
               customCategories={customCategories}
@@ -1306,6 +1444,7 @@ export function App() {
               onUpdateScheduleEntry={handleUpdateScheduleEntry}
               onAddUnit={handleAddUnit}
               onUpdateUnitsList={handleUpdateUnitsList}
+              onDeleteUnits={handleDeleteUnits}
               onAddCustomCategory={handleAddCustomCategory}
               onAddScheduleEntry={handleAddScheduleEntry}
               headerBadge={`非標準層 ×${inspectedFloor.multiplier}`}
