@@ -2,6 +2,8 @@ import type {
   BillingItemConfig,
   BlockDefinition,
   BuilderTemplate,
+  CadLayer,
+  CadLineTuple,
   FloorPlanData,
   ScheduleEntry,
   WallSegment,
@@ -529,6 +531,85 @@ export function createDemoWorkspace(): WorkspaceState {
     { x1: 660, y1: 455, x2: 890, y2: 455, layer: 'partition', layerType: 'detail' },
   ];
 
+  const stdWallLines: CadLineTuple[] = stdWalls
+    .filter((w) => w.layerType === 'wall')
+    .map((w) => [w.x1, w.y1, w.x2, w.y2]);
+  const stdDetailLines: CadLineTuple[] = stdWalls
+    .filter((w) => w.layerType !== 'wall')
+    .map((w) => [w.x1, w.y1, w.x2, w.y2]);
+  const stdFurnMiscLines: CadLineTuple[] = [
+    // Furniture / balcony railing detail lines that users can test LAYOFF on
+    [45, 55, 105, 55],
+    [45, 55, 45, 110],
+    [105, 55, 105, 110],
+    [45, 110, 105, 110],
+    [290, 55, 355, 55],
+    [290, 55, 290, 110],
+    [355, 55, 355, 110],
+    [290, 110, 355, 110],
+    [530, 55, 595, 55],
+    [530, 110, 595, 110],
+    [770, 55, 835, 55],
+    [770, 110, 835, 110],
+    [55, 515, 140, 515],
+    [55, 560, 140, 560],
+    [380, 515, 465, 515],
+    [380, 560, 465, 560],
+  ];
+  const stdBeamLines: CadLineTuple[] = [
+    [20, 150, 980, 150],
+    [20, 310, 980, 310],
+    [20, 470, 980, 470],
+    [260, 40, 260, 580],
+    [500, 40, 500, 580],
+    [740, 40, 740, 580],
+  ];
+  const stdFarGridLines: CadLineTuple[] = [
+    // Far-outside construction axis lines (default hidden; proves visible-only Fit-to-View)
+    [-420, 310, 1420, 310],
+    [500, -320, 500, 940],
+    [-420, -320, 1420, -320],
+    [-420, 940, 1420, 940],
+  ];
+
+  const stdCadLayers: CadLayer[] = [
+    {
+      name: 'A-WALL',
+      role: 'wall',
+      isDashed: false,
+      defaultVisible: true,
+      lines: stdWallLines,
+    },
+    {
+      name: 'A-DETAIL',
+      role: 'detail',
+      isDashed: false,
+      defaultVisible: true,
+      lines: stdDetailLines,
+    },
+    {
+      name: 'A-FURN-MISC',
+      role: 'other',
+      isDashed: false,
+      defaultVisible: true,
+      lines: stdFurnMiscLines,
+    },
+    {
+      name: 'S-BEAM',
+      role: 'beam',
+      isDashed: true,
+      defaultVisible: false,
+      lines: stdBeamLines,
+    },
+    {
+      name: 'A-GRID-EXT',
+      role: 'beam',
+      isDashed: true,
+      defaultVisible: false,
+      lines: stdFarGridLines,
+    },
+  ];
+
   const stdFloor: FloorPlanData = {
     id: 'fl_std',
     name: '標準層 (3F~14F)',
@@ -537,6 +618,8 @@ export function createDemoWorkspace(): WorkspaceState {
     multiplier: 12,
     bounds: { minX: 0, minY: 0, maxX: 1000, maxY: 620 },
     walls: stdWalls,
+    cadLayers: stdCadLayers,
+    hiddenLayers: ['S-BEAM', 'A-GRID-EXT'],
     spaces: [
       // Top wing residential room labels
       { name: '客廳', x: 110, y: 80 },
@@ -766,6 +849,38 @@ export function createDemoWorkspace(): WorkspaceState {
     { x1: 580, y1: 220, x2: 580, y2: 360, layer: 'core', layerType: 'wall' },
   ];
 
+  const lobbyCadLayers: CadLayer[] = [
+    {
+      name: 'A-WALL',
+      role: 'wall',
+      isDashed: false,
+      defaultVisible: true,
+      lines: lobbyWalls
+        .filter((w) => w.layerType === 'wall')
+        .map((w) => [w.x1, w.y1, w.x2, w.y2]),
+    },
+    {
+      name: 'A-DETAIL',
+      role: 'detail',
+      isDashed: false,
+      defaultVisible: true,
+      lines: lobbyWalls
+        .filter((w) => w.layerType !== 'wall')
+        .map((w) => [w.x1, w.y1, w.x2, w.y2]),
+    },
+    {
+      name: 'S-BEAM',
+      role: 'beam',
+      isDashed: true,
+      defaultVisible: false,
+      lines: [
+        [60, 290, 940, 290],
+        [350, 60, 350, 540],
+        [650, 60, 650, 540],
+      ],
+    },
+  ];
+
   const non_standard_floors: FloorPlanData[] = [
     {
       id: 'fl_1f',
@@ -776,6 +891,8 @@ export function createDemoWorkspace(): WorkspaceState {
       hint: '挑高門廳與左右店面，含 2 間公設廁所',
       bounds: { minX: 0, minY: 0, maxX: 1000, maxY: 600 },
       walls: lobbyWalls,
+      cadLayers: lobbyCadLayers,
+      hiddenLayers: ['S-BEAM'],
       zones: [],
       markers: [
         { id: 'm_1f_gw1', code: 'GW1', x: 500, y: 540, unit: '公設' },

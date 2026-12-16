@@ -47,6 +47,18 @@ export interface Point2D {
 
 export type WallLayerType = 'wall' | 'detail';
 
+export type CadLayerRole = 'wall' | 'detail' | 'beam' | 'other';
+
+export type CadLineTuple = [number, number, number, number];
+
+export interface CadLayer {
+  name: string;
+  role: CadLayerRole;
+  isDashed?: boolean;
+  defaultVisible: boolean;
+  lines: CadLineTuple[];
+}
+
 export interface WallSegment {
   x1: number;
   y1: number;
@@ -122,6 +134,10 @@ export interface FloorPlanData {
     maxY: number;
   };
   walls: WallSegment[];
+  /** Modern multi-layer CAD geometry (undefined for legacy cloud saves) */
+  cadLayers?: CadLayer[];
+  /** Per-floor hidden CAD layer names persisted to cloud & IndexedDB */
+  hiddenLayers?: string[];
   spaces?: SpaceLabel[];
   unit_markers?: UnitMarkerLabel[];
   markers: FloorMarker[];

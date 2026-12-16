@@ -2,6 +2,9 @@ import type {
   BathroomMarker,
   BillingItemConfig,
   BlockLinkMode,
+  CadLayer,
+  CadLayerRole,
+  CadLineTuple,
   ComputedProjectResult,
   DoorCategory,
   FloorMarker,
@@ -193,6 +196,90 @@ function normalizeWallLayerType(raw: unknown): WallSegment['layerType'] {
   return undefined;
 }
 
+function normalizeCadLayerRole(raw: unknown, layerName?: string, isDashed?: boolean): CadLayerRole {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'wall' || s === 'structural' || s === 'column') return 'wall';
+  if (s === 'detail' || s === 'thin' || s === 'balcony' || s === 'door_arc' || s === 'partition') {
+    return 'detail';
+  }
+  if (s === 'beam' || s === 'girder' || s === 'dashed') return 'beam';
+  if (s === 'other' || s === 'misc' || s === 'furn') return 'other';
+  const nameUpper = String(layerName || '').toUpperCase();
+  if (/BEAM|GIRDER|梁|S-BM/.test(nameUpper) || isDashed) return 'beam';
+  if (/WALL|COL|柱|牆|CORE/.test(nameUpper)) return 'wall';
+  return 'other';
+}
+
+function parseCadLines(rawLines: unknown): CadLineTuple[] {
+  if (!Array.isArray(rawLines)) return [];
+  const out: CadLineTuple[] = [];
+  for (const item of rawLines) {
+    if (Array.isArray(item) && item.length >= 4) {
+      out.push([num(item[0]), num(item[1]), num(item[2]), num(item[3])]);
+      continue;
+    }
+    const o = asObj(item);
+    if (o && o.x1 !== undefined && o.y1 !== undefined && o.x2 !== undefined && o.y2 !== undefined) {
+      out.push([num(o.x1), num(o.y1), num(o.x2), num(o.y2)]);
+    }
+  }
+  return out;
+}
+
+function parseCadLayers(raw: unknown): CadLayer[] | undefined {
+  if (!raw) return undefined;
+  const layers: CadLayer[] = [];
+
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i++) {
+      const o = asObj(raw[i]);
+      if (!o) continue;
+      const name = String(o.name ?? o.layer ?? o.id ?? `LAYER_${i + 1}`).trim();
+      if (!name) continue;
+      const isDashed = Boolean(o.isDashed ?? o.is_dashed ?? o.dashed);
+      const role = normalizeCadLayerRole(o.role ?? o.layerType ?? o.type, name, isDashed);
+      const rawDefVis = o.defaultVisible ?? o.default_visible;
+      const defaultVisible =
+        typeof rawDefVis === 'boolean' ? rawDefVis : !(role === 'beam' || isDashed);
+      const lines = parseCadLines(o.lines ?? o.segments);
+      if (lines.length === 0) continue;
+      layers.push({
+        name,
+        role,
+        ...(isDashed ? { isDashed: true } : {}),
+        defaultVisible,
+        lines,
+      });
+    }
+  } else {
+    const rec = asObj(raw);
+    if (rec) {
+      for (const [key, val] of Object.entries(rec)) {
+        const o = asObj(val);
+        if (!o) continue;
+        const name = String(o.name ?? key).trim();
+        if (!name) continue;
+        const isDashed = Boolean(o.isDashed ?? o.is_dashed ?? o.dashed);
+        const role = normalizeCadLayerRole(o.role ?? o.layerType ?? o.type, name, isDashed);
+        const rawDefVis = o.defaultVisible ?? o.default_visible;
+        const defaultVisible =
+          typeof rawDefVis === 'boolean' ? rawDefVis : !(role === 'beam' || isDashed);
+        const lines = parseCadLines(o.lines ?? o.segments);
+        if (lines.length === 0) continue;
+        layers.push({
+          name,
+          role,
+          ...(isDashed ? { isDashed: true } : {}),
+          defaultVisible,
+          lines,
+        });
+      }
+    }
+  }
+
+  return layers.length > 0 ? layers : undefined;
+}
+
 function parseWall(w: unknown): WallSegment | null {
   if (Array.isArray(w) && w.length >= 4) {
     const layerType = w.length >= 5 ? normalizeWallLayerType(w[4]) : undefined;
@@ -307,6 +394,21 @@ function parseFloor(
   for (const w of rawWalls) {
     const parsed = parseWall(w);
     if (parsed) walls.push(parsed);
+  }
+
+  // Modern multi-layer CAD geometry + per-floor hiddenLayers (backward-compatible with legacy cloud saves)
+  const cadLayers = parseCadLayers(raw.cadLayers ?? raw.cad_layers);
+  const rawHidden = raw.hiddenLayers ?? raw.hidden_layers;
+  let hiddenLayers: string[] | undefined;
+  if (Array.isArray(rawHidden)) {
+    hiddenLayers = Array.from(
+      new Set(rawHidden.map((x) => String(x || '').trim()).filter(Boolean))
+    );
+  } else if (cadLayers && cadLayers.length > 0) {
+    // First load of a modern CAD floor: auto-hide layers with defaultVisible === false (e.g. beams & dashed lines)
+    hiddenLayers = cadLayers
+      .filter((l) => !l.defaultVisible)
+      .map((l) => l.name);
   }
 
   // Spaces
@@ -501,6 +603,8 @@ function parseFloor(
       : undefined,
     bounds: { minX, minY, maxX, maxY },
     walls,
+    ...(cadLayers ? { cadLayers } : {}),
+    ...(hiddenLayers !== undefined ? { hiddenLayers } : {}),
     spaces,
     ...(unit_markers.length > 0 ? { unit_markers } : {}),
     markers,
@@ -1384,6 +1488,25 @@ export function buildGasSavePayload(
             roundTo(w.y2, 1),
           ] as [number, number, number, number])
     ),
+    ...(fl.cadLayers && fl.cadLayers.length > 0
+      ? {
+          cadLayers: fl.cadLayers.map((layer) => ({
+            name: layer.name,
+            role: layer.role,
+            ...(layer.isDashed ? { isDashed: true } : {}),
+            defaultVisible: layer.defaultVisible,
+            lines: layer.lines.map(
+              (ln): CadLineTuple => [
+                roundTo(ln[0], 1),
+                roundTo(ln[1], 1),
+                roundTo(ln[2], 1),
+                roundTo(ln[3], 1),
+              ]
+            ),
+          })),
+        }
+      : {}),
+    ...(fl.hiddenLayers !== undefined ? { hiddenLayers: fl.hiddenLayers } : {}),
     spaces: (fl.spaces || []).map((s) => ({
       name: s.name,
       x: roundTo(s.x, 1),

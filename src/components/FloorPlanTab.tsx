@@ -27,12 +27,14 @@ import {
   Tag,
   Trash2,
   Undo2,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
   DEFAULT_DOOR_CATEGORIES,
   type BathroomMarker,
   type BillingItemConfig,
+  type CadLayerRole,
   type ComputedSpaceBases,
   type DoorCategory,
   type FloorMarker,
@@ -43,6 +45,15 @@ import {
   type WallSegment,
   type ZoneShape,
 } from '../types/project';
+import {
+  computeLayerBBoxes,
+  computeVisibleFloorBounds,
+  estimatePruneSavings,
+  findClosestVisibleLayerAtWorldPoint,
+  getDefaultHiddenLayerNames,
+  getInitialHiddenLayerNames,
+  getWallOnlyHiddenLayerNames,
+} from '../utils/cadLayerGeometry';
 import {
   computeFloorBathStats,
   getEffectiveBathroomUnit,
@@ -138,7 +149,11 @@ interface FloorPlanTabProps {
   onAddCustomCategory?: (name: string) => DoorCategory | null;
   onAddScheduleEntry?: (entry: ScheduleEntry) => void;
   onChangeStdFloors?: (floors: number) => void;
-  onNotify?: (type: 'success' | 'error' | 'info', text: string) => void;
+  onNotify?: (
+    type: 'success' | 'error' | 'info',
+    text: string,
+    action?: { label: string; onClick: () => void }
+  ) => void;
   onRestoreStampSnapshot?: (snap: {
     schedule_dict: Record<string, ScheduleEntry>;
     standard_floor: FloorPlanData;
@@ -182,10 +197,44 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [showZones, setShowZones] = useState(true);
   const [hiddenZoneIds, setHiddenZoneIds] = useState<Set<string>>(() => new Set());
   const [baseMapMode, setBaseMapMode] = useState<'full' | 'walls_only'>('full');
+  const [layoffMode, setLayoffMode] = useState(false);
+  const [layoffUndoStack, setLayoffUndoStack] = useState<string[][]>([]);
+  const [pruneModalOpen, setPruneModalOpen] = useState(false);
+  const layoffHitMarkerRef = useRef(false);
+  const layoffTapRef = useRef<{
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    startTime: number;
+    maxTouches: number;
+    maxMoveDist: number;
+    multiTouchGuard: boolean;
+  }>({
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    startTime: 0,
+    maxTouches: 0,
+    maxMoveDist: 0,
+    multiTouchGuard: false,
+  });
+  const resetLayoffTap = () => {
+    layoffTapRef.current = {
+      pointerId: null,
+      startX: 0,
+      startY: 0,
+      startTime: 0,
+      maxTouches: 0,
+      maxMoveDist: 0,
+      multiTouchGuard: false,
+    };
+    layoffHitMarkerRef.current = false;
+  };
+
   const [showUnitBadges, setShowUnitBadges] = useState(true);
   const [hiddenUnits, setHiddenUnits] = useState<Set<string>>(() => new Set());
   const [leftPopover, setLeftPopover] = useState<
-    'none' | 'units' | 'spaces' | 'doors' | 'zones_filter' | 'zones'
+    'none' | 'units' | 'spaces' | 'doors' | 'zones_filter' | 'zones' | 'cad_layers'
   >('none');
   const [labelVis, setLabelVis] = useState<SpaceVisibilityState>({
     bath: true,
@@ -411,20 +460,52 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Viewport transform (pan/zoom in SVG viewBox space) with dynamic CAD scale + Y-up support
-  const { bounds } = floor;
-  const rawSpanX = Math.max(10, bounds.maxX - bounds.minX);
-  const rawSpanY = Math.max(10, bounds.maxY - bounds.minY);
+  // CAD Multi-Layer geometry & persisted hiddenLayers
+  const cadLayers = floor.cadLayers || [];
+  const hasCadLayers = cadLayers.length > 0;
+  const hiddenLayersList = useMemo(
+    () => getInitialHiddenLayerNames(floor),
+    [floor.hiddenLayers, floor.cadLayers]
+  );
+  const hiddenLayerSet = useMemo(() => new Set(hiddenLayersList), [hiddenLayersList]);
+  const visibleCadLayers = useMemo(
+    () => cadLayers.filter((l) => !hiddenLayerSet.has(l.name)),
+    [cadLayers, hiddenLayerSet]
+  );
+  const cadLayerBBoxes = useMemo(() => computeLayerBBoxes(cadLayers), [cadLayers]);
+  const orderedVisibleCadLayers = useMemo(() => {
+    const rank = (role: CadLayerRole, isDashed: boolean) => {
+      if (isDashed || role === 'beam') return 0;
+      if (role === 'other') return 1;
+      if (role === 'detail') return 2;
+      return 3; // 'wall' rendered crisply on top of fine/beam lines
+    };
+    return [...visibleCadLayers].sort(
+      (a, b) => rank(a.role, Boolean(a.isDashed)) - rank(b.role, Boolean(b.isDashed))
+    );
+  }, [visibleCadLayers]);
+  const pruneEstimate = useMemo(
+    () => estimatePruneSavings(cadLayers, hiddenLayerSet),
+    [cadLayers, hiddenLayerSet]
+  );
+
+  // Viewport transform (pan/zoom in SVG viewBox space) with dynamic VISIBLE-ONLY Fit-to-View + Y-up support
+  const visibleBounds = useMemo(
+    () => computeVisibleFloorBounds(floor, hiddenLayerSet),
+    [floor, hiddenLayerSet]
+  );
+  const rawSpanX = Math.max(10, visibleBounds.maxX - visibleBounds.minX);
+  const rawSpanY = Math.max(10, visibleBounds.maxY - visibleBounds.minY);
   const padX = rawSpanX * 0.06;
   const padY = rawSpanY * 0.06;
   const paddedBounds = useMemo(
     () => ({
-      minX: bounds.minX - padX,
-      minY: bounds.minY - padY,
-      maxX: bounds.maxX + padX,
-      maxY: bounds.maxY + padY,
+      minX: visibleBounds.minX - padX,
+      minY: visibleBounds.minY - padY,
+      maxX: visibleBounds.maxX + padX,
+      maxY: visibleBounds.maxY + padY,
     }),
-    [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY, padX, padY]
+    [visibleBounds.minX, visibleBounds.minY, visibleBounds.maxX, visibleBounds.maxY, padX, padY]
   );
   const vbWidth = Math.max(10, paddedBounds.maxX - paddedBounds.minX);
   const vbHeight = Math.max(10, paddedBounds.maxY - paddedBounds.minY);
@@ -438,7 +519,67 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<Point2D>({ x: 0, y: 0 });
 
+  const handleResetFitView = () => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const applyHiddenLayers = useCallback(
+    (nextHidden: string[], recordLayoffUndo = false) => {
+      if (recordLayoffUndo) {
+        const snapshot = [...hiddenLayersList];
+        setLayoffUndoStack((prev) => [...prev.slice(-24), snapshot]);
+      }
+      onUpdateFloor((prev) => ({
+        ...prev,
+        hiddenLayers: Array.from(new Set(nextHidden)),
+      }));
+    },
+    [hiddenLayersList, onUpdateFloor]
+  );
+
+  const handleToggleCadLayer = (layerName: string, wantVisible: boolean) => {
+    const next = new Set(hiddenLayerSet);
+    if (wantVisible) next.delete(layerName);
+    else next.add(layerName);
+    applyHiddenLayers(Array.from(next), false);
+  };
+
+  const handleLayoffUndo = useCallback(() => {
+    if (layoffUndoStack.length === 0) return;
+    const prevHidden = layoffUndoStack[layoffUndoStack.length - 1];
+    setLayoffUndoStack((stk) => stk.slice(0, -1));
+    onUpdateFloor((prev) => ({
+      ...prev,
+      hiddenLayers: prevHidden,
+    }));
+    onNotify?.('info', '↩️ 已復原上一步隱藏圖層');
+  }, [layoffUndoStack, onUpdateFloor, onNotify]);
+
+  const handleConfirmPruneHiddenLayers = () => {
+    if (!hasCadLayers || pruneEstimate.layerCount === 0) {
+      setPruneModalOpen(false);
+      return;
+    }
+    const est = pruneEstimate;
+    const removeSet = new Set(est.layerNames);
+    onUpdateFloor((prev) => ({
+      ...prev,
+      cadLayers: (prev.cadLayers || []).filter((l) => !removeSet.has(l.name)),
+      hiddenLayers: (prev.hiddenLayers || []).filter((n) => !removeSet.has(n)),
+    }));
+    setLayoffUndoStack([]);
+    setPruneModalOpen(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    onNotify?.(
+      'success',
+      `🧹 已永久移除 ${est.layerCount} 個圖層（共 ${est.lineCount.toLocaleString()} 條線，約減少 ${est.estimatedKb} KB），請記得「💾 儲存至雲端」`
+    );
+  };
+
   // Reset pan/zoom, visibility & history when switching floors or loading a new project
+  // NOTE: Intentionally keyed on floor.id & floor.bounds (NOT visibleBounds) so toggling CAD layers never wipes Undo/Mode state!
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
@@ -451,7 +592,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setUndoStack([]);
     setRedoStack([]);
     setStampUndoStack([]);
-  }, [floor.id, bounds.minX, bounds.maxX, bounds.minY, bounds.maxY]);
+    setLayoffMode(false);
+    setLayoffUndoStack([]);
+    setPruneModalOpen(false);
+  }, [floor.id, floor.bounds.minX, floor.bounds.maxX, floor.bounds.minY, floor.bounds.maxY]);
 
   const toggleRowVisibility = (rowKey: string) => {
     setHiddenRowKeys((prev) => {
@@ -773,6 +917,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       moved: false,
     };
     resetTapGuard();
+    resetLayoffTap();
     stampTapRef.current = null;
     setRectDraft(null);
     clearBrowserSelection();
@@ -871,6 +1016,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         e.touches.length
       );
       tapGuardRef.current.activePointerId = null;
+      layoffTapRef.current.multiTouchGuard = true;
+      layoffTapRef.current.maxTouches = Math.max(
+        layoffTapRef.current.maxTouches,
+        e.touches.length
+      );
+      layoffTapRef.current.pointerId = null;
       stampTapRef.current = null;
       setRectDraft(null);
     }
@@ -881,6 +1032,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       pointersRef.current.clear();
       gestureRef.current.type = 'none';
       resetTapGuard();
+      resetLayoffTap();
     }
   };
 
@@ -900,6 +1052,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         pointersRef.current.size
       );
       tapGuardRef.current.activePointerId = null;
+      layoffTapRef.current.multiTouchGuard = true;
+      layoffTapRef.current.maxTouches = Math.max(
+        layoffTapRef.current.maxTouches,
+        pointersRef.current.size
+      );
+      layoffTapRef.current.pointerId = null;
       stampTapRef.current = null;
 
       const pts = Array.from(pointersRef.current.values());
@@ -926,6 +1084,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         startDist: 0,
         moved: false,
       };
+      // Track strict single-finger short tap candidate for pure-math LAYOFF without blocking pan/pinch
+      if (layoffMode && hasCadLayers && !layoffTapRef.current.multiTouchGuard) {
+        layoffTapRef.current = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          startTime: performance.now(),
+          maxTouches: 1,
+          maxMoveDist: 0,
+          multiTouchGuard: false,
+        };
+      }
     } else if (toolMode === 'add_marker' || toolMode === 'polygon') {
       // NEVER place a polygon vertex or add-marker on pointerdown!
       // Record single-pointer tap candidate and validate strictly on pointerup.
@@ -975,6 +1145,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         pointersRef.current.size
       );
       tapGuardRef.current.activePointerId = null;
+      layoffTapRef.current.multiTouchGuard = true;
+      layoffTapRef.current.maxTouches = Math.max(
+        layoffTapRef.current.maxTouches,
+        pointersRef.current.size
+      );
+      layoffTapRef.current.pointerId = null;
     }
 
     if (gestureRef.current.type === 'pinch' && pointersRef.current.size === 2) {
@@ -1017,6 +1193,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         e.clientX - gestureRef.current.startCenter.x,
         e.clientY - gestureRef.current.startCenter.y
       );
+      if (layoffMode && layoffTapRef.current.pointerId === e.pointerId) {
+        const ltDist = Math.hypot(
+          e.clientX - layoffTapRef.current.startX,
+          e.clientY - layoffTapRef.current.startY
+        );
+        if (ltDist > layoffTapRef.current.maxMoveDist) {
+          layoffTapRef.current.maxMoveDist = ltDist;
+        }
+      }
       if (distPx > 6 && !gestureRef.current.moved) {
         gestureRef.current.moved = true;
         try {
@@ -1100,11 +1285,73 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           });
         }
       }
+    } else if (
+      layoffMode &&
+      hasCadLayers &&
+      toolMode === 'browse' &&
+      pointersRef.current.size === 0
+    ) {
+      const lt = layoffTapRef.current;
+      const hitMarker = layoffHitMarkerRef.current;
+      const finalMoveDist = Math.max(
+        lt.maxMoveDist,
+        Math.hypot(e.clientX - lt.startX, e.clientY - lt.startY)
+      );
+      const elapsedMs = performance.now() - lt.startTime;
+
+      const isCleanLayoffTap =
+        !hitMarker &&
+        !gestureRef.current.moved &&
+        gestureRef.current.type !== 'pinch' &&
+        !lt.multiTouchGuard &&
+        lt.maxTouches === 1 &&
+        lt.pointerId === e.pointerId &&
+        finalMoveDist < 8 &&
+        elapsedMs < 350;
+
+      resetLayoffTap();
+
+      if (isCleanLayoffTap) {
+        const svg = svgRef.current;
+        if (svg) {
+          const rect = svg.getBoundingClientRect();
+          const pxPerWorld = Math.min(rect.width / curW, rect.height / curH);
+          const maxWorldDist = pxPerWorld > 0 ? 12 / pxPerWorld : 12 * unitScale;
+          const wPt = clientToWorld(e.clientX, e.clientY);
+          const hit = findClosestVisibleLayerAtWorldPoint(
+            wPt.x,
+            wPt.y,
+            visibleCadLayers,
+            cadLayerBBoxes,
+            maxWorldDist
+          );
+          if (hit) {
+            const prevHidden = [...hiddenLayersList];
+            const nextHidden = Array.from(new Set([...prevHidden, hit.layerName]));
+            applyHiddenLayers(nextHidden, true);
+            onNotify?.(
+              'success',
+              `✓ 已隱藏【${hit.layerName}】(${hit.lineCount.toLocaleString()}條線)`,
+              {
+                label: '↩️ 復原',
+                onClick: () => {
+                  onUpdateFloor((prev) => ({
+                    ...prev,
+                    hiddenLayers: prevHidden,
+                  }));
+                  setLayoffUndoStack((stk) => stk.slice(0, -1));
+                },
+              }
+            );
+          }
+        }
+      }
     }
 
     if (pointersRef.current.size === 0) {
       gestureRef.current.type = 'none';
       resetTapGuard();
+      resetLayoffTap();
     }
   };
 
@@ -1550,7 +1797,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setMarkerEditScope(preferredScope ?? 'code');
   };
 
-  // Anti-accidental 450ms long-press (or desktop double-click) for 2D SVG markers (paused during Stamp Mode)
+  // Anti-accidental 450ms long-press (or desktop double-click) for 2D SVG markers (paused during Stamp & LAYOFF Mode)
   const {
     pressingKey: pressingMarkerId,
     bindLongPress: bindMarkerLongPress,
@@ -1559,7 +1806,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     (m) => {
       openMarkerSpeechBubble(m, undefined, false);
     },
-    { enabled: toolMode === 'browse' && !stampCategory }
+    { enabled: toolMode === 'browse' && !stampCategory && !layoffMode }
   );
 
   // =========================================================================
@@ -2362,7 +2609,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               onContextMenu={(e) => e.preventDefault()}
               style={{ touchAction: 'none' }}
               className={`no-select-touch w-full h-full ${
-                toolMode === 'browse' ? 'cursor-grab active:cursor-grabbing' : 'cursor-crosshair'
+                layoffMode
+                  ? 'cursor-crosshair'
+                  : toolMode === 'browse'
+                    ? 'cursor-grab active:cursor-grabbing'
+                    : 'cursor-crosshair'
               }`}
             >
               {/* Subtle CAD Engineering Grid & High-Contrast Label Drop Shadow */}
@@ -2403,64 +2654,112 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 }}
               />
 
-              {/* LAYER 1 (Bottom): Fine Architectural Detail Lines (balconies, door arcs, light partitions) */}
-              {baseMapMode === 'full' && detailWalls.length > 0 && (
-                <g data-wall-layer="detail" className="pointer-events-none">
-                  {detailWalls.map((w, idx) => (
-                    <line
-                      key={`wd_${idx}`}
-                      x1={w.x1}
-                      y1={toSvgY(w.y1)}
-                      x2={w.x2}
-                      y2={toSvgY(w.y2)}
-                      stroke="#94a3b8"
-                      strokeOpacity={0.35}
-                      strokeWidth={0.9}
-                      vectorEffect="non-scaling-stroke"
-                      strokeLinecap="round"
-                      strokeDasharray={w.layer === 'balcony' ? '4 4' : undefined}
-                    />
-                  ))}
+              {/* LAYER 1 & 2 (Bottom): Architectural CAD Layers (Modern multi-layer OR legacy fallback) */}
+              {/* PERFORMANCE RULE: ZERO per-line event listeners — all lines stay pointer-events-none for 60fps zoom/pan */}
+              {hasCadLayers ? (
+                <g data-wall-layer="cad-layers" className="pointer-events-none">
+                  {orderedVisibleCadLayers.map((layer) => {
+                    const isWall = layer.role === 'wall';
+                    const isDashedOrBeam = layer.isDashed || layer.role === 'beam';
+                    const isDetail = layer.role === 'detail';
+                    const strokeColor = isWall ? '#CBD5E1' : '#94A3B8';
+                    const strokeOpacity = isWall
+                      ? 0.94
+                      : isDashedOrBeam
+                        ? 0.3
+                        : isDetail
+                          ? 0.42
+                          : 0.52;
+                    const strokeWidth = isWall ? 1.6 : isDetail ? 0.9 : 1;
+                    const dashArray = isDashedOrBeam ? '6 4' : undefined;
+                    return (
+                      <g
+                        key={layer.name}
+                        data-cad-layer={layer.name}
+                        data-cad-role={layer.role}
+                        className="pointer-events-none"
+                      >
+                        {layer.lines.map((seg, idx) => (
+                          <line
+                            key={idx}
+                            x1={seg[0]}
+                            y1={toSvgY(seg[1])}
+                            x2={seg[2]}
+                            y2={toSvgY(seg[3])}
+                            stroke={strokeColor}
+                            strokeOpacity={strokeOpacity}
+                            strokeWidth={strokeWidth}
+                            vectorEffect="non-scaling-stroke"
+                            strokeLinecap="round"
+                            strokeDasharray={dashArray}
+                          />
+                        ))}
+                      </g>
+                    );
+                  })}
                 </g>
-              )}
+              ) : (
+                <>
+                  {/* Legacy Layer 1: Fine Architectural Detail Lines */}
+                  {baseMapMode === 'full' && detailWalls.length > 0 && (
+                    <g data-wall-layer="detail" className="pointer-events-none">
+                      {detailWalls.map((w, idx) => (
+                        <line
+                          key={`wd_${idx}`}
+                          x1={w.x1}
+                          y1={toSvgY(w.y1)}
+                          x2={w.x2}
+                          y2={toSvgY(w.y2)}
+                          stroke="#94a3b8"
+                          strokeOpacity={0.35}
+                          strokeWidth={0.9}
+                          vectorEffect="non-scaling-stroke"
+                          strokeLinecap="round"
+                          strokeDasharray={w.layer === 'balcony' ? '4 4' : undefined}
+                        />
+                      ))}
+                    </g>
+                  )}
 
-              {/* LAYER 2: High-Contrast Structural Walls & Columns (plus Legacy fallback lines for old cloud saves) */}
-              {structuralWalls.length > 0 && (
-                <g data-wall-layer="wall" className="pointer-events-none">
-                  {structuralWalls.map((w, idx) => (
-                    <line
-                      key={`ws_${idx}`}
-                      x1={w.x1}
-                      y1={toSvgY(w.y1)}
-                      x2={w.x2}
-                      y2={toSvgY(w.y2)}
-                      stroke="#e2e8f0"
-                      strokeOpacity={0.94}
-                      strokeWidth={2}
-                      vectorEffect="non-scaling-stroke"
-                      strokeLinecap="round"
-                    />
-                  ))}
-                </g>
-              )}
+                  {/* Legacy Layer 2: High-Contrast Structural Walls & Columns */}
+                  {structuralWalls.length > 0 && (
+                    <g data-wall-layer="wall" className="pointer-events-none">
+                      {structuralWalls.map((w, idx) => (
+                        <line
+                          key={`ws_${idx}`}
+                          x1={w.x1}
+                          y1={toSvgY(w.y1)}
+                          x2={w.x2}
+                          y2={toSvgY(w.y2)}
+                          stroke="#e2e8f0"
+                          strokeOpacity={0.94}
+                          strokeWidth={2}
+                          vectorEffect="non-scaling-stroke"
+                          strokeLinecap="round"
+                        />
+                      ))}
+                    </g>
+                  )}
 
-              {legacyWalls.length > 0 && (
-                <g data-wall-layer="legacy" className="pointer-events-none">
-                  {legacyWalls.map((w, idx) => (
-                    <line
-                      key={`wl_${idx}`}
-                      x1={w.x1}
-                      y1={toSvgY(w.y1)}
-                      x2={w.x2}
-                      y2={toSvgY(w.y2)}
-                      stroke="#94a3b8"
-                      strokeOpacity={0.85}
-                      strokeWidth={1.2}
-                      vectorEffect="non-scaling-stroke"
-                      strokeLinecap="round"
-                    />
-                  ))}
-                </g>
+                  {legacyWalls.length > 0 && (
+                    <g data-wall-layer="legacy" className="pointer-events-none">
+                      {legacyWalls.map((w, idx) => (
+                        <line
+                          key={`wl_${idx}`}
+                          x1={w.x1}
+                          y1={toSvgY(w.y1)}
+                          x2={w.x2}
+                          y2={toSvgY(w.y2)}
+                          stroke="#94a3b8"
+                          strokeOpacity={0.85}
+                          strokeWidth={1.2}
+                          vectorEffect="non-scaling-stroke"
+                          strokeLinecap="round"
+                        />
+                      ))}
+                    </g>
+                  )}
+                </>
               )}
 
               {/* LAYER 3: Existing Unit Zone Shapes (Respecting individual hiddenZoneIds & showZones) */}
@@ -2474,13 +2773,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     <g
                       key={z.id}
                       onClick={(ev) => {
-                        if (toolMode !== 'browse' || stampCategory || gestureRef.current.moved) return;
+                        if (toolMode !== 'browse' || stampCategory || layoffMode || gestureRef.current.moved) return;
                         ev.stopPropagation();
                         setSelectedMarkerId(null);
                         setSelectedBathId(null);
                         setSelectedZoneId((prev) => (prev === z.id ? null : z.id));
                       }}
-                      className={toolMode === 'browse' && !stampCategory ? 'cursor-pointer' : 'pointer-events-none'}
+                      className={toolMode === 'browse' && !stampCategory && !layoffMode ? 'cursor-pointer' : 'pointer-events-none'}
                     >
                       {/* Wide invisible border stroke for forgiving touch/mouse selection */}
                       <polygon
@@ -2647,13 +2946,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         data-cad-y={b.y}
                         transform={`translate(${exactX}, ${exactY})`}
                         onClick={(ev) => {
-                          if (toolMode !== 'browse' || stampCategory || gestureRef.current.moved) return;
+                          if (toolMode !== 'browse' || stampCategory || layoffMode || gestureRef.current.moved) return;
                           ev.stopPropagation();
                           setSelectedMarkerId(null);
                           setSelectedZoneId(null);
                           setSelectedBathId(b.id);
                         }}
-                        className={toolMode === 'browse' && !stampCategory ? 'cursor-pointer' : 'pointer-events-none'}
+                        className={toolMode === 'browse' && !stampCategory && !layoffMode ? 'cursor-pointer' : 'pointer-events-none'}
                         opacity={b.deleted ? 0.42 : 1}
                       >
                         {highlightBaths && !b.deleted && (
@@ -2855,14 +3154,21 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
                 const isStamping = Boolean(stampCategory) && toolMode === 'browse';
                 const lpHandlers =
-                  toolMode === 'browse' && !isStamping
+                  toolMode === 'browse' && !isStamping && !layoffMode
                     ? bindMarkerLongPress(m.id, m, () => {
                         if (gestureRef.current.moved) return;
                         setHighlightedCode((prev) =>
                           prev && normalizeCode(prev) === normMarkerCode ? null : m.code
                         );
                       })
-                    : {};
+                    : layoffMode && toolMode === 'browse'
+                      ? {
+                          onPointerDown: () => {
+                            // Prevent LAYOFF from hiding a line underneath when user taps a door/window marker
+                            layoffHitMarkerRef.current = true;
+                          },
+                        }
+                      : {};
 
                 const stampHandlers = isStamping
                   ? {
@@ -3391,15 +3697,23 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       </div>
                     </div>
 
-                    {/* Base Map Detail Toggle inside 框線 menu */}
+                    {/* Base Map Detail Toggle inside 框線 menu (synced with CAD layers when available) */}
                     <div className="rounded-xl bg-slate-950 border border-slate-800 p-1.5 space-y-1 shrink-0">
                       <div className="text-[10px] font-bold text-slate-400 px-1">底圖細節顯示</div>
                       <div className="grid grid-cols-2 gap-1">
                         <button
                           type="button"
-                          onClick={() => setBaseMapMode('full')}
+                          onClick={() => {
+                            if (hasCadLayers) {
+                              applyHiddenLayers(getDefaultHiddenLayerNames(cadLayers), true);
+                            } else {
+                              setBaseMapMode('full');
+                            }
+                          }}
                           className={`py-1 px-1.5 rounded-lg text-[10.5px] font-extrabold transition ${
-                            baseMapMode === 'full'
+                            (hasCadLayers
+                              ? visibleCadLayers.some((l) => l.role !== 'wall')
+                              : baseMapMode === 'full')
                               ? 'bg-sky-500 text-slate-950 shadow'
                               : 'text-slate-400 hover:text-white'
                           }`}
@@ -3408,9 +3722,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => setBaseMapMode('walls_only')}
+                          onClick={() => {
+                            if (hasCadLayers) {
+                              applyHiddenLayers(getWallOnlyHiddenLayerNames(cadLayers), true);
+                            } else {
+                              setBaseMapMode('walls_only');
+                            }
+                          }}
                           className={`py-1 px-1.5 rounded-lg text-[10.5px] font-extrabold transition ${
-                            baseMapMode === 'walls_only'
+                            (hasCadLayers
+                              ? visibleCadLayers.length > 0 &&
+                                visibleCadLayers.every((l) => l.role === 'wall')
+                              : baseMapMode === 'walls_only')
                               ? 'bg-slate-100 text-slate-950 shadow'
                               : 'text-slate-400 hover:text-white'
                           }`}
@@ -3573,30 +3896,244 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
               <div className="w-8 h-px bg-slate-700/80 my-0.5" />
 
-              {/* 6. 🧱 底圖細節一鍵切換 (完整線條 / 僅結構牆) */}
-              <button
-                type="button"
-                onClick={() =>
-                  setBaseMapMode((prev) => (prev === 'full' ? 'walls_only' : 'full'))
-                }
-                aria-pressed={baseMapMode === 'walls_only'}
-                aria-label="底圖細節切換"
-                title={
-                  baseMapMode === 'full'
-                    ? '目前：底圖完整線條（點擊切換為僅結構牆）'
-                    : '目前：底圖僅結構牆（點擊切換為完整線條）'
-                }
-                className={`no-select-touch w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                  baseMapMode === 'walls_only'
-                    ? 'bg-slate-100 text-slate-950 border-white shadow'
-                    : 'bg-slate-900/70 border-transparent text-slate-200 hover:bg-slate-800/80'
-                }`}
-              >
-                <span className="text-xs leading-none">🧱</span>
-                <span className="text-[9px] font-extrabold leading-tight whitespace-nowrap">
-                  {baseMapMode === 'full' ? '完整線' : '僅主牆'}
-                </span>
-              </button>
+              {/* 6. 🗂️ CAD圖層 Manager (or legacy base-map toggle when floor has no cadLayers) */}
+              <div className="relative">
+                {hasCadLayers ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLeftPopover((prev) =>
+                          prev === 'cad_layers' ? 'none' : 'cad_layers'
+                        )
+                      }
+                      onContextMenu={(e) => e.preventDefault()}
+                      aria-expanded={leftPopover === 'cad_layers'}
+                      aria-label="CAD圖層管理"
+                      title="開啟 CAD 圖層管理面板與點線隱藏 (LAYOFF)"
+                      className={`no-select-touch w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                        layoffMode
+                          ? 'bg-fuchsia-500/30 border-fuchsia-400 text-fuchsia-100 shadow ring-1 ring-fuchsia-300/60'
+                          : leftPopover === 'cad_layers'
+                            ? 'bg-cyan-500/25 border-cyan-400/75 text-cyan-100 shadow'
+                            : 'bg-slate-900/70 border-transparent text-slate-200 hover:bg-slate-800/80'
+                      }`}
+                    >
+                      <span className="text-xs leading-none">{layoffMode ? '🪄' : '🗂️'}</span>
+                      <span className="text-[9px] font-extrabold leading-tight whitespace-nowrap">
+                        CAD圖層
+                      </span>
+                      <span className="text-[8.5px] font-mono text-cyan-300 leading-none">
+                        {visibleCadLayers.length}/{cadLayers.length}
+                      </span>
+                    </button>
+
+                    {leftPopover === 'cad_layers' && (
+                      <div
+                        aria-label="CAD圖層管理面板"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onContextMenu={(e) => e.preventDefault()}
+                        className="no-select-touch absolute left-full ml-1.5 sm:ml-2 bottom-0 w-[236px] sm:w-[276px] rounded-2xl bg-slate-900/96 backdrop-blur-md border border-cyan-500/50 shadow-2xl p-2.5 sm:p-3 z-40 space-y-2 max-h-[380px] flex flex-col"
+                      >
+                        {/* Header */}
+                        <div className="flex items-center justify-between gap-1.5 pb-1.5 border-b border-slate-800 shrink-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-xs font-extrabold text-white truncate">
+                              🗂️ CAD 圖層管理
+                            </span>
+                            <span className="text-[10px] font-mono text-cyan-300 shrink-0">
+                              {visibleCadLayers.length}/{cadLayers.length}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleResetFitView}
+                              title="依目前顯示圖層重新置中縮放"
+                              className="px-1.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold flex items-center gap-0.5"
+                            >
+                              <RotateCcw className="w-2.5 h-2.5" />
+                              置中
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setLeftPopover('none')}
+                              aria-label="關閉 CAD 圖層面板"
+                              className="p-0.5 rounded text-slate-400 hover:text-white"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Top Quick Presets */}
+                        <div className="grid grid-cols-3 gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              applyHiddenLayers(getWallOnlyHiddenLayerNames(cadLayers), true)
+                            }
+                            className="py-1.5 px-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-extrabold text-slate-100 transition"
+                          >
+                            僅結構牆
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              applyHiddenLayers(getDefaultHiddenLayerNames(cadLayers), true)
+                            }
+                            className="py-1.5 px-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-extrabold text-cyan-200 transition"
+                          >
+                            重設預設
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyHiddenLayers([], true)}
+                            className="py-1.5 px-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-extrabold text-emerald-300 transition"
+                          >
+                            全部顯示
+                          </button>
+                        </div>
+
+                        {/* Prominent LAYOFF Mode Toggle */}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextOn = !layoffMode;
+                            if (nextOn) {
+                              setToolMode('browse');
+                              setStampCategory(null);
+                              setSelectedMarkerId(null);
+                              setSelectedBathId(null);
+                              setSelectedZoneId(null);
+                              setRectDraft(null);
+                              setPolyPoints([]);
+                              setAddMarkerDraft(null);
+                              setLeftPopover('none');
+                            }
+                            setLayoffMode(nextOn);
+                          }}
+                          aria-pressed={layoffMode}
+                          className={`w-full py-2 px-2.5 rounded-xl border text-xs font-extrabold flex items-center justify-center gap-1.5 shrink-0 transition ${
+                            layoffMode
+                              ? 'bg-fuchsia-500 text-slate-950 border-fuchsia-300 shadow-lg'
+                              : 'bg-fuchsia-500/20 hover:bg-fuchsia-500/30 border-fuchsia-400/60 text-fuchsia-100'
+                          }`}
+                        >
+                          <Wand2 className="w-3.5 h-3.5" />
+                          <span>{layoffMode ? '退出點線隱藏 (LAYOFF)' : '🪄 點線隱藏 (LAYOFF)'}</span>
+                        </button>
+
+                        {/* Layer List */}
+                        <div className="space-y-1 overflow-y-auto pr-0.5 min-h-0 flex-1">
+                          {cadLayers.map((layer) => {
+                            const isVis = !hiddenLayerSet.has(layer.name);
+                            const roleBadge =
+                              layer.role === 'wall'
+                                ? {
+                                    text: '牆體',
+                                    cls: 'bg-slate-200/20 text-slate-100 border-slate-400/50',
+                                  }
+                                : layer.isDashed || layer.role === 'beam'
+                                  ? {
+                                      text: '梁·虛線',
+                                      cls: 'bg-amber-500/20 text-amber-200 border-amber-400/50',
+                                    }
+                                  : layer.role === 'detail'
+                                    ? {
+                                        text: '細線',
+                                        cls: 'bg-sky-500/20 text-sky-200 border-sky-400/45',
+                                      }
+                                    : {
+                                        text: '其他',
+                                        cls: 'bg-slate-700/50 text-slate-300 border-slate-600/60',
+                                      };
+                            return (
+                              <label
+                                key={layer.name}
+                                className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-xl border cursor-pointer text-[11px] transition ${
+                                  isVis
+                                    ? 'bg-cyan-500/12 border-cyan-400/45 text-slate-100'
+                                    : 'bg-slate-950 border-slate-800 text-slate-500 hover:text-slate-300'
+                                }`}
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={isVis}
+                                    onChange={(e) =>
+                                      handleToggleCadLayer(layer.name, e.target.checked)
+                                    }
+                                    className="rounded border-slate-600 bg-slate-900 text-cyan-400 shrink-0"
+                                  />
+                                  <span className="font-mono font-bold truncate" title={layer.name}>
+                                    {layer.name}
+                                  </span>
+                                </span>
+                                <span className="flex items-center gap-1 shrink-0">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border text-[9px] font-bold leading-none ${roleBadge.cls}`}
+                                  >
+                                    {roleBadge.text}
+                                  </span>
+                                  <span className="text-[10px] font-mono opacity-80 min-w-[34px] text-right">
+                                    {layer.lines.length}條
+                                  </span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+
+                        {/* Subtle Bottom Prune Button */}
+                        <div className="pt-1.5 border-t border-slate-800 shrink-0">
+                          <button
+                            type="button"
+                            disabled={pruneEstimate.layerCount === 0}
+                            onClick={() => {
+                              setLeftPopover('none');
+                              setPruneModalOpen(true);
+                            }}
+                            className="w-full py-1.5 px-2 rounded-xl bg-slate-950 hover:bg-rose-950/50 disabled:opacity-40 disabled:hover:bg-slate-950 border border-slate-700/80 hover:border-rose-500/50 text-slate-400 hover:text-rose-200 text-[10.5px] font-bold flex items-center justify-center gap-1 transition"
+                          >
+                            <span>
+                              🧹 永久移除已隱藏圖層
+                              {pruneEstimate.layerCount > 0
+                                ? ` (${pruneEstimate.layerCount}層·瘦身)`
+                                : '（檔案瘦身）'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBaseMapMode((prev) => (prev === 'full' ? 'walls_only' : 'full'))
+                    }
+                    onContextMenu={(e) => e.preventDefault()}
+                    aria-pressed={baseMapMode === 'walls_only'}
+                    aria-label="底圖細節切換"
+                    title={
+                      baseMapMode === 'full'
+                        ? '目前：底圖完整線條（點擊切換為僅結構牆）'
+                        : '目前：底圖僅結構牆（點擊切換為完整線條）'
+                    }
+                    className={`no-select-touch w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                      baseMapMode === 'walls_only'
+                        ? 'bg-slate-100 text-slate-950 border-white shadow'
+                        : 'bg-slate-900/70 border-transparent text-slate-200 hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <span className="text-xs leading-none">🧱</span>
+                    <span className="text-[9px] font-extrabold leading-tight whitespace-nowrap">
+                      {baseMapMode === 'full' ? '完整線' : '僅主牆'}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* ============================================================= */}
@@ -3607,20 +4144,21 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 aria-label="操作模式工具列"
                 className="pointer-events-auto flex flex-col items-center gap-1 rounded-2xl bg-slate-950/82 backdrop-blur-md border border-slate-700/75 p-1 shadow-2xl shrink-0"
               >
-                {/* 1. 🖐️ 瀏覽點選 (Also exits Stamp Mode) */}
+                {/* 1. 🖐️ 瀏覽點選 (Also exits Stamp & LAYOFF Mode) */}
                 <button
                   type="button"
                   onClick={() => {
                     setToolMode('browse');
                     setStampCategory(null);
+                    setLayoffMode(false);
                     setRectDraft(null);
                     setPolyPoints([]);
                     setAddMarkerDraft(null);
                   }}
-                  aria-pressed={toolMode === 'browse' && !stampCategory}
+                  aria-pressed={toolMode === 'browse' && !stampCategory && !layoffMode}
                   aria-label="瀏覽點選"
                   className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
-                    toolMode === 'browse' && !stampCategory
+                    toolMode === 'browse' && !stampCategory && !layoffMode
                       ? 'bg-sky-500 text-slate-950 border-sky-300 shadow'
                       : 'bg-slate-900/70 border-transparent text-slate-300 hover:text-white hover:bg-slate-800/80'
                   }`}
@@ -3635,6 +4173,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   onClick={() => {
                     setToolMode('rect');
                     setStampCategory(null);
+                    setLayoffMode(false);
                     setPolyPoints([]);
                     setAddMarkerDraft(null);
                     setSelectedMarkerId(null);
@@ -3659,6 +4198,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   onClick={() => {
                     setToolMode('polygon');
                     setStampCategory(null);
+                    setLayoffMode(false);
                     setRectDraft(null);
                     setAddMarkerDraft(null);
                     setSelectedMarkerId(null);
@@ -3683,6 +4223,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   onClick={() => {
                     setToolMode('add_marker');
                     setStampCategory(null);
+                    setLayoffMode(false);
                     setRectDraft(null);
                     setPolyPoints([]);
                     setHighlightBaths(false);
@@ -3779,6 +4320,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                               setStampCategory(null);
                             } else {
                               setToolMode('browse');
+                              setLayoffMode(false);
                               setSelectedMarkerId(null);
                               setSelectedBathId(null);
                               setSelectedZoneId(null);
@@ -3804,7 +4346,33 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 displayMode === 'category' ? 'right-[108px] sm:right-[118px]' : 'right-16'
               } z-20 flex flex-wrap items-center justify-center gap-1.5 pointer-events-none`}
             >
-              {stampCategory ? (
+              {layoffMode && hasCadLayers ? (
+                <div
+                  aria-label="點線隱藏模式狀態條"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="pointer-events-auto rounded-xl bg-slate-950/92 border border-fuchsia-400/70 shadow-2xl backdrop-blur-md px-2.5 py-1.5 flex flex-wrap items-center justify-center gap-1.5"
+                >
+                  <span className="text-[11px] font-extrabold text-fuchsia-200">
+                    🪄 點線隱藏中：點擊不要的雜線即隱藏整組圖層
+                  </span>
+                  <button
+                    type="button"
+                    disabled={layoffUndoStack.length === 0}
+                    onClick={handleLayoffUndo}
+                    className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-600 text-amber-300 text-[10.5px] font-extrabold flex items-center gap-1 transition whitespace-nowrap"
+                  >
+                    <Undo2 className="w-3 h-3" />
+                    復原
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLayoffMode(false)}
+                    className="px-2.5 py-0.5 rounded-lg bg-fuchsia-500 hover:bg-fuchsia-400 text-slate-950 text-[10.5px] font-extrabold transition whitespace-nowrap"
+                  >
+                    完成
+                  </button>
+                </div>
+              ) : stampCategory ? (
                 <div
                   aria-label="蓋章模式狀態條"
                   onPointerDown={(e) => e.stopPropagation()}
@@ -5214,6 +5782,99 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {/* Secondary Confirmation Modal: Permanently Prune Hidden CAD Layers */}
+      {pruneModalOpen && (
+        <div
+          className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setPruneModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="永久移除已隱藏圖層確認"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-rose-500/60 shadow-2xl overflow-hidden safe-bottom"
+          >
+            <div className="p-4 sm:p-5 border-b border-slate-800 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <div className="p-2 rounded-xl bg-rose-500/20 text-rose-300 shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-extrabold text-white">
+                    🧹 永久移除已隱藏圖層（檔案瘦身）
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    此動作將從本張平面圖永久刪除已隱藏線段以減少雲端與快取體積
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPruneModalOpen(false)}
+                aria-label="關閉視窗"
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-3">
+              <div className="rounded-xl bg-rose-950/35 border border-rose-500/40 p-3.5 text-xs text-rose-100 leading-relaxed">
+                將永久移除{' '}
+                <strong className="text-amber-300 font-mono text-sm">
+                  {pruneEstimate.layerCount}
+                </strong>{' '}
+                個已隱藏圖層（共{' '}
+                <strong className="text-amber-300 font-mono text-sm">
+                  {pruneEstimate.lineCount.toLocaleString()}
+                </strong>{' '}
+                條線，約減少{' '}
+                <strong className="text-emerald-300 font-mono text-sm">
+                  {pruneEstimate.estimatedKb} KB
+                </strong>
+                ），刪除後需重匯 DWG 才能找回。
+              </div>
+
+              {pruneEstimate.layerNames.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-bold text-slate-400">
+                    即將永久移除的圖層清單：
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                    {pruneEstimate.layerNames.map((name) => (
+                      <span
+                        key={name}
+                        className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-700 text-[11px] font-mono text-rose-200"
+                      >
+                        {name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="p-4 border-t border-slate-800 bg-slate-950/90 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPruneModalOpen(false)}
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 transition"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmPruneHiddenLayers}
+                className="px-4 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-extrabold text-xs inline-flex items-center gap-1.5 shadow transition"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                確認永久移除
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

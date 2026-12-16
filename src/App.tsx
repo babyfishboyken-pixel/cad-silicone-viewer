@@ -110,10 +110,16 @@ import {
 
 type ActiveTab = 'map' | 'floors' | 'schedule' | 'equipment' | 'billing';
 
+interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 interface ToastMessage {
   id: number;
   type: 'success' | 'error' | 'info';
   text: string;
+  action?: ToastAction;
 }
 
 export function App() {
@@ -178,13 +184,17 @@ export function App() {
   const [syncingTemplates, setSyncingTemplates] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
-  const showToast = useCallback((type: ToastMessage['type'], text: string) => {
-    const id = Date.now();
-    setToast({ id, type, text });
-    setTimeout(() => {
-      setToast((prev) => (prev?.id === id ? null : prev));
-    }, 3600);
-  }, []);
+  const showToast = useCallback(
+    (type: ToastMessage['type'], text: string, action?: ToastAction) => {
+      const id = Date.now() + Math.floor(Math.random() * 1000);
+      setToast({ id, type, text, action });
+      const durationMs = action ? 5500 : 3600;
+      setTimeout(() => {
+        setToast((prev) => (prev?.id === id ? null : prev));
+      }, durationMs);
+    },
+    []
+  );
 
   // Real-time pure frontend mathjs calculation engine
   const computed = useMemo(() => calculateProject(workspace), [workspace]);
@@ -2099,22 +2109,37 @@ export function App() {
           className="fixed top-16 left-1/2 -translate-x-1/2 z-[70] w-[92%] max-w-md pointer-events-none"
         >
           <div
-            className={`rounded-2xl px-4 py-3 border shadow-2xl backdrop-blur-md text-xs font-semibold flex items-center gap-2.5 ${
+            className={`pointer-events-auto rounded-2xl px-4 py-3 border shadow-2xl backdrop-blur-md text-xs font-semibold flex items-center justify-between gap-2.5 ${
               toast.type === 'success'
-                ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-100'
+                ? 'bg-emerald-950/95 border-emerald-500/50 text-emerald-100'
                 : toast.type === 'error'
-                  ? 'bg-rose-950/90 border-rose-500/50 text-rose-100'
+                  ? 'bg-rose-950/95 border-rose-500/50 text-rose-100'
                   : 'bg-slate-900/95 border-sky-500/40 text-sky-100'
             }`}
           >
-            {toast.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            ) : toast.type === 'error' ? (
-              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
+            <div className="flex items-center gap-2 min-w-0">
+              {toast.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : toast.type === 'error' ? (
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
+              )}
+              <span className="leading-snug break-words">{toast.text}</span>
+            </div>
+            {toast.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = toast.action?.onClick;
+                  setToast(null);
+                  fn?.();
+                }}
+                className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-[11px] shadow-sm transition active:scale-95"
+              >
+                {toast.action.label}
+              </button>
             )}
-            <span>{toast.text}</span>
           </div>
         </div>
       )}
