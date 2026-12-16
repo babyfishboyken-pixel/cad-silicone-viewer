@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -6,6 +6,7 @@ import {
   Building2,
   Calculator,
   CheckCircle2,
+  Cloud,
   CloudOff,
   Download,
   Lock,
@@ -65,6 +66,18 @@ import type {
 } from './types/project';
 import { calculateProject } from './utils/calcEngine';
 import {
+  clearAllCachedProjects,
+  clearProjectMetaCache,
+  deleteCachedProject,
+  getCachedProject,
+  loadCachedProjectListMeta,
+  loadLastActiveProjectId,
+  putCachedProject,
+  saveCachedProjectListMeta,
+  saveLastActiveProjectId,
+  type CachedProjectRecord,
+} from './utils/projectCache';
+import {
   clearMarkerLocalOverrides,
   findScheduleEntry,
   normalizeCode,
@@ -108,10 +121,24 @@ export function App() {
   const [gasConfig, setGasConfig] = useState<GasConfig>({ url: '', secret: '', engineUrl: '' });
   const [isDemoMode, setIsDemoMode] = useState(true);
 
-  const [projects, setProjects] = useState<ProjectListItem[]>([]);
+  const [projects, setProjects] = useState<ProjectListItem[]>(() => loadCachedProjectListMeta());
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => createDemoWorkspace());
   const [lastSyncedUpdatedAt, setLastSyncedUpdatedAt] = useState<string>('');
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+
+  // Ref for fresh dirty state inside background SWR callbacks (avoids stale closures)
+  const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+
+  // Non-blocking background cloud sync status & dirty-safe cloud newer notice
+  const [syncStatus, setSyncStatus] = useState<
+    'idle' | 'syncing_list' | 'fetching_project' | 'synced' | 'offline'
+  >('idle');
+  const [cloudNewerNotice, setCloudNewerNotice] = useState<{
+    projectId: string;
+    cloudUpdatedAt: string;
+    cloudSource: string;
+  } | null>(null);
 
   // Cloud save conflict protection modal state
   const [saveConflict, setSaveConflict] = useState<{
@@ -312,44 +339,197 @@ export function App() {
     [showToast]
   );
 
-  // Connect to GAS (ping -> list -> get -> get_templates) + single-shot engine probe
-  const connectToGas = useCallback(
-    async (cfg: GasConfig, preferredProjectName?: string) => {
-      setLoadingProject(true);
+  // Background or explicit cloud sync (supports SWR instant cache, version diffing, dirty guard & legacy full-array GAS)
+  const syncWithCloud = useCallback(
+    async (
+      cfg: GasConfig,
+      options?: {
+        preferredProjectId?: string;
+        cachedDisplayed?: CachedProjectRecord | null;
+        forceRefresh?: boolean;
+        verifyPing?: boolean;
+        silentToast?: boolean;
+      }
+    ) => {
+      saveGasConfig(cfg);
+      setGasConfig(cfg);
+
+      // Always perform single-shot engine check
+      void runSingleEngineProbe(cfg.engineUrl, false);
+
+      if (!cfg.url.trim()) {
+        setSyncStatus('idle');
+        return;
+      }
+
+      const forceRefresh = Boolean(options?.forceRefresh);
+      const cachedDisplayed = options?.cachedDisplayed ?? null;
+
+      setSyncStatus('syncing_list');
+      if (forceRefresh || options?.verifyPing) {
+        setLoadingProject(true);
+      }
+
       try {
-        saveGasConfig(cfg);
-        setGasConfig(cfg);
+        if (options?.verifyPing) {
+          await pingGas(cfg);
+        }
 
-        // Always perform single-shot engine check when settings are saved
-        void runSingleEngineProbe(cfg.engineUrl, false);
+        const { projects: list, legacyFullProjects } = await fetchProjectList(cfg);
+        setProjects(list);
+        saveCachedProjectListMeta(list);
 
-        if (!cfg.url.trim()) {
+        // If an older GAS backend returned full project objects inside list, warm IndexedDB immediately
+        const legacyMap = new Map<string, { workspace: WorkspaceState; updatedAt: string }>();
+        if (legacyFullProjects.length > 0) {
+          await Promise.all(
+            legacyFullProjects.map(async (item) => {
+              legacyMap.set(item.id, { workspace: item.workspace, updatedAt: item.updatedAt });
+              await putCachedProject(item.id, item.workspace, item.updatedAt);
+            })
+          );
+        }
+
+        const loadSingleProjectFromCloudOrLegacy = async (
+          targetId: string,
+          listMeta?: ProjectListItem
+        ): Promise<{ ws: WorkspaceState; ts: string }> => {
+          const fromLegacy = legacyMap.get(targetId);
+          if (fromLegacy) {
+            return {
+              ws: fromLegacy.workspace,
+              ts: fromLegacy.updatedAt || listMeta?.updated_at || '',
+            };
+          }
+          setSyncStatus('fetching_project');
+          const { workspace: ws, serverUpdatedAt } = await fetchProjectState(cfg, targetId);
+          const effectiveTs = serverUpdatedAt || listMeta?.updated_at || '';
+          await putCachedProject(targetId, ws, effectiveTs);
+          return { ws, ts: effectiveTs };
+        };
+
+        if (list.length === 0) {
+          setLastSyncedUpdatedAt('');
+          setIsDemoMode(false);
+          setCloudNewerNotice(null);
+          setSyncStatus('synced');
+          if (!options?.silentToast) {
+            showToast('info', '雲端連線成功，但試算表尚無案場資料（顯示目前工作區）');
+          }
+          void syncTemplatesFromCloud(cfg, true);
           return;
         }
 
-        await pingGas(cfg);
-        const list = await fetchProjectList(cfg);
-        setProjects(list);
+        // Case A: Already rendered a cached project instantaneously on startup (Stale-While-Revalidate)
+        if (cachedDisplayed && !forceRefresh) {
+          const cloudMeta = list.find((p) => p.project_name === cachedDisplayed.projectId);
+          if (cloudMeta) {
+            const cloudTs = (cloudMeta.updated_at || '').trim();
+            const localTs = (cachedDisplayed.updatedAt || '').trim();
+            const hasVersionDiff = Boolean(cloudTs) && cloudTs !== localTs;
 
-        if (list.length > 0) {
-          const targetName =
-            preferredProjectName && list.some((p) => p.project_name === preferredProjectName)
-              ? preferredProjectName
-              : list[0].project_name;
-          const { workspace: ws, serverUpdatedAt } = await fetchProjectState(cfg, targetName);
-          const listMeta = list.find((p) => p.project_name === targetName);
-          setWorkspace(ws);
-          setLastSyncedUpdatedAt(serverUpdatedAt || listMeta?.updated_at || '');
-          setIsDemoMode(false);
-          setHasUnsavedChanges(false);
-          showToast('success', `已載入雲端案場：${ws.project_name}`);
-        } else {
-          setLastSyncedUpdatedAt('');
-          setIsDemoMode(false);
-          showToast('info', '雲端連線成功，但試算表尚無案場資料（顯示目前工作區）');
+            if (!hasVersionDiff) {
+              // Exact timestamp match: ZERO extra geometry download!
+              setCloudNewerNotice(null);
+              setSyncStatus('synced');
+            } else if (hasUnsavedChangesRef.current) {
+              // User already started editing locally: NEVER overwrite — show non-blocking notice banner!
+              setCloudNewerNotice({
+                projectId: cachedDisplayed.projectId,
+                cloudUpdatedAt: cloudTs,
+                cloudSource: cloudMeta.source || '其他裝置',
+              });
+              setSyncStatus('synced');
+            } else {
+              // Cloud has a newer version and user has no unsaved edits: silently pull latest & update IDB
+              const { ws, ts } = await loadSingleProjectFromCloudOrLegacy(
+                cachedDisplayed.projectId,
+                cloudMeta
+              );
+              // Double-check user didn't start editing while network request was in flight
+              if (hasUnsavedChangesRef.current) {
+                setCloudNewerNotice({
+                  projectId: cachedDisplayed.projectId,
+                  cloudUpdatedAt: ts || cloudTs,
+                  cloudSource: cloudMeta.source || '其他裝置',
+                });
+              } else {
+                setWorkspace(ws);
+                setLastSyncedUpdatedAt(ts);
+                setIsDemoMode(false);
+                setHasUnsavedChanges(false);
+                setCloudNewerNotice(null);
+                showToast('success', '✓ 已同步雲端最新版本');
+              }
+              setSyncStatus('synced');
+            }
+          } else {
+            // Cached project no longer exists in cloud list; keep current view until user switches
+            setSyncStatus('synced');
+          }
+          void syncTemplatesFromCloud(cfg, true);
+          return;
+        }
+
+        // Case B: First-time open (no local IndexedDB cache yet) OR manual Force Refresh / Settings connect
+        const preferred = options?.preferredProjectId || loadLastActiveProjectId();
+        const targetMeta =
+          (preferred ? list.find((p) => p.project_name === preferred) : undefined) || list[0];
+        const targetId = targetMeta.project_name;
+
+        // If not force-refreshing, check IndexedDB first before downloading geometry
+        if (!forceRefresh) {
+          const existingCache = await getCachedProject(targetId);
+          if (
+            existingCache &&
+            (!targetMeta.updated_at || existingCache.updatedAt === targetMeta.updated_at)
+          ) {
+            setWorkspace(existingCache.workspace);
+            setLastSyncedUpdatedAt(existingCache.updatedAt);
+            setIsDemoMode(false);
+            setHasUnsavedChanges(false);
+            setCloudNewerNotice(null);
+            saveLastActiveProjectId(targetId);
+            setSyncStatus('synced');
+            if (!options?.silentToast) {
+              showToast('success', `⚡ 已載入案場：${existingCache.workspace.project_name}`);
+            }
+            void syncTemplatesFromCloud(cfg, true);
+            return;
+          }
+        }
+
+        const { ws, ts } = await loadSingleProjectFromCloudOrLegacy(targetId, targetMeta);
+        setWorkspace(ws);
+        setLastSyncedUpdatedAt(ts);
+        setIsDemoMode(false);
+        setHasUnsavedChanges(false);
+        setCloudNewerNotice(null);
+        saveLastActiveProjectId(targetId);
+        setSyncStatus('synced');
+
+        if (!options?.silentToast) {
+          showToast(
+            'success',
+            forceRefresh
+              ? `✓ 已從雲端強制重新整理：${ws.project_name}`
+              : `已載入雲端案場：${ws.project_name}`
+          );
         }
 
         void syncTemplatesFromCloud(cfg, true);
+      } catch (err) {
+        if (cachedDisplayed) {
+          // Offline or transient cloud failure while cached project is already rendered -> stay on cache!
+          setSyncStatus('offline');
+          showToast(
+            'info',
+            `目前顯示本機快取（背景同步失敗：${err instanceof Error ? err.message : '網路離線'}）`
+          );
+        } else {
+          setSyncStatus('offline');
+          throw err;
+        }
       } finally {
         setLoadingProject(false);
       }
@@ -357,24 +537,75 @@ export function App() {
     [showToast, syncTemplatesFromCloud, runSingleEngineProbe]
   );
 
-  // Startup (once): absorb ?url=&secret=&engine=, connect GAS if configured, and single-shot engine check
+  // Connect from Settings Modal (verifies ping + syncs list & active project)
+  const connectToGas = useCallback(
+    async (cfg: GasConfig, preferredProjectName?: string) => {
+      await syncWithCloud(cfg, {
+        preferredProjectId: preferredProjectName,
+        verifyPing: true,
+        forceRefresh: false,
+        silentToast: false,
+      });
+    },
+    [syncWithCloud]
+  );
+
+  // Startup (once): 0-second IndexedDB instant render (Stale-While-Revalidate) + background ?action=list check
   useEffect(() => {
-    const { bound, config } = absorbUrlCredentials();
-    setGasConfig(config);
-    if (bound) {
-      showToast('success', '已透過網址參數完成一鍵綁定並自動清除敏感參數');
-    }
-    if (config.url) {
-      connectToGas(config).catch((err) => {
+    let cancelled = false;
+
+    const boot = async () => {
+      const { bound, config } = absorbUrlCredentials();
+      setGasConfig(config);
+      if (bound) {
+        showToast('success', '已透過網址參數完成一鍵綁定並自動清除敏感參數');
+      }
+
+      if (!config.url) {
+        void runSingleEngineProbe(config.engineUrl, false);
+        return;
+      }
+
+      // Phase 1 (< 0.1s): Instantly hydrate last active project from IndexedDB without blocking spinner!
+      const cachedMeta = loadCachedProjectListMeta();
+      if (cachedMeta.length > 0) {
+        setProjects(cachedMeta);
+      }
+      const lastId = loadLastActiveProjectId() || cachedMeta[0]?.project_name || '';
+      let cachedSnap: CachedProjectRecord | null = null;
+      if (lastId) {
+        cachedSnap = await getCachedProject(lastId);
+        if (!cancelled && cachedSnap) {
+          setWorkspace(cachedSnap.workspace);
+          setLastSyncedUpdatedAt(cachedSnap.updatedAt);
+          setIsDemoMode(false);
+          setHasUnsavedChanges(false);
+        }
+      }
+
+      if (cancelled) return;
+
+      // Phase 2: Silent background ?action=list & version check
+      syncWithCloud(config, {
+        preferredProjectId: lastId || undefined,
+        cachedDisplayed: cachedSnap,
+        forceRefresh: false,
+        verifyPing: false,
+        silentToast: Boolean(cachedSnap),
+      }).catch((err) => {
+        if (cancelled) return;
         setIsDemoMode(true);
         showToast(
           'error',
           `雲端連線失敗（已切回 Demo 模式）：${err instanceof Error ? err.message : '未知錯誤'}`
         );
       });
-    } else {
-      void runSingleEngineProbe(config.engineUrl, false);
-    }
+    };
+
+    void boot();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -440,61 +671,138 @@ export function App() {
     }
   };
 
+  // On-Demand Project Switching: Instant IndexedDB cache hit if version matches, otherwise single `?action=get&id=`
   const handleSelectProject = async (projectName: string) => {
     if (projectName === '__demo__') {
       setWorkspace(createDemoWorkspace());
       setLastSyncedUpdatedAt('');
       setIsDemoMode(true);
       setHasUnsavedChanges(false);
+      setCloudNewerNotice(null);
+      saveLastActiveProjectId('');
       showToast('info', '已切換至內建範例案場 (Demo Mode)');
       return;
     }
     if (!gasConfig.url) return;
-    setLoadingProject(true);
-    try {
-      const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, projectName);
-      const listMeta = projects.find((p) => p.project_name === projectName);
-      setWorkspace(ws);
-      setLastSyncedUpdatedAt(serverUpdatedAt || listMeta?.updated_at || '');
+
+    setCloudNewerNotice(null);
+    saveLastActiveProjectId(projectName);
+
+    const listMeta = projects.find((p) => p.project_name === projectName);
+    const cloudTs = (listMeta?.updated_at || '').trim();
+
+    // 1. Check IndexedDB cache first -> 0-second switch with ZERO network traffic when up-to-date!
+    const cached = await getCachedProject(projectName);
+    if (cached && (!cloudTs || cached.updatedAt === cloudTs)) {
+      setWorkspace(cached.workspace);
+      setLastSyncedUpdatedAt(cached.updatedAt || cloudTs);
       setIsDemoMode(false);
       setHasUnsavedChanges(false);
-      showToast('success', `已切換案場：${ws.project_name}`);
+      setSyncStatus('synced');
+      showToast('success', `⚡ 本機快取秒開：${cached.workspace.project_name}`);
+      return;
+    }
+
+    // 2. Cache miss or stale version -> on-demand download of ONLY this single project
+    setLoadingProject(true);
+    setSyncStatus('fetching_project');
+    try {
+      const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, projectName);
+      const effectiveTs = serverUpdatedAt || cloudTs;
+      await putCachedProject(projectName, ws, effectiveTs);
+      setWorkspace(ws);
+      setLastSyncedUpdatedAt(effectiveTs);
+      setIsDemoMode(false);
+      setHasUnsavedChanges(false);
+      setSyncStatus('synced');
+      showToast('success', `已載入雲端案場：${ws.project_name}`);
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : '讀取案場失敗');
+      // If offline but stale cache exists, still let user open the cached copy safely!
+      if (cached) {
+        setWorkspace(cached.workspace);
+        setLastSyncedUpdatedAt(cached.updatedAt);
+        setIsDemoMode(false);
+        setHasUnsavedChanges(false);
+        setSyncStatus('offline');
+        showToast('info', `雲端無法連線，已開啟本機快取版本：${cached.workspace.project_name}`);
+      } else {
+        setSyncStatus('offline');
+        showToast('error', err instanceof Error ? err.message : '讀取案場失敗');
+      }
     } finally {
       setLoadingProject(false);
     }
   };
 
+  // Manual Force Refresh: bypasses cache and pulls fresh `?action=list` + current project `?action=get&id=`
   const handleRefreshProject = async () => {
     if (isDemoMode || !gasConfig.url) {
       setWorkspace(createDemoWorkspace());
       setLastSyncedUpdatedAt('');
       setHasUnsavedChanges(false);
+      setCloudNewerNotice(null);
       showToast('info', '已重設範例案場資料');
       return;
     }
-    await connectToGas(gasConfig, workspace.project_name).catch((err) =>
-      showToast('error', err instanceof Error ? err.message : '重整失敗')
-    );
+    await syncWithCloud(gasConfig, {
+      preferredProjectId: workspace.project_name,
+      forceRefresh: true,
+      verifyPing: false,
+      silentToast: false,
+    }).catch((err) => showToast('error', err instanceof Error ? err.message : '強制重整失敗'));
+  };
+
+  const handleLoadNewerCloudVersion = async () => {
+    if (!cloudNewerNotice || !gasConfig.url) return;
+    const targetId = cloudNewerNotice.projectId;
+    setLoadingProject(true);
+    setSyncStatus('fetching_project');
+    try {
+      const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, targetId);
+      const effectiveTs = serverUpdatedAt || cloudNewerNotice.cloudUpdatedAt;
+      await putCachedProject(targetId, ws, effectiveTs);
+      setWorkspace(ws);
+      setLastSyncedUpdatedAt(effectiveTs);
+      setHasUnsavedChanges(false);
+      setCloudNewerNotice(null);
+      setSyncStatus('synced');
+      showToast('success', `✓ 已載入雲端最新版本：${ws.project_name}`);
+    } catch (err) {
+      setSyncStatus('offline');
+      showToast('error', err instanceof Error ? err.message : '載入雲端最新版失敗');
+    } finally {
+      setLoadingProject(false);
+    }
   };
 
   const handleDeleteCurrentProject = async () => {
     if (isDemoMode || !gasConfig.url) return;
     const targetName = workspace.project_name;
     const res = await deleteProjectInCloud(gasConfig, targetName);
+    await deleteCachedProject(targetName);
+    setCloudNewerNotice(null);
     showToast('success', res.message || `已刪除雲端案場：${targetName}`);
-    const list = await fetchProjectList(gasConfig);
+    const { projects: list } = await fetchProjectList(gasConfig);
     setProjects(list);
+    saveCachedProjectListMeta(list);
     if (list.length > 0) {
-      const { workspace: ws, serverUpdatedAt } = await fetchProjectState(
-        gasConfig,
-        list[0].project_name
-      );
-      setWorkspace(ws);
-      setLastSyncedUpdatedAt(serverUpdatedAt || list[0].updated_at || '');
-      setHasUnsavedChanges(false);
+      const nextId = list[0].project_name;
+      saveLastActiveProjectId(nextId);
+      const cachedNext = await getCachedProject(nextId);
+      if (cachedNext && (!list[0].updated_at || cachedNext.updatedAt === list[0].updated_at)) {
+        setWorkspace(cachedNext.workspace);
+        setLastSyncedUpdatedAt(cachedNext.updatedAt);
+        setHasUnsavedChanges(false);
+      } else {
+        const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, nextId);
+        const effTs = serverUpdatedAt || list[0].updated_at || '';
+        await putCachedProject(nextId, ws, effTs);
+        setWorkspace(ws);
+        setLastSyncedUpdatedAt(effTs);
+        setHasUnsavedChanges(false);
+      }
     } else {
+      saveLastActiveProjectId('');
       setWorkspace(createDemoWorkspace());
       setLastSyncedUpdatedAt('');
       setIsDemoMode(true);
@@ -527,34 +835,46 @@ export function App() {
           expected_updated_at: forceOverwrite ? undefined : lastSyncedUpdatedAt,
           force_overwrite: forceOverwrite,
         });
-        const newTs = res.updated_at || '';
+        const newTs = String(res.updatedAt || res.updated_at || new Date().toISOString()).trim();
         if (newTs) {
           setLastSyncedUpdatedAt(newTs);
         }
         setSaveConflict(null);
+        setCloudNewerNotice(null);
         setHasUnsavedChanges(false);
-        // Ensure newly imported local project is reflected in project dropdown
+        setSyncStatus('synced');
+
+        // Immediately sync IndexedDB cache + localStorage lightweight metadata with server ISO updatedAt
+        const syncedWorkspace: WorkspaceState = {
+          ...targetState,
+          updated_at: newTs,
+        };
+        await putCachedProject(targetState.project_name, syncedWorkspace, newTs);
+        saveLastActiveProjectId(targetState.project_name);
+
+        // Ensure newly imported local project is reflected in project dropdown & localStorage meta
         setProjects((prev) => {
           const exists = prev.some((p) => p.project_name === targetState.project_name);
-          if (exists) {
-            return prev.map((p) =>
-              p.project_name === targetState.project_name
-                ? {
-                    ...p,
-                    updated_at: newTs || new Date().toISOString(),
-                    confirmed_total: freshComputed.summary.self_total,
-                  }
-                : p
-            );
-          }
-          return [
-            {
-              project_name: targetState.project_name,
-              updated_at: newTs || new Date().toISOString(),
-              confirmed_total: freshComputed.summary.self_total,
-            },
-            ...prev,
-          ];
+          const nextList = exists
+            ? prev.map((p) =>
+                p.project_name === targetState.project_name
+                  ? {
+                      ...p,
+                      updated_at: newTs,
+                      confirmed_total: freshComputed.summary.self_total,
+                    }
+                  : p
+              )
+            : [
+                {
+                  project_name: targetState.project_name,
+                  updated_at: newTs,
+                  confirmed_total: freshComputed.summary.self_total,
+                },
+                ...prev,
+              ];
+          saveCachedProjectListMeta(nextList);
+          return nextList;
         });
         showToast(
           'success',
@@ -1195,11 +1515,46 @@ export function App() {
               <option value="__demo__">🧪 範例案場 — 翡翠森活 15F (Demo)</option>
             </select>
 
-            {isDemoMode && (
+            {isDemoMode ? (
               <span className="hidden xl:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-bold text-amber-300">
                 <CloudOff className="w-3 h-3" />
                 Demo
               </span>
+            ) : (
+              syncStatus !== 'idle' && (
+                <span
+                  aria-label="雲端快取同步狀態"
+                  className={`hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap ${
+                    syncStatus === 'syncing_list' || syncStatus === 'fetching_project'
+                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                      : syncStatus === 'offline'
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                        : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                  }`}
+                >
+                  {syncStatus === 'syncing_list' ? (
+                    <>
+                      <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                      同步清單中...
+                    </>
+                  ) : syncStatus === 'fetching_project' ? (
+                    <>
+                      <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                      載入案場中...
+                    </>
+                  ) : syncStatus === 'offline' ? (
+                    <>
+                      <CloudOff className="w-2.5 h-2.5" />
+                      本機快取
+                    </>
+                  ) : (
+                    <>
+                      <Cloud className="w-2.5 h-2.5" />
+                      雲端已同步
+                    </>
+                  )}
+                </span>
+              )
             )}
           </div>
 
@@ -1355,6 +1710,52 @@ export function App() {
           </div>
         </nav>
       </header>
+
+      {/* Non-Blocking Mobile Background Sync Bar (only while actively syncing/fetching on narrow screens) */}
+      {!isDemoMode && (syncStatus === 'syncing_list' || syncStatus === 'fetching_project') && (
+        <div
+          aria-label="背景同步狀態條"
+          className="md:hidden bg-sky-950/60 border-b border-sky-500/30 px-3 py-1 flex items-center justify-center gap-1.5 text-[11px] font-semibold text-sky-200"
+        >
+          <RefreshCw className="w-3 h-3 animate-spin text-sky-400" />
+          <span>{syncStatus === 'syncing_list' ? '同步清單中...' : '載入案場中...'}</span>
+        </div>
+      )}
+
+      {/* Dirty-Safe Cloud Newer Version Banner (Shown ONLY when cloud updatedAt > local AND user has unsaved edits) */}
+      {cloudNewerNotice && (
+        <div
+          role="alert"
+          aria-label="雲端有較新版本提示"
+          className="bg-amber-950/75 border-b border-amber-400/55"
+        >
+          <div className="max-w-7xl mx-auto px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-amber-100">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                <strong>雲端有較新版本</strong>（{cloudNewerNotice.cloudSource} 更新），因您有未儲存修改已保留畫面，是否載入覆蓋？
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={loadingProject}
+                onClick={() => void handleLoadNewerCloudVersion()}
+                className="px-3 py-1 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 font-extrabold text-xs transition"
+              >
+                🔄 載入最新版覆蓋
+              </button>
+              <button
+                type="button"
+                onClick={() => setCloudNewerNotice(null)}
+                className="px-2.5 py-1 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-semibold text-xs"
+              >
+                保留本機修改
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Lightweight Offline Engine Banner (Opened on tap of 🟠 light or locked DWG button) */}
       {offlineTipOpen && !isEngineOnline && (
@@ -1677,11 +2078,15 @@ export function App() {
         }}
         onClearConfig={() => {
           clearGasConfig();
+          clearProjectMetaCache();
+          void clearAllCachedProjects();
           setGasConfig({ url: '', secret: '', engineUrl: '' });
           setProjects([]);
+          setCloudNewerNotice(null);
+          setSyncStatus('idle');
           setIsDemoMode(true);
           void runSingleEngineProbe('', false);
-          showToast('info', '已清除本機憑證並切回 Demo 模式');
+          showToast('info', '已清除本機憑證與快取並切回 Demo 模式');
         }}
         onDeleteCurrentProject={handleDeleteCurrentProject}
       />

@@ -1,6 +1,20 @@
 /**
- * 工程矽利康全功能雲端中繼 API
- * (雙軌儲存 + 全狀態雙向回寫 + 防覆蓋保護 + 報價單範本庫同步)
+ * 工程矽利康全功能雲端中繼 API (v3.0 — 輕量案場清單 + 單筆按需極速載入 + ISO 版本戳記 + 防覆蓋保護 + 報價單範本庫)
+ *
+ * 支援 GET 端點（皆須帶 secret）：
+ *   - ?action=ping
+ *   - ?action=list                    -> 輕量案場目錄（僅讀 1_案場總覽摘要，< 5 KB，絕不讀 2D 線段）
+ *   - ?action=get&id=<projectId>      -> 單一案場按需載入（精準定位單列分塊，亦相容舊參數 &project=）
+ *   - ?action=get_templates
+ *   - ?action=get_quote_templates
+ *   - （未帶 action 預設同 list，向下相容舊版客戶端）
+ *
+ * 支援 POST 端點（Content-Type: text/plain;charset=utf-8，Body JSON 含 secret 與 action）：
+ *   - save_project / sync_project / save  -> 儲存整案（伺服器統一產生 ISO updatedAt 並防覆蓋檢查）
+ *   - update_item_status                  -> 單筆更新備註／狀態
+ *   - save_templates                      -> 儲存範本與自訂積木
+ *   - save_quote_templates                -> 儲存建商報價單範本庫
+ *   - delete_project                      -> 刪除指定案場
  */
 const API_SECRET = 'YOUR_API_SECRET'; // 👈 部署前請在 Google Apps Script 編輯器改成你的專屬密碼（切勿寫死在公開原始碼）
 
@@ -21,8 +35,19 @@ const STATUS_LABEL = {
   pending: '介面待確認'
 };
 
-function nowStr() {
-  return Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss');
+/** 統一由伺服器產生的標準 ISO-8601 時間戳記（供前後端快取精準比對） */
+function nowIso() {
+  return new Date().toISOString();
+}
+
+/** 將試算表讀取的 Date 物件或舊版字串統一標準化為可穩定比對的時間字串 */
+function normalizeTimestamp(val) {
+  if (val === null || val === undefined || val === '') return '';
+  if (Object.prototype.toString.call(val) === '[object Date]') {
+    if (!isNaN(val.getTime())) return val.toISOString();
+    return '';
+  }
+  return String(val).trim();
 }
 
 function jsonOut(obj) {
@@ -72,7 +97,7 @@ function ensureAllSheets(ss) {
   };
 }
 
-// ==================== GET：測試連線 / 案場清單 / 讀取單案 / 讀取報價單範本庫 ====================
+// ==================== GET：測試連線 / 輕量案場清單 / 單筆按需載入 / 範本庫 ====================
 function doGet(e) {
   try {
     const p = (e && e.parameter) ? e.parameter : {};
@@ -82,38 +107,94 @@ function doGet(e) {
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheets = ensureAllSheets(ss);
+    // 未帶 action 參數時維持 list 預設行為，確保舊版客戶端向下相容
     const action = p.action || 'list';
 
     if (action === 'ping') {
-      return jsonOut({ ok: true, message: '連線成功', time: nowStr() });
+      return jsonOut({ ok: true, message: '連線成功', time: nowIso() });
     }
 
+    // 1. 輕量案場清單：只讀 1_案場總覽 9 欄摘要（絕不讀 SYS_DATA 分塊 JSON，體積 < 5 KB）
     if (action === 'list') {
       const lastRow = sheets.overview.getLastRow();
-      if (lastRow <= 1) return jsonOut({ ok: true, projects: [] });
+      if (lastRow <= 1) {
+        return jsonOut({ ok: true, mode: 'list', projects: [] });
+      }
       const rows = sheets.overview.getRange(2, 1, lastRow - 1, 9).getValues();
+
+      // 僅在有舊資料列缺 updatedAt 時，才輕量讀取 SYS_DATA 第 1~2 欄（完全不讀分塊內容）
+      let sysMetaMap = null;
+      const needsSysFallback = rows.some(function (r) {
+        return r[0] && !normalizeTimestamp(r[1]);
+      });
+      if (needsSysFallback) {
+        sysMetaMap = loadSysTimestampsOnly(sheets.sys);
+      }
+
       const projects = rows
-        .filter(r => r[0])
-        .map(r => ({
-          project_name: String(r[0]),
-          updated_at: String(r[1]),
-          source: String(r[2]),
-          confirmed_total: Number(r[3]) || 0,
-          pending_total: Number(r[4]) || 0,
-          pending_count: Number(r[5]) || 0,
-          standard_floors: Number(r[6]) || 0,
-          unit_count: Number(r[7]) || 0,
-          bath_count: Number(r[8]) || 0
-        }));
-      return jsonOut({ ok: true, projects: projects });
+        .filter(function (r) { return Boolean(String(r[0] || '').trim()); })
+        .map(function (r) {
+          const name = String(r[0]).trim();
+          const updatedAt = normalizeTimestamp(r[1]) || (sysMetaMap && sysMetaMap[name]) || '';
+          const totalAmount = Number(r[3]) || 0;
+          const standardFloors = Number(r[6]) || 0;
+          const unitCount = Number(r[7]) || 0;
+          const bathCount = Number(r[8]) || 0;
+          return {
+            // 新版標準欄位
+            id: name,
+            name: name,
+            totalAmount: totalAmount,
+            updatedAt: updatedAt,
+            // 向下相容舊欄位
+            project_name: name,
+            updated_at: updatedAt,
+            source: String(r[2] || ''),
+            confirmed_total: totalAmount,
+            pending_total: Number(r[4]) || 0,
+            pending_count: Number(r[5]) || 0,
+            standard_floors: standardFloors,
+            unit_count: unitCount,
+            bath_count: bathCount
+          };
+        });
+
+      return jsonOut({ ok: true, mode: 'list', projects: projects });
     }
 
+    // 2. 單一案場按需下載：支援 ?action=get&id=<projectId> 與舊參數 ?action=get&project=<projectName>
     if (action === 'get') {
-      const projectName = p.project;
-      if (!projectName) return jsonOut({ ok: false, error: '缺少 project 參數' });
-      const payload = loadChunkedRecord(sheets.sys, projectName);
-      if (!payload) return jsonOut({ ok: false, error: '找不到該案場資料：' + projectName });
-      return jsonOut({ ok: true, data: payload });
+      const projectId = String(p.id || p.project || '').trim();
+      if (!projectId) {
+        return jsonOut({ ok: false, error: '缺少 id（或 project）參數' });
+      }
+      const rec = loadChunkedRecordWithMeta(sheets.sys, projectId);
+      if (!rec || !rec.payload) {
+        return jsonOut({ ok: false, error: '找不到該案場資料：' + projectId });
+      }
+
+      const payload = rec.payload;
+      const effectiveUpdatedAt =
+        normalizeTimestamp(rec.updatedAt) ||
+        normalizeTimestamp(payload.updatedAt) ||
+        normalizeTimestamp(payload.updated_at);
+
+      payload.id = payload.id || projectId;
+      payload.name = payload.name || payload.project_name || projectId;
+      payload.project_name = payload.project_name || projectId;
+      if (effectiveUpdatedAt) {
+        payload.updatedAt = effectiveUpdatedAt;
+        payload.updated_at = effectiveUpdatedAt;
+      }
+
+      return jsonOut({
+        ok: true,
+        mode: 'get',
+        updatedAt: effectiveUpdatedAt,
+        updated_at: effectiveUpdatedAt,
+        project: payload,
+        data: payload
+      });
     }
 
     if (action === 'get_templates') {
@@ -139,7 +220,7 @@ function doGet(e) {
   }
 }
 
-// ==================== POST：整案儲存（含防覆蓋） / 單項更新 / 儲存報價單範本庫 / 刪除案場 ====================
+// ==================== POST：整案儲存（含 ISO 時間戳與防覆蓋） / 單項更新 / 報價單範本 / 刪除 ====================
 function doPost(e) {
   const lock = LockService.getScriptLock();
   try {
@@ -155,36 +236,40 @@ function doPost(e) {
     const sheets = ensureAllSheets(ss);
     const action = body.action;
 
-    // 動作 1：儲存整案（含防覆蓋檢查 expected_updated_at / force_overwrite）
-    if (action === 'sync_project' || action === 'save_project') {
-      const payload = body.payload;
-      if (!payload || !payload.project_name) {
+    // 動作 1：儲存整案（相容 save / save_project / sync_project，並統一由伺服器產生 ISO updatedAt）
+    if (action === 'sync_project' || action === 'save_project' || action === 'save') {
+      const payload = body.payload || body.project;
+      const projectName = payload ? String(payload.project_name || payload.name || payload.id || '').trim() : '';
+      if (!payload || !projectName) {
         return jsonOut({ ok: false, error: '缺少案場名稱 (project_name)' });
       }
+      payload.project_name = projectName;
+      payload.id = payload.id || projectName;
+      payload.name = payload.name || projectName;
 
-      if (body.expected_updated_at && !body.force_overwrite) {
-        const existing = loadChunkedRecord(sheets.sys, payload.project_name);
-        if (
-          existing &&
-          existing.updated_at &&
-          String(existing.updated_at).trim() !== String(body.expected_updated_at).trim()
-        ) {
+      const expectedTs = normalizeTimestamp(body.expected_updated_at || body.expectedUpdatedAt);
+      if (expectedTs && !body.force_overwrite && !body.forceOverwrite) {
+        const existingMeta = findSysRowMeta(sheets.sys, projectName);
+        if (existingMeta && existingMeta.updatedAt && existingMeta.updatedAt !== expectedTs) {
+          const existingPayload = loadChunkedRecord(sheets.sys, projectName);
           return jsonOut({
             ok: false,
             code: 'CONFLICT',
             message: '雲端已有較新版本，請確認是否載入最新版或強制覆蓋',
-            cloud_updated_at: String(existing.updated_at),
-            cloud_source: String(existing.source || '其他裝置')
+            cloud_updated_at: existingMeta.updatedAt,
+            cloudUpdatedAt: existingMeta.updatedAt,
+            cloud_source: String((existingPayload && existingPayload.source) || '其他裝置')
           });
         }
       }
 
-      const ts = nowStr();
+      const ts = nowIso();
+      payload.updatedAt = ts;
       payload.updated_at = ts;
-      payload.source = payload.source || (action === 'save_project' ? '手機/雲端工作台編輯' : '電腦本機推播');
+      payload.source = payload.source || (action === 'sync_project' ? '電腦本機推播' : '手機/雲端工作台編輯');
       recalcPayloadSummary(payload);
 
-      saveChunkedRecord(sheets.sys, payload.project_name, payload, ts);
+      saveChunkedRecord(sheets.sys, projectName, payload, ts);
       upsertOverviewRow(sheets.overview, payload);
       replaceBillingRows(sheets.billing, payload);
       replaceMatrixRows(sheets.matrix, payload);
@@ -192,7 +277,9 @@ function doPost(e) {
       return jsonOut({
         ok: true,
         message: '已儲存至 Google 試算表',
-        project_name: payload.project_name,
+        id: projectName,
+        project_name: projectName,
+        updatedAt: ts,
         updated_at: ts,
         summary: payload.summary
       });
@@ -200,33 +287,38 @@ function doPost(e) {
 
     // 動作 2：單筆更新備註／狀態
     if (action === 'update_item_status') {
-      const { project_name, item_id, status, remark } = body;
-      if (!project_name || !item_id || !STATUS_LABEL[status]) {
+      const projectName = String(body.project_name || body.id || '').trim();
+      const itemId = body.item_id;
+      const status = body.status;
+      const remark = body.remark;
+      if (!projectName || !itemId || !STATUS_LABEL[status]) {
         return jsonOut({ ok: false, error: '參數不完整或狀態值無效' });
       }
 
-      const payload = loadChunkedRecord(sheets.sys, project_name);
-      if (!payload) return jsonOut({ ok: false, error: '找不到案場：' + project_name });
+      const payload = loadChunkedRecord(sheets.sys, projectName);
+      if (!payload) return jsonOut({ ok: false, error: '找不到案場：' + projectName });
 
       const items = payload.billing_items || [];
-      const target = items.find(it => String(it.id) === String(item_id));
-      if (!target) return jsonOut({ ok: false, error: '找不到工項 ID：' + item_id });
+      const target = items.find(function (it) { return String(it.id) === String(itemId); });
+      if (!target) return jsonOut({ ok: false, error: '找不到工項 ID：' + itemId });
 
-      const ts = nowStr();
+      const ts = nowIso();
       target.responsibility_status = status;
       target.interface_remark = remark !== undefined ? String(remark) : (target.interface_remark || '');
       target.updated_at = ts;
 
+      payload.updatedAt = ts;
       payload.updated_at = ts;
       payload.source = '手機現場更新';
       recalcPayloadSummary(payload);
 
-      saveChunkedRecord(sheets.sys, project_name, payload, ts);
+      saveChunkedRecord(sheets.sys, projectName, payload, ts);
       upsertOverviewRow(sheets.overview, payload);
       replaceBillingRows(sheets.billing, payload);
 
       return jsonOut({
         ok: true,
+        updatedAt: ts,
         updated_at: ts,
         updated_item: target,
         summary: payload.summary
@@ -235,22 +327,23 @@ function doPost(e) {
 
     // 動作 3：儲存舊版範本與自訂積木（若附帶 quote_templates 也一併寫入「報價單範本庫」）
     if (action === 'save_templates') {
-      const ts = nowStr();
+      const ts = nowIso();
       const data = body.data || { templates: [], custom_blocks: [] };
       saveChunkedRecord(sheets.templates, 'GLOBAL_TEMPLATES', data, ts);
       if (Array.isArray(data.quote_templates)) {
         saveQuoteTemplatesToSheetAndChunk(sheets, data.quote_templates, ts);
       }
-      return jsonOut({ ok: true, updated_at: ts, message: '範本與積木庫已同步至雲端' });
+      return jsonOut({ ok: true, updatedAt: ts, updated_at: ts, message: '範本與積木庫已同步至雲端' });
     }
 
-    // 動作 4：儲存「建商報價單範本庫」（同步寫入人眼可讀的「報價單範本庫」分頁 + 完整 JSON 快照）
+    // 動作 4：儲存「建商報價單範本庫」
     if (action === 'save_quote_templates') {
-      const ts = nowStr();
+      const ts = nowIso();
       const quoteTemplates = Array.isArray(body.quote_templates) ? body.quote_templates : [];
       saveQuoteTemplatesToSheetAndChunk(sheets, quoteTemplates, ts);
       return jsonOut({
         ok: true,
+        updatedAt: ts,
         updated_at: ts,
         message: '已同步 ' + quoteTemplates.length + ' 套建商報價單至 Google 試算表「報價單範本庫」'
       });
@@ -258,7 +351,7 @@ function doPost(e) {
 
     // 動作 5：刪除案場
     if (action === 'delete_project') {
-      const name = body.project_name;
+      const name = String(body.project_name || body.id || '').trim();
       if (!name) return jsonOut({ ok: false, error: '缺少 project_name' });
       deleteRowsByKey(sheets.sys, name);
       deleteRowsByKey(sheets.overview, name);
@@ -277,10 +370,8 @@ function doPost(e) {
 
 // ==================== 報價單範本庫讀寫輔助函式 ====================
 function saveQuoteTemplatesToSheetAndChunk(sheets, quoteTemplates, ts) {
-  // 1. 完整 JSON 快照存於隱藏分頁 SYS_TEMPLATES（鍵值 QUOTE_TEMPLATES_V1）
   saveChunkedRecord(sheets.templates, 'QUOTE_TEMPLATES_V1', { quote_templates: quoteTemplates }, ts);
 
-  // 2. 同步輸出人眼可檢視的「報價單範本庫」工作表
   const sheet = sheets.quoteTemplates;
   const lastRow = sheet.getLastRow();
   if (lastRow > 1) {
@@ -303,7 +394,7 @@ function saveQuoteTemplatesToSheetAndChunk(sheets, quoteTemplates, ts) {
         String(it.source_mode || 'cad_sources'),
         JSON.stringify(Array.isArray(it.source_keys) ? it.source_keys : []),
         String(it.equipment_link || ''),
-        ts || nowStr()
+        ts || nowIso()
       ]);
     });
   });
@@ -314,13 +405,11 @@ function saveQuoteTemplatesToSheetAndChunk(sheets, quoteTemplates, ts) {
 }
 
 function loadQuoteTemplatesFromSheetOrChunk(sheets) {
-  // 優先讀取完整 JSON 快照
   const snap = loadChunkedRecord(sheets.templates, 'QUOTE_TEMPLATES_V1');
   if (snap && Array.isArray(snap.quote_templates) && snap.quote_templates.length > 0) {
     return snap.quote_templates;
   }
 
-  // 若無快照則從「報價單範本庫」分頁還原
   const sheet = sheets.quoteTemplates;
   const lastRow = sheet.getLastRow();
   if (lastRow <= 1) return null;
@@ -339,7 +428,7 @@ function loadQuoteTemplatesFromSheetOrChunk(sheets) {
         id: tplId,
         name: tplName,
         description: String(r[2] || ''),
-        updated_at: String(r[11] || nowStr()),
+        updated_at: normalizeTimestamp(r[11]) || nowIso(),
         items: []
       };
       order.push(tplId);
@@ -366,12 +455,12 @@ function loadQuoteTemplatesFromSheetOrChunk(sheets) {
   return order.length > 0 ? order.map(function (id) { return map[id]; }) : null;
 }
 
-// ==================== 內部輔助函式 ====================
+// ==================== 高效能單列分塊讀寫與中繼資料輔助函式 ====================
 function recalcPayloadSummary(payload) {
   const items = payload.billing_items || [];
   let confirmedTotal = 0;
 
-  items.forEach(it => {
+  items.forEach(function (it) {
     const qty = Number(it.quantity) || 0;
     const loss = (it.loss_factor !== undefined && it.loss_factor !== null) ? Number(it.loss_factor) : 1;
     const price = Number(it.unit_price) || 0;
@@ -386,6 +475,39 @@ function recalcPayloadSummary(payload) {
     pending_total: 0,
     pending_count: 0
   });
+}
+
+/** 僅讀取 SYS_DATA 前兩欄（鍵值與時間戳記），絕不讀分塊內容 */
+function loadSysTimestampsOnly(sheet) {
+  const result = {};
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return result;
+  const rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+  for (let i = 0; i < rows.length; i++) {
+    const key = String(rows[i][0] || '').trim();
+    if (key) {
+      result[key] = normalizeTimestamp(rows[i][1]);
+    }
+  }
+  return result;
+}
+
+/** 精準定位單一案場在 SYS_DATA 的列號與時間戳記（僅讀前 3 欄，絕不讀其他案場分塊） */
+function findSysRowMeta(sheet, keyName) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return null;
+  const metaRows = sheet.getRange(2, 1, lastRow - 1, 3).getValues();
+  const target = String(keyName).trim();
+  for (let i = 0; i < metaRows.length; i++) {
+    if (String(metaRows[i][0] || '').trim() === target) {
+      return {
+        rowIndex: i + 2,
+        updatedAt: normalizeTimestamp(metaRows[i][1]),
+        chunkCount: Number(metaRows[i][2]) || 0
+      };
+    }
+  }
+  return null;
 }
 
 function saveChunkedRecord(sheet, keyName, obj, ts) {
@@ -406,49 +528,47 @@ function saveChunkedRecord(sheet, keyName, obj, ts) {
     }
   }
 
-  const lastRow = sheet.getLastRow();
-  let targetRow = -1;
-  if (lastRow > 1) {
-    const names = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
-    for (let i = 0; i < names.length; i++) {
-      if (String(names[i][0]) === String(keyName)) {
-        targetRow = i + 2;
-        break;
-      }
-    }
-  }
-  if (targetRow === -1) targetRow = lastRow + 1;
+  const existingMeta = findSysRowMeta(sheet, keyName);
+  const targetRow = existingMeta ? existingMeta.rowIndex : sheet.getLastRow() + 1;
 
   const totalCols = Math.max(sheet.getLastColumn(), neededCols);
-  const rowVals = [keyName, ts || nowStr(), chunks.length].concat(chunks);
+  // 加前綴單引號防止 Google Sheets 將 ISO 字串轉型成失去毫秒精度之 Date 物件
+  const storedTs = "'" + String(ts || nowIso());
+  const rowVals = [keyName, storedTs, chunks.length].concat(chunks);
   while (rowVals.length < totalCols) rowVals.push('');
   sheet.getRange(targetRow, 1, 1, totalCols).setValues([rowVals]);
 }
 
-function loadChunkedRecord(sheet, keyName) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return null;
-  const lastCol = sheet.getLastColumn();
-  const data = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
-  for (let i = 0; i < data.length; i++) {
-    if (String(data[i][0]) === String(keyName)) {
-      const count = Number(data[i][2]) || 0;
-      let str = '';
-      for (let c = 0; c < count; c++) {
-        str += String(data[i][3 + c] || '');
-      }
-      return JSON.parse(str);
-    }
+/** 精準單列讀取指定案場分塊（O(1) 單列讀取，大幅降低 GAS 執行時間與記憶體用量） */
+function loadChunkedRecordWithMeta(sheet, keyName) {
+  const meta = findSysRowMeta(sheet, keyName);
+  if (!meta || meta.chunkCount <= 0) return null;
+
+  const chunkRow = sheet.getRange(meta.rowIndex, 4, 1, meta.chunkCount).getValues()[0];
+  let str = '';
+  for (let c = 0; c < meta.chunkCount; c++) {
+    str += String(chunkRow[c] || '');
   }
-  return null;
+  if (!str) return null;
+
+  return {
+    payload: JSON.parse(str),
+    updatedAt: meta.updatedAt
+  };
+}
+
+function loadChunkedRecord(sheet, keyName) {
+  const rec = loadChunkedRecordWithMeta(sheet, keyName);
+  return rec ? rec.payload : null;
 }
 
 function deleteRowsByKey(sheet, keyName) {
   const lastRow = sheet.getLastRow();
   if (lastRow <= 1) return;
   const names = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  const target = String(keyName).trim();
   for (let i = names.length - 1; i >= 0; i--) {
-    if (String(names[i][0]) === String(keyName)) {
+    if (String(names[i][0] || '').trim() === target) {
       sheet.deleteRow(i + 2);
     }
   }
@@ -457,23 +577,24 @@ function deleteRowsByKey(sheet, keyName) {
 function upsertOverviewRow(sheet, payload) {
   const s = payload.summary || {};
   const sb = payload.space_bases || {};
+  const storedTs = "'" + String(payload.updatedAt || payload.updated_at || nowIso());
   const row = [
     payload.project_name,
-    payload.updated_at,
+    storedTs,
     payload.source || '',
     s.confirmed_total || 0,
     s.pending_total || 0,
     s.pending_count || 0,
     sb.standard_floors || s.standard_floors || 0,
-    sb.unit_count || s.unit_count || 0,
-    sb.bath_count || s.bath_count || 0
+    sb.units_per_floor || sb.unit_count || s.unit_count || 0,
+    sb.baths_per_floor || sb.bath_count || s.bath_count || 0
   ];
   const lastRow = sheet.getLastRow();
   let targetRow = -1;
   if (lastRow > 1) {
     const names = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
     for (let i = 0; i < names.length; i++) {
-      if (String(names[i][0]) === String(payload.project_name)) {
+      if (String(names[i][0] || '').trim() === String(payload.project_name).trim()) {
         targetRow = i + 2;
         break;
       }
@@ -489,20 +610,22 @@ function replaceBillingRows(sheet, payload) {
   if (items.length === 0) return;
 
   const startRow = sheet.getLastRow() + 1;
-  const rows = items.map((it, idx) => [
-    payload.project_name,
-    String(it.id || idx + 1),
-    idx + 1,
-    it.name || '',
-    STATUS_LABEL[it.responsibility_status || 'self'] || '本包施作',
-    Number(it.quantity) || 0,
-    it.unit || '',
-    (it.loss_factor !== undefined && it.loss_factor !== null) ? Number(it.loss_factor) : 1,
-    Number(it.unit_price) || 0,
-    Number(it.amount) || 0,
-    it.interface_remark || '',
-    it.updated_at || payload.updated_at
-  ]);
+  const rows = items.map(function (it, idx) {
+    return [
+      payload.project_name,
+      String(it.id || idx + 1),
+      idx + 1,
+      it.name || '',
+      STATUS_LABEL[it.responsibility_status || 'self'] || '本包施作',
+      Number(it.quantity) || 0,
+      it.unit || '',
+      (it.loss_factor !== undefined && it.loss_factor !== null) ? Number(it.loss_factor) : 1,
+      Number(it.unit_price) || 0,
+      Number(it.amount) || 0,
+      it.interface_remark || '',
+      "'" + String(it.updated_at || payload.updatedAt || payload.updated_at || nowIso())
+    ];
+  });
 
   sheet.getRange(startRow, 1, rows.length, 12).setValues(rows);
 }
@@ -513,21 +636,23 @@ function replaceMatrixRows(sheet, payload) {
   if (rowsData.length === 0) return;
 
   const startRow = sheet.getLastRow() + 1;
-  const rows = rowsData.map(r => [
-    payload.project_name,
-    r.floor_name || '',
-    r.category || '',
-    r.code || '',
-    r.description || '',
-    Number(r.height_m) || 0,
-    Number(r.width_m) || 0,
-    r.formula || '',
-    Number(r.unit_size) || 0,
-    r.unit_breakdown_text || '',
-    Number(r.per_floor_qty) || 0,
-    Number(r.floors) || 1,
-    Number(r.total_qty) || 0,
-    Number(r.total_measure) || 0
-  ]);
+  const rows = rowsData.map(function (r) {
+    return [
+      payload.project_name,
+      r.floor_name || '',
+      r.category || '',
+      r.code || '',
+      r.description || '',
+      Number(r.height_m) || 0,
+      Number(r.width_m) || 0,
+      r.formula || '',
+      Number(r.unit_size) || 0,
+      r.unit_breakdown_text || '',
+      Number(r.per_floor_qty) || 0,
+      Number(r.floors) || 1,
+      Number(r.total_qty) || 0,
+      Number(r.total_measure) || 0
+    ];
+  });
   sheet.getRange(startRow, 1, rows.length, 14).setValues(rows);
 }

@@ -1,0 +1,315 @@
+import type { ProjectListItem, WorkspaceState } from '../types/project';
+
+const DB_NAME = 'cad_silicone_viewer_cache_v1';
+const DB_VERSION = 1;
+const STORE_PROJECTS = 'projects';
+const MAX_CACHED_PROJECTS = 20;
+
+const STORAGE_LAST_ACTIVE_PROJECT_ID = 'cad_silicone_last_active_project_id';
+const STORAGE_PROJECT_LIST_META = 'cad_silicone_project_list_meta';
+
+export interface CachedProjectRecord {
+  projectId: string;
+  workspace: WorkspaceState;
+  updatedAt: string;
+  lastAccessedAt: number;
+}
+
+// Graceful in-memory fallback when browser private mode disables IndexedDB
+const memoryFallback = new Map<string, CachedProjectRecord>();
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
+function isIndexedDbAvailable(): boolean {
+  try {
+    return typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined';
+  } catch {
+    return false;
+  }
+}
+
+function openCacheDb(): Promise<IDBDatabase | null> {
+  if (!isIndexedDbAvailable()) return Promise.resolve(null);
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    try {
+      const req = window.indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_PROJECTS)) {
+          const store = db.createObjectStore(STORE_PROJECTS, { keyPath: 'projectId' });
+          store.createIndex('lastAccessedAt', 'lastAccessedAt', { unique: false });
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
+        resolve(null);
+      };
+    } catch {
+      dbPromise = null;
+      resolve(null);
+    }
+  });
+
+  return dbPromise;
+}
+
+function evictMemoryLru(): void {
+  if (memoryFallback.size <= MAX_CACHED_PROJECTS) return;
+  const entries = Array.from(memoryFallback.values()).sort(
+    (a, b) => a.lastAccessedAt - b.lastAccessedAt
+  );
+  const toDrop = entries.length - MAX_CACHED_PROJECTS;
+  for (let i = 0; i < toDrop; i++) {
+    memoryFallback.delete(entries[i].projectId);
+  }
+}
+
+async function evictIndexedDbLru(db: IDBDatabase): Promise<void> {
+  return new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+      const store = tx.objectStore(STORE_PROJECTS);
+      const getAllReq = store.getAll();
+      getAllReq.onsuccess = () => {
+        const items = (getAllReq.result as CachedProjectRecord[]) || [];
+        if (items.length > MAX_CACHED_PROJECTS) {
+          items.sort((a, b) => (a.lastAccessedAt || 0) - (b.lastAccessedAt || 0));
+          const excess = items.length - MAX_CACHED_PROJECTS;
+          for (let i = 0; i < excess; i++) {
+            store.delete(items[i].projectId);
+          }
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
+ * Reads a cached full project from IndexedDB (falling back to in-memory cache if unavailable)
+ * and refreshes its `lastAccessedAt` timestamp for LRU retention.
+ */
+export async function getCachedProject(projectId: string): Promise<CachedProjectRecord | null> {
+  const key = String(projectId || '').trim();
+  if (!key) return null;
+
+  const db = await openCacheDb();
+  if (!db) {
+    const mem = memoryFallback.get(key);
+    if (!mem) return null;
+    mem.lastAccessedAt = Date.now();
+    return mem;
+  }
+
+  return new Promise<CachedProjectRecord | null>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+      const store = tx.objectStore(STORE_PROJECTS);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        const rec = req.result as CachedProjectRecord | undefined;
+        if (!rec || !rec.workspace) {
+          resolve(null);
+          return;
+        }
+        const touched: CachedProjectRecord = {
+          ...rec,
+          lastAccessedAt: Date.now(),
+        };
+        try {
+          store.put(touched);
+        } catch {
+          // ignore touch failure
+        }
+        memoryFallback.set(key, touched);
+        resolve(touched);
+      };
+      req.onerror = () => {
+        resolve(memoryFallback.get(key) ?? null);
+      };
+    } catch {
+      resolve(memoryFallback.get(key) ?? null);
+    }
+  });
+}
+
+/**
+ * Stores a single project's complete workspace state + server `updatedAt` in IndexedDB,
+ * enforcing automatic LRU eviction to keep at most 20 most recently used projects.
+ */
+export async function putCachedProject(
+  projectId: string,
+  workspace: WorkspaceState,
+  updatedAt: string
+): Promise<void> {
+  const key = String(projectId || '').trim();
+  if (!key) return;
+
+  const record: CachedProjectRecord = {
+    projectId: key,
+    workspace,
+    updatedAt: String(updatedAt || '').trim(),
+    lastAccessedAt: Date.now(),
+  };
+
+  memoryFallback.set(key, record);
+  evictMemoryLru();
+
+  const db = await openCacheDb();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+      tx.objectStore(STORE_PROJECTS).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+
+  await evictIndexedDbLru(db);
+}
+
+/**
+ * Deletes a single project's IndexedDB cache entry (e.g. after cloud deletion).
+ */
+export async function deleteCachedProject(projectId: string): Promise<void> {
+  const key = String(projectId || '').trim();
+  if (!key) return;
+
+  memoryFallback.delete(key);
+
+  const db = await openCacheDb();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+      tx.objectStore(STORE_PROJECTS).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
+ * Clears all cached full projects from IndexedDB (e.g. when clearing cloud credentials).
+ */
+export async function clearAllCachedProjects(): Promise<void> {
+  memoryFallback.clear();
+
+  const db = await openCacheDb();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+      tx.objectStore(STORE_PROJECTS).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+// =========================================================================
+// Lightweight localStorage Metadata (Strictly < 5 KB — NEVER stores 2D geometry!)
+// =========================================================================
+
+export function loadLastActiveProjectId(): string {
+  try {
+    return (localStorage.getItem(STORAGE_LAST_ACTIVE_PROJECT_ID) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function saveLastActiveProjectId(projectId: string): void {
+  try {
+    const clean = String(projectId || '').trim();
+    if (clean) {
+      localStorage.setItem(STORAGE_LAST_ACTIVE_PROJECT_ID, clean);
+    } else {
+      localStorage.removeItem(STORAGE_LAST_ACTIVE_PROJECT_ID);
+    }
+  } catch {
+    // ignore storage quota / private mode errors
+  }
+}
+
+export function loadCachedProjectListMeta(): ProjectListItem[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PROJECT_LIST_META);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((p) => p && typeof p === 'object' && typeof p.project_name === 'string')
+      .map((p) => ({
+        project_name: String(p.project_name),
+        updated_at: String(p.updated_at || ''),
+        source: p.source ? String(p.source) : undefined,
+        confirmed_total: typeof p.confirmed_total === 'number' ? p.confirmed_total : undefined,
+        pending_total: typeof p.pending_total === 'number' ? p.pending_total : undefined,
+        pending_count: typeof p.pending_count === 'number' ? p.pending_count : undefined,
+        standard_floors: typeof p.standard_floors === 'number' ? p.standard_floors : undefined,
+        unit_count: typeof p.unit_count === 'number' ? p.unit_count : undefined,
+        bath_count: typeof p.bath_count === 'number' ? p.bath_count : undefined,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedProjectListMeta(projects: ProjectListItem[]): void {
+  try {
+    // Strip to strict lightweight metadata fields only so localStorage stays tiny (< 5 KB)
+    const slim: ProjectListItem[] = projects.map((p) => ({
+      project_name: p.project_name,
+      updated_at: p.updated_at || '',
+      source: p.source,
+      confirmed_total: p.confirmed_total,
+      pending_total: p.pending_total,
+      pending_count: p.pending_count,
+      standard_floors: p.standard_floors,
+      unit_count: p.unit_count,
+      bath_count: p.bath_count,
+    }));
+    localStorage.setItem(STORAGE_PROJECT_LIST_META, JSON.stringify(slim));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function clearProjectMetaCache(): void {
+  try {
+    localStorage.removeItem(STORAGE_LAST_ACTIVE_PROJECT_ID);
+    localStorage.removeItem(STORAGE_PROJECT_LIST_META);
+  } catch {
+    // ignore
+  }
+}

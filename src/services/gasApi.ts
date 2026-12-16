@@ -253,34 +253,130 @@ export async function pingGas(
   });
 }
 
-export async function fetchProjectList(config: GasConfig): Promise<ProjectListItem[]> {
-  const res = await gasGet<{ ok: boolean; projects?: ProjectListItem[] }>(config, {
+export interface ProjectListResponse {
+  projects: ProjectListItem[];
+  /** Non-empty only when an older GAS backend returns full project payloads in list mode */
+  legacyFullProjects: Array<{
+    id: string;
+    workspace: WorkspaceState;
+    updatedAt: string;
+  }>;
+}
+
+function isLegacyFullProjectObject(obj: Record<string, unknown>): boolean {
+  return (
+    'workspace_state' in obj ||
+    'standard_floor' in obj ||
+    Array.isArray(obj.floors) ||
+    'schedule_dict' in obj
+  );
+}
+
+function normalizeListItem(raw: Record<string, unknown>): ProjectListItem | null {
+  const name = String(raw.project_name ?? raw.name ?? raw.id ?? '').trim();
+  if (!name) return null;
+  const updatedAt = String(raw.updatedAt ?? raw.updated_at ?? '').trim();
+  const totalRaw = raw.totalAmount ?? raw.confirmed_total ?? (raw.summary as Record<string, unknown> | undefined)?.confirmed_total;
+  const confirmedTotal = totalRaw !== undefined && totalRaw !== null ? Number(totalRaw) || 0 : undefined;
+
+  return {
+    project_name: name,
+    updated_at: updatedAt,
+    source: raw.source ? String(raw.source) : undefined,
+    confirmed_total: confirmedTotal,
+    pending_total: raw.pending_total !== undefined ? Number(raw.pending_total) || 0 : undefined,
+    pending_count: raw.pending_count !== undefined ? Number(raw.pending_count) || 0 : undefined,
+    standard_floors: raw.standard_floors !== undefined ? Number(raw.standard_floors) || 0 : undefined,
+    unit_count: raw.unit_count !== undefined ? Number(raw.unit_count) || 0 : undefined,
+    bath_count: raw.bath_count !== undefined ? Number(raw.bath_count) || 0 : undefined,
+  };
+}
+
+export async function fetchProjectList(config: GasConfig): Promise<ProjectListResponse> {
+  const res = await gasGet<
+    | {
+        ok?: boolean;
+        mode?: string;
+        projects?: unknown[];
+        data?: unknown[];
+      }
+    | unknown[]
+  >(config, {
     action: 'list',
   });
-  return Array.isArray(res.projects) ? res.projects : [];
+
+  const rawArray = Array.isArray(res)
+    ? res
+    : Array.isArray(res.projects)
+      ? res.projects
+      : Array.isArray(res.data)
+        ? res.data
+        : [];
+
+  const projects: ProjectListItem[] = [];
+  const legacyFullProjects: ProjectListResponse['legacyFullProjects'] = [];
+
+  for (const item of rawArray) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const meta = normalizeListItem(obj);
+    if (!meta) continue;
+    projects.push(meta);
+
+    // Seamless fallback if an older GAS script returns full project payloads inside the list response
+    if (isLegacyFullProjectObject(obj)) {
+      try {
+        const ws = adaptCloudPayloadToWorkspace(obj, meta.project_name);
+        legacyFullProjects.push({
+          id: meta.project_name,
+          workspace: ws,
+          updatedAt: meta.updated_at || ws.updated_at || '',
+        });
+      } catch {
+        // Ignore malformed legacy item; it can still be fetched individually
+      }
+    }
+  }
+
+  return { projects, legacyFullProjects };
 }
 
 export async function fetchProjectState(
   config: GasConfig,
-  projectName: string
+  projectId: string
 ): Promise<{ workspace: WorkspaceState; serverUpdatedAt: string }> {
-  const res = await gasGet<{ ok: boolean; data?: unknown }>(config, {
+  // Send BOTH `id` (new v3.0 Code.gs) and `project` (legacy Code.gs) for 100% seamless compatibility
+  const res = await gasGet<{
+    ok: boolean;
+    mode?: string;
+    updatedAt?: string;
+    updated_at?: string;
+    project?: unknown;
+    data?: unknown;
+  }>(config, {
     action: 'get',
-    project: projectName,
+    id: projectId,
+    project: projectId,
   });
 
-  if (res.data === undefined || res.data === null) {
+  const payload = res.project !== undefined && res.project !== null ? res.project : res.data;
+  if (payload === undefined || payload === null) {
     throw new Error(
-      `雲端找不到案場「${projectName}」的資料（回傳最外層 keys: [${Object.keys(res).join(', ')}]）`
+      `雲端找不到案場「${projectId}」的資料（回傳最外層 keys: [${Object.keys(res).join(', ')}]）`
     );
   }
 
   const rawObj =
-    res.data && typeof res.data === 'object' ? (res.data as Record<string, unknown>) : null;
-  const serverUpdatedAt =
-    rawObj && typeof rawObj.updated_at === 'string' ? rawObj.updated_at.trim() : '';
+    payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+  const serverUpdatedAt = String(
+    res.updatedAt ||
+      res.updated_at ||
+      rawObj?.updatedAt ||
+      rawObj?.updated_at ||
+      ''
+  ).trim();
 
-  const workspace = adaptCloudPayloadToWorkspace(res.data, projectName);
+  const workspace = adaptCloudPayloadToWorkspace(payload, projectId);
   return { workspace, serverUpdatedAt };
 }
 
@@ -354,7 +450,9 @@ export async function saveProjectToCloud(
 ): Promise<{
   ok: boolean;
   message?: string;
+  id?: string;
   project_name?: string;
+  updatedAt?: string;
   updated_at?: string;
   summary?: Record<string, unknown>;
 }> {
