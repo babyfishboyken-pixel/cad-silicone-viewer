@@ -464,69 +464,69 @@ export function createDemoWorkspace(): WorkspaceState {
   // Central corridor & elevator core: y: 255..365
   // Bottom wing: A5 (0..330), A6 (330..670), A7 (670..1000) — y: 365..580
   const stdWalls: WallSegment[] = [
-    // Outer building envelope
-    { x1: 20, y1: 40, x2: 980, y2: 40, layer: 'wall' },
-    { x1: 980, y1: 40, x2: 980, y2: 580, layer: 'wall' },
-    { x1: 980, y1: 580, x2: 20, y2: 580, layer: 'wall' },
-    { x1: 20, y1: 580, x2: 20, y2: 40, layer: 'wall' },
+    // Outer building envelope (structural walls)
+    { x1: 20, y1: 40, x2: 980, y2: 40, layer: 'wall', layerType: 'wall' },
+    { x1: 980, y1: 40, x2: 980, y2: 580, layer: 'wall', layerType: 'wall' },
+    { x1: 980, y1: 580, x2: 20, y2: 580, layer: 'wall', layerType: 'wall' },
+    { x1: 20, y1: 580, x2: 20, y2: 40, layer: 'wall', layerType: 'wall' },
 
-    // Balconies (dashed/accent)
-    { x1: 20, y1: 12, x2: 980, y2: 12, layer: 'balcony' },
-    { x1: 20, y1: 12, x2: 20, y2: 40, layer: 'balcony' },
-    { x1: 980, y1: 12, x2: 980, y2: 40, layer: 'balcony' },
-    { x1: 20, y1: 608, x2: 980, y2: 608, layer: 'balcony' },
-    { x1: 20, y1: 580, x2: 20, y2: 608, layer: 'balcony' },
-    { x1: 980, y1: 580, x2: 980, y2: 608, layer: 'balcony' },
+    // Balconies (fine detail lines)
+    { x1: 20, y1: 12, x2: 980, y2: 12, layer: 'balcony', layerType: 'detail' },
+    { x1: 20, y1: 12, x2: 20, y2: 40, layer: 'balcony', layerType: 'detail' },
+    { x1: 980, y1: 12, x2: 980, y2: 40, layer: 'balcony', layerType: 'detail' },
+    { x1: 20, y1: 608, x2: 980, y2: 608, layer: 'balcony', layerType: 'detail' },
+    { x1: 20, y1: 580, x2: 20, y2: 608, layer: 'balcony', layerType: 'detail' },
+    { x1: 980, y1: 580, x2: 980, y2: 608, layer: 'balcony', layerType: 'detail' },
 
-    // Corridor boundaries
-    { x1: 20, y1: 255, x2: 980, y2: 255, layer: 'wall' },
-    { x1: 20, y1: 365, x2: 980, y2: 365, layer: 'wall' },
+    // Corridor boundaries (structural walls)
+    { x1: 20, y1: 255, x2: 980, y2: 255, layer: 'wall', layerType: 'wall' },
+    { x1: 20, y1: 365, x2: 980, y2: 365, layer: 'wall', layerType: 'wall' },
 
-    // Central Core (Elevators & Stairs)
-    { x1: 390, y1: 265, x2: 610, y2: 265, layer: 'core' },
-    { x1: 390, y1: 355, x2: 610, y2: 355, layer: 'core' },
-    { x1: 390, y1: 265, x2: 390, y2: 355, layer: 'core' },
-    { x1: 610, y1: 265, x2: 610, y2: 355, layer: 'core' },
-    { x1: 465, y1: 265, x2: 465, y2: 355, layer: 'core' },
-    { x1: 535, y1: 265, x2: 535, y2: 355, layer: 'core' },
+    // Central Core (Elevators & Stairs — structural walls)
+    { x1: 390, y1: 265, x2: 610, y2: 265, layer: 'core', layerType: 'wall' },
+    { x1: 390, y1: 355, x2: 610, y2: 355, layer: 'core', layerType: 'wall' },
+    { x1: 390, y1: 265, x2: 390, y2: 355, layer: 'core', layerType: 'wall' },
+    { x1: 610, y1: 265, x2: 610, y2: 355, layer: 'core', layerType: 'wall' },
+    { x1: 465, y1: 265, x2: 465, y2: 355, layer: 'core', layerType: 'wall' },
+    { x1: 535, y1: 265, x2: 535, y2: 355, layer: 'core', layerType: 'wall' },
 
     // Top unit party walls (A1 | A2 | A3 | A4)
-    { x1: 260, y1: 40, x2: 260, y2: 255, layer: 'wall' },
-    { x1: 500, y1: 40, x2: 500, y2: 255, layer: 'wall' },
-    { x1: 740, y1: 40, x2: 740, y2: 255, layer: 'wall' },
+    { x1: 260, y1: 40, x2: 260, y2: 255, layer: 'wall', layerType: 'wall' },
+    { x1: 500, y1: 40, x2: 500, y2: 255, layer: 'wall', layerType: 'wall' },
+    { x1: 740, y1: 40, x2: 740, y2: 255, layer: 'wall', layerType: 'wall' },
 
     // Bottom unit party walls (A5 | A6 | A7)
-    { x1: 340, y1: 365, x2: 340, y2: 580, layer: 'wall' },
-    { x1: 660, y1: 365, x2: 660, y2: 580, layer: 'wall' },
+    { x1: 340, y1: 365, x2: 340, y2: 580, layer: 'wall', layerType: 'wall' },
+    { x1: 660, y1: 365, x2: 660, y2: 580, layer: 'wall', layerType: 'wall' },
 
-    // Interior room/bath partitions (light architectural detail)
+    // Interior room/bath partitions (fine detail lines)
     // A1 partitions
-    { x1: 120, y1: 40, x2: 120, y2: 185, layer: 'partition' },
-    { x1: 20, y1: 165, x2: 200, y2: 165, layer: 'partition' },
-    { x1: 185, y1: 165, x2: 185, y2: 255, layer: 'partition' },
+    { x1: 120, y1: 40, x2: 120, y2: 185, layer: 'partition', layerType: 'detail' },
+    { x1: 20, y1: 165, x2: 200, y2: 165, layer: 'partition', layerType: 'detail' },
+    { x1: 185, y1: 165, x2: 185, y2: 255, layer: 'partition', layerType: 'detail' },
     // A2 partitions
-    { x1: 380, y1: 40, x2: 380, y2: 185, layer: 'partition' },
-    { x1: 260, y1: 165, x2: 440, y2: 165, layer: 'partition' },
-    { x1: 425, y1: 165, x2: 425, y2: 255, layer: 'partition' },
+    { x1: 380, y1: 40, x2: 380, y2: 185, layer: 'partition', layerType: 'detail' },
+    { x1: 260, y1: 165, x2: 440, y2: 165, layer: 'partition', layerType: 'detail' },
+    { x1: 425, y1: 165, x2: 425, y2: 255, layer: 'partition', layerType: 'detail' },
     // A3 partitions
-    { x1: 620, y1: 40, x2: 620, y2: 185, layer: 'partition' },
-    { x1: 500, y1: 165, x2: 680, y2: 165, layer: 'partition' },
-    { x1: 665, y1: 165, x2: 665, y2: 255, layer: 'partition' },
+    { x1: 620, y1: 40, x2: 620, y2: 185, layer: 'partition', layerType: 'detail' },
+    { x1: 500, y1: 165, x2: 680, y2: 165, layer: 'partition', layerType: 'detail' },
+    { x1: 665, y1: 165, x2: 665, y2: 255, layer: 'partition', layerType: 'detail' },
     // A4 partitions
-    { x1: 860, y1: 40, x2: 860, y2: 185, layer: 'partition' },
-    { x1: 740, y1: 165, x2: 920, y2: 165, layer: 'partition' },
-    { x1: 905, y1: 165, x2: 905, y2: 255, layer: 'partition' },
+    { x1: 860, y1: 40, x2: 860, y2: 185, layer: 'partition', layerType: 'detail' },
+    { x1: 740, y1: 165, x2: 920, y2: 165, layer: 'partition', layerType: 'detail' },
+    { x1: 905, y1: 165, x2: 905, y2: 255, layer: 'partition', layerType: 'detail' },
     // A5 partitions
-    { x1: 175, y1: 430, x2: 175, y2: 580, layer: 'partition' },
-    { x1: 20, y1: 455, x2: 260, y2: 455, layer: 'partition' },
-    { x1: 245, y1: 365, x2: 245, y2: 455, layer: 'partition' },
+    { x1: 175, y1: 430, x2: 175, y2: 580, layer: 'partition', layerType: 'detail' },
+    { x1: 20, y1: 455, x2: 260, y2: 455, layer: 'partition', layerType: 'detail' },
+    { x1: 245, y1: 365, x2: 245, y2: 455, layer: 'partition', layerType: 'detail' },
     // A6 partitions
-    { x1: 500, y1: 430, x2: 500, y2: 580, layer: 'partition' },
-    { x1: 340, y1: 455, x2: 580, y2: 455, layer: 'partition' },
-    { x1: 565, y1: 365, x2: 565, y2: 455, layer: 'partition' },
+    { x1: 500, y1: 430, x2: 500, y2: 580, layer: 'partition', layerType: 'detail' },
+    { x1: 340, y1: 455, x2: 580, y2: 455, layer: 'partition', layerType: 'detail' },
+    { x1: 565, y1: 365, x2: 565, y2: 455, layer: 'partition', layerType: 'detail' },
     // A7 partitions
-    { x1: 820, y1: 430, x2: 820, y2: 580, layer: 'partition' },
-    { x1: 660, y1: 455, x2: 890, y2: 455, layer: 'partition' },
+    { x1: 820, y1: 430, x2: 820, y2: 580, layer: 'partition', layerType: 'detail' },
+    { x1: 660, y1: 455, x2: 890, y2: 455, layer: 'partition', layerType: 'detail' },
   ];
 
   const stdFloor: FloorPlanData = {
@@ -754,16 +754,16 @@ export function createDemoWorkspace(): WorkspaceState {
 
   // Non-standard floors
   const lobbyWalls: WallSegment[] = [
-    { x1: 60, y1: 60, x2: 940, y2: 60, layer: 'wall' },
-    { x1: 940, y1: 60, x2: 940, y2: 540, layer: 'wall' },
-    { x1: 940, y1: 540, x2: 60, y2: 540, layer: 'wall' },
-    { x1: 60, y1: 540, x2: 60, y2: 60, layer: 'wall' },
-    { x1: 350, y1: 60, x2: 350, y2: 540, layer: 'partition' },
-    { x1: 650, y1: 60, x2: 650, y2: 540, layer: 'partition' },
-    { x1: 420, y1: 220, x2: 580, y2: 220, layer: 'core' },
-    { x1: 420, y1: 360, x2: 580, y2: 360, layer: 'core' },
-    { x1: 420, y1: 220, x2: 420, y2: 360, layer: 'core' },
-    { x1: 580, y1: 220, x2: 580, y2: 360, layer: 'core' },
+    { x1: 60, y1: 60, x2: 940, y2: 60, layer: 'wall', layerType: 'wall' },
+    { x1: 940, y1: 60, x2: 940, y2: 540, layer: 'wall', layerType: 'wall' },
+    { x1: 940, y1: 540, x2: 60, y2: 540, layer: 'wall', layerType: 'wall' },
+    { x1: 60, y1: 540, x2: 60, y2: 60, layer: 'wall', layerType: 'wall' },
+    { x1: 350, y1: 60, x2: 350, y2: 540, layer: 'partition', layerType: 'detail' },
+    { x1: 650, y1: 60, x2: 650, y2: 540, layer: 'partition', layerType: 'detail' },
+    { x1: 420, y1: 220, x2: 580, y2: 220, layer: 'core', layerType: 'wall' },
+    { x1: 420, y1: 360, x2: 580, y2: 360, layer: 'core', layerType: 'wall' },
+    { x1: 420, y1: 220, x2: 420, y2: 360, layer: 'core', layerType: 'wall' },
+    { x1: 580, y1: 220, x2: 580, y2: 360, layer: 'core', layerType: 'wall' },
   ];
 
   const non_standard_floors: FloorPlanData[] = [

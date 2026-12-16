@@ -183,14 +183,25 @@ function naturalSortUnits(units: Iterable<string>): string[] {
     });
 }
 
+function normalizeWallLayerType(raw: unknown): WallSegment['layerType'] {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim().toLowerCase();
+  if (s === 'wall' || s === 'structural' || s === 'column') return 'wall';
+  if (s === 'detail' || s === 'thin' || s === 'arc' || s === 'balcony' || s === 'door_arc') {
+    return 'detail';
+  }
+  return undefined;
+}
+
 function parseWall(w: unknown): WallSegment | null {
   if (Array.isArray(w) && w.length >= 4) {
+    const layerType = w.length >= 5 ? normalizeWallLayerType(w[4]) : undefined;
     return {
       x1: num(w[0]),
       y1: num(w[1]),
       x2: num(w[2]),
       y2: num(w[3]),
-      layer: 'wall',
+      ...(layerType ? { layerType } : {}),
     };
   }
   const o = asObj(w);
@@ -201,13 +212,15 @@ function parseWall(w: unknown): WallSegment | null {
         ? kind
         : kind === 'outer'
           ? 'wall'
-          : 'wall';
+          : undefined;
+    const layerType = normalizeWallLayerType(o.layerType ?? o.layer_type ?? o.type);
     return {
       x1: num(o.x1),
       y1: num(o.y1),
       x2: num(o.x2),
       y2: num(o.y2),
-      layer,
+      ...(layerType ? { layerType } : {}),
+      ...(layer ? { layer } : {}),
     };
   }
   return null;
@@ -1355,12 +1368,22 @@ export function buildGasSavePayload(
       : {}),
     units: state.units_list,
     bounds: fl.bounds,
-    walls: fl.walls.map((w): [number, number, number, number] => [
-      roundTo(w.x1, 1),
-      roundTo(w.y1, 1),
-      roundTo(w.x2, 1),
-      roundTo(w.y2, 1),
-    ]),
+    walls: fl.walls.map((w) =>
+      w.layerType
+        ? ([
+            roundTo(w.x1, 1),
+            roundTo(w.y1, 1),
+            roundTo(w.x2, 1),
+            roundTo(w.y2, 1),
+            w.layerType,
+          ] as [number, number, number, number, 'wall' | 'detail'])
+        : ([
+            roundTo(w.x1, 1),
+            roundTo(w.y1, 1),
+            roundTo(w.x2, 1),
+            roundTo(w.y2, 1),
+          ] as [number, number, number, number])
+    ),
     spaces: (fl.spaces || []).map((s) => ({
       name: s.name,
       x: roundTo(s.x, 1),

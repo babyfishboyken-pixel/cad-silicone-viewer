@@ -57,10 +57,9 @@ import {
 } from '../utils/categories';
 import {
   computeAdaptiveLabelScale,
-  computeLayeredLabelLayout,
+  computeMarkerOnlyLayout,
   getCollisionZoomBucket,
   type PrimaryMarkerNode,
-  type SecondaryBoxNode,
 } from '../utils/labelLayout';
 import {
   countCodeOccurrencesAcrossFloors,
@@ -182,6 +181,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [fullscreen, setFullscreen] = useState(false);
   const [showZones, setShowZones] = useState(true);
   const [hiddenZoneIds, setHiddenZoneIds] = useState<Set<string>>(() => new Set());
+  const [baseMapMode, setBaseMapMode] = useState<'full' | 'walls_only'>('full');
   const [showUnitBadges, setShowUnitBadges] = useState(true);
   const [hiddenUnits, setHiddenUnits] = useState<Set<string>>(() => new Set());
   const [leftPopover, setLeftPopover] = useState<
@@ -1307,23 +1307,37 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     }));
   };
 
-  // Filter out long structural axis/border lines (>55% span & <1° tilt) permanently for a clean plan
-  const architecturalWalls = useMemo(() => {
-    const walls: WallSegment[] = [];
+  // Split architectural lines into crisp semantic layers:
+  // - 'wall' (structural walls & columns): bright high-contrast silver-white (#E2E8F0, 2px)
+  // - 'detail' (balconies, door arcs & fine lines): translucent low-distraction slate-blue (rgba(148,163,184,0.35), 0.9px)
+  // - undefined (legacy cloud saves without layerType): crisp fallback (#94A3B8, 1.2px) with legacy axis filter
+  const { detailWalls, structuralWalls, legacyWalls } = useMemo(() => {
+    const detail: WallSegment[] = [];
+    const structural: WallSegment[] = [];
+    const legacy: WallSegment[] = [];
     const threshX = rawSpanX * 0.55;
     const threshY = rawSpanY * 0.55;
 
     for (const w of floor.walls) {
+      if (w.layerType === 'wall') {
+        structural.push(w);
+        continue;
+      }
+      if (w.layerType === 'detail') {
+        detail.push(w);
+        continue;
+      }
+      // Legacy cloud save (no layerType): keep axis-grid filter for clean display
       const dx = Math.abs(w.x2 - w.x1);
       const dy = Math.abs(w.y2 - w.y1);
       const len = Math.hypot(dx, dy);
       const isAlmostHoriz = dx > 0 && dy / dx < TAN_1_DEG && len > threshX;
       const isAlmostVert = dy > 0 && dx / dy < TAN_1_DEG && len > threshY;
       if (!isAlmostHoriz && !isAlmostVert) {
-        walls.push(w);
+        legacy.push(w);
       }
     }
-    return walls;
+    return { detailWalls: detail, structuralWalls: structural, legacyWalls: legacy };
   }, [floor.walls, rawSpanX, rawSpanY]);
 
   // Compute enlarged triangle unit code badges (supports floor.unit_markers AND legacy cloud saves via zones/marker centroids)
@@ -1841,9 +1855,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   };
 
   // =========================================================================
-  // 2-TIER COLLISION AVOIDANCE LAYOUT (Zero-jitter, pure world-space, quantized zoom >= 1.4)
+  // MARKER-ONLY OVERLAP SEPARATION (Space labels & unit badges are 100% locked to exact CAD coords!)
   // =========================================================================
-  const layeredLayout = useMemo(() => {
+  const markerLayout = useMemo(() => {
     const layoutScale = computeAdaptiveLabelScale(
       unitScale,
       collisionZoomBucket > 0 ? collisionZoomBucket : 1
@@ -1863,73 +1877,14 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       });
     }
 
-    const secondaryNodes: SecondaryBoxNode[] = [];
-
-    // Space labels
-    (floor.spaces || []).forEach((sp, idx) => {
-      const spaceCat = classifySpaceLabel(sp.name);
-      if (spaceCat === 'bath' && floor.bathrooms.length > 0) return;
-      if (!labelVis[spaceCat]) return;
-      const displayName = spaceCat === 'bath' ? '浴廁' : sp.name;
-      const charLen = Math.max(2, Array.from(displayName).length);
-      const pillH = 19 * layoutScale;
-      const pillW = Math.max(30, charLen * 11 + 12) * layoutScale;
-      secondaryNodes.push({
-        id: `sp_${idx}`,
-        x: sp.x,
-        y: yUp ? paddedBounds.maxY - (sp.y - paddedBounds.minY) : sp.y,
-        halfW: pillW / 2,
-        halfH: pillH / 2,
-      });
-    });
-
-    // Bathroom markers
-    if (labelVis.bath) {
-      for (const b of floor.bathrooms) {
-        if (b.deleted && !showDeletedBaths && !highlightBaths) continue;
-        const r = 14 * layoutScale;
-        secondaryNodes.push({
-          id: `bath_${b.id}`,
-          x: b.x,
-          y: yUp ? paddedBounds.maxY - (b.y - paddedBounds.minY) : b.y,
-          halfW: r * 1.15,
-          halfH: r * 0.95,
-        });
-      }
-    }
-
-    // Triangle unit badges
-    if (showUnitBadges) {
-      computedUnitBadges.forEach((ub, idx) => {
-        if (hiddenUnits.has(ub.unit)) return;
-        const triH = 34 * layoutScale;
-        const halfBase = 23 * layoutScale;
-        secondaryNodes.push({
-          id: `ub_${ub.unit}_${idx}`,
-          x: ub.x,
-          y: yUp ? paddedBounds.maxY - (ub.y - paddedBounds.minY) : ub.y,
-          halfW: halfBase * 0.9,
-          halfH: triH * 0.52,
-        });
-      });
-    }
-
-    return computeLayeredLabelLayout(collisionZoomBucket, primaryNodes, secondaryNodes);
+    return computeMarkerOnlyLayout(collisionZoomBucket, primaryNodes);
   }, [
     collisionZoomBucket,
     unitScale,
     floor.markers,
-    floor.spaces,
-    floor.bathrooms,
     scheduleDict,
     hiddenRowKeys,
     displayMode,
-    labelVis,
-    showDeletedBaths,
-    highlightBaths,
-    showUnitBadges,
-    computedUnitBadges,
-    hiddenUnits,
     yUp,
     paddedBounds.minY,
     paddedBounds.maxY,
@@ -2448,7 +2403,67 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 }}
               />
 
-              {/* Existing Unit Zone Shapes (Respecting individual hiddenZoneIds & showZones) */}
+              {/* LAYER 1 (Bottom): Fine Architectural Detail Lines (balconies, door arcs, light partitions) */}
+              {baseMapMode === 'full' && detailWalls.length > 0 && (
+                <g data-wall-layer="detail" className="pointer-events-none">
+                  {detailWalls.map((w, idx) => (
+                    <line
+                      key={`wd_${idx}`}
+                      x1={w.x1}
+                      y1={toSvgY(w.y1)}
+                      x2={w.x2}
+                      y2={toSvgY(w.y2)}
+                      stroke="#94a3b8"
+                      strokeOpacity={0.35}
+                      strokeWidth={0.9}
+                      vectorEffect="non-scaling-stroke"
+                      strokeLinecap="round"
+                      strokeDasharray={w.layer === 'balcony' ? '4 4' : undefined}
+                    />
+                  ))}
+                </g>
+              )}
+
+              {/* LAYER 2: High-Contrast Structural Walls & Columns (plus Legacy fallback lines for old cloud saves) */}
+              {structuralWalls.length > 0 && (
+                <g data-wall-layer="wall" className="pointer-events-none">
+                  {structuralWalls.map((w, idx) => (
+                    <line
+                      key={`ws_${idx}`}
+                      x1={w.x1}
+                      y1={toSvgY(w.y1)}
+                      x2={w.x2}
+                      y2={toSvgY(w.y2)}
+                      stroke="#e2e8f0"
+                      strokeOpacity={0.94}
+                      strokeWidth={2}
+                      vectorEffect="non-scaling-stroke"
+                      strokeLinecap="round"
+                    />
+                  ))}
+                </g>
+              )}
+
+              {legacyWalls.length > 0 && (
+                <g data-wall-layer="legacy" className="pointer-events-none">
+                  {legacyWalls.map((w, idx) => (
+                    <line
+                      key={`wl_${idx}`}
+                      x1={w.x1}
+                      y1={toSvgY(w.y1)}
+                      x2={w.x2}
+                      y2={toSvgY(w.y2)}
+                      stroke="#94a3b8"
+                      strokeOpacity={0.85}
+                      strokeWidth={1.2}
+                      vectorEffect="non-scaling-stroke"
+                      strokeLinecap="round"
+                    />
+                  ))}
+                </g>
+              )}
+
+              {/* LAYER 3: Existing Unit Zone Shapes (Respecting individual hiddenZoneIds & showZones) */}
               {showZones &&
                 floor.zones.map((z) => {
                   if (hiddenZoneIds.has(z.id)) return null;
@@ -2485,178 +2500,6 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         vectorEffect="non-scaling-stroke"
                         strokeDasharray={isSel ? undefined : '6 4'}
                       />
-                    </g>
-                  );
-                })}
-
-              {/* Architectural Walls (Razor-sharp hairline non-scaling-stroke; axis lines filtered out) */}
-              {architecturalWalls.map((w, idx) => {
-                const stroke =
-                  w.layer === 'balcony'
-                    ? '#64748b'
-                    : w.layer === 'core'
-                      ? '#38bdf8'
-                      : w.layer === 'partition'
-                        ? '#94a3b8'
-                        : '#cbd5e1';
-                const opacity =
-                  w.layer === 'balcony' || w.layer === 'partition' ? 0.65 : 0.85;
-                return (
-                  <line
-                    key={idx}
-                    x1={w.x1}
-                    y1={toSvgY(w.y1)}
-                    x2={w.x2}
-                    y2={toSvgY(w.y2)}
-                    stroke={stroke}
-                    strokeOpacity={opacity}
-                    strokeWidth={1}
-                    vectorEffect="non-scaling-stroke"
-                    strokeLinecap="round"
-                    strokeDasharray={w.layer === 'balcony' ? '4 4' : undefined}
-                    className="pointer-events-none"
-                  />
-                );
-              })}
-
-              {/* Subtle Leader Lines for Collision-Avoided Secondary Labels & Markers (zoom >= 1.4) */}
-              {layeredLayout.active && (
-                <g data-layer="leader-lines" className="pointer-events-none">
-                  {Array.from(layeredLayout.secondary.entries()).map(([id, node]) =>
-                    node.shifted ? (
-                      <g key={`ll_s_${id}`}>
-                        <line
-                          x1={node.origX}
-                          y1={node.origY}
-                          x2={node.x}
-                          y2={node.y}
-                          stroke="#93c5fd"
-                          strokeOpacity={0.55}
-                          strokeWidth={1}
-                          strokeDasharray="2 2"
-                          vectorEffect="non-scaling-stroke"
-                        />
-                        <circle
-                          cx={node.origX}
-                          cy={node.origY}
-                          r={2.2 * labelScale}
-                          fill="#93c5fd"
-                          fillOpacity={0.78}
-                        />
-                      </g>
-                    ) : null
-                  )}
-                  {Array.from(layeredLayout.markers.entries()).map(([id, node]) =>
-                    node.shifted ? (
-                      <g key={`ll_m_${id}`}>
-                        <line
-                          x1={node.origX}
-                          y1={node.origY}
-                          x2={node.x}
-                          y2={node.y}
-                          stroke="#38bdf8"
-                          strokeOpacity={0.65}
-                          strokeWidth={1}
-                          strokeDasharray="2 2"
-                          vectorEffect="non-scaling-stroke"
-                        />
-                        <circle
-                          cx={node.origX}
-                          cy={node.origY}
-                          r={2.4 * labelScale}
-                          fill="#38bdf8"
-                          fillOpacity={0.85}
-                        />
-                      </g>
-                    ) : null
-                  )}
-                </g>
-              )}
-
-              {/* Unified High-Contrast Blue-Pill Space Labels (Zoom-adaptive & Tier 2 collision-avoided) */}
-              {(floor.spaces || []).map((sp, idx) => {
-                const spaceCat = classifySpaceLabel(sp.name);
-                if (spaceCat === 'bath' && floor.bathrooms.length > 0) return null;
-                if (!labelVis[spaceCat]) return null;
-                const displayName = spaceCat === 'bath' ? '浴廁' : sp.name;
-                const placed = layeredLayout.secondary.get(`sp_${idx}`);
-                const px = placed ? placed.x : sp.x;
-                const py = placed ? placed.y : toSvgY(sp.y);
-                const charLen = Math.max(2, Array.from(displayName).length);
-                const pillH = 19 * labelScale;
-                const pillW = Math.max(30, charLen * 11 + 12) * labelScale;
-                return (
-                  <g
-                    key={`sp_${idx}`}
-                    data-space-category={spaceCat}
-                    transform={`translate(${px}, ${py})`}
-                    className="pointer-events-none select-none"
-                  >
-                    <rect
-                      x={-pillW / 2}
-                      y={-pillH / 2}
-                      width={pillW}
-                      height={pillH}
-                      rx={5.5 * labelScale}
-                      fill="#1d4ed8"
-                      fillOpacity={0.94}
-                      stroke="#93c5fd"
-                      strokeWidth={1.35 * labelScale}
-                      filter="url(#labelShadow)"
-                    />
-                    <text
-                      y={0.6 * labelScale}
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      fill="#ffffff"
-                      fontSize={9.6 * labelScale}
-                      fontWeight="800"
-                    >
-                      {displayName}
-                    </text>
-                  </g>
-                );
-              })}
-
-              {/* Enlarged Equilateral Triangle Unit Code Badges (▲ A1..B7 / 公設; Individual unit filter + Tier 2 collision-avoided) */}
-              {showUnitBadges &&
-                computedUnitBadges.map((ub, idx) => {
-                  if (hiddenUnits.has(ub.unit)) return null;
-                  const placed = layeredLayout.secondary.get(`ub_${ub.unit}_${idx}`);
-                  const px = placed ? placed.x : ub.x;
-                  const py = placed ? placed.y : toSvgY(ub.y);
-                  const triH = 34 * labelScale;
-                  const halfBase = 23 * labelScale;
-                  const triPts = `0,${-triH * 0.6} ${-halfBase},${triH * 0.4} ${halfBase},${triH * 0.4}`;
-                  const fillCol = ub.isPublic ? '#7c3aed' : '#ea580c';
-                  const strokeCol = ub.isPublic ? '#ddd6fe' : '#fde68a';
-                  const labelLen = Array.from(ub.unit).length;
-                  return (
-                    <g
-                      key={`ub_${ub.unit}_${idx}`}
-                      data-unit-badge={ub.unit}
-                      transform={`translate(${px}, ${py})`}
-                      className="pointer-events-none select-none"
-                    >
-                      <polygon
-                        points={triPts}
-                        fill={fillCol}
-                        fillOpacity={0.95}
-                        stroke={strokeCol}
-                        strokeWidth={1.8 * labelScale}
-                        strokeLinejoin="round"
-                        filter="url(#labelShadow)"
-                      />
-                      <text
-                        y={triH * 0.1}
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fill="#ffffff"
-                        fontSize={(labelLen >= 3 ? 8.8 : 10.5) * labelScale}
-                        fontWeight="900"
-                      >
-                        {ub.unit}
-                      </text>
                     </g>
                   );
                 })}
@@ -2710,117 +2553,251 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </g>
               )}
 
-              {/* Bathroom Markers (Controlled by 🏷️ 空間顯示 -> 浴廁; Tier 2 collision-avoided + zoom-adaptive) */}
-              {labelVis.bath &&
-                floor.bathrooms.map((b) => {
-                if (b.deleted && !showDeletedBaths && !highlightBaths) return null;
-                const effUnit = getEffectiveBathroomUnit(b, floor.zones);
-                const isSelected = selectedBathId === b.id;
-                const isDraftGlow = draftHighlightIds.bathIds.has(b.id);
-                const placed = layeredLayout.secondary.get(`bath_${b.id}`);
-                const px = placed ? placed.x : b.x;
-                const py = placed ? placed.y : toSvgY(b.y);
-                const r = (isSelected || isDraftGlow || highlightBaths ? 16.5 : 14) * labelScale;
-
-                const fillCol = b.deleted
-                  ? '#475569'
-                  : highlightBaths
-                    ? '#f59e0b'
-                    : '#1d4ed8';
-                const strokeCol = isSelected
-                  ? '#ffffff'
-                  : isDraftGlow
-                    ? '#fde047'
-                    : highlightBaths
-                      ? b.deleted
-                        ? '#94a3b8'
-                        : '#fef08a'
-                      : '#93c5fd';
-                const textCol = b.deleted
-                  ? '#cbd5e1'
-                  : highlightBaths
-                    ? '#0f172a'
-                    : '#ffffff';
-
-                return (
-                  <g
-                    key={b.id}
-                    data-bath-label="浴廁"
-                    data-bath-id={b.id}
-                    transform={`translate(${px}, ${py})`}
-                    onClick={(ev) => {
-                      if (toolMode !== 'browse' || stampCategory || gestureRef.current.moved) return;
-                      ev.stopPropagation();
-                      setSelectedMarkerId(null);
-                      setSelectedZoneId(null);
-                      setSelectedBathId(b.id);
-                    }}
-                    className={toolMode === 'browse' && !stampCategory ? 'cursor-pointer' : 'pointer-events-none'}
-                    opacity={b.deleted ? 0.42 : 1}
-                  >
-                    {/* High-visibility amber/orange pulsing halo in Bath Highlight Mode */}
-                    {highlightBaths && !b.deleted && (
-                      <>
-                        <circle
-                          r={r * 2.15}
-                          fill="#f97316"
-                          fillOpacity={0.22}
-                          stroke="#fbbf24"
-                          strokeWidth={2 * labelScale}
-                          strokeDasharray={`${4 * labelScale} ${3 * labelScale}`}
-                        />
-                        <circle
-                          r={r * 1.5}
-                          fill="#fbbf24"
-                          fillOpacity={0.32}
-                          className="animate-pulse"
-                        />
-                      </>
-                    )}
-                    {isDraftGlow && (
-                      <circle
-                        r={r * 1.6}
-                        fill="#22d3ee"
-                        fillOpacity={0.35}
-                        stroke="#67e8f9"
-                        strokeWidth={1.8 * labelScale}
+              {/* LAYER 4: Compact Translucent Space Labels — 100% PINNED TO EXACT CAD COORDINATES (ZERO DRIFT) */}
+              <g data-svg-layer="spaces">
+                {(floor.spaces || []).map((sp, idx) => {
+                  const spaceCat = classifySpaceLabel(sp.name);
+                  if (spaceCat === 'bath' && floor.bathrooms.length > 0) return null;
+                  if (!labelVis[spaceCat]) return null;
+                  const displayName = spaceCat === 'bath' ? '浴廁' : sp.name;
+                  const exactX = sp.x;
+                  const exactY = toSvgY(sp.y);
+                  const charLen = Math.max(2, Array.from(displayName).length);
+                  const pillH = 15.2 * labelScale;
+                  const pillW = Math.max(24, charLen * 9.2 + 9) * labelScale;
+                  return (
+                    <g
+                      key={`sp_${idx}`}
+                      data-space-category={spaceCat}
+                      data-space-name={displayName}
+                      data-cad-x={sp.x}
+                      data-cad-y={sp.y}
+                      transform={`translate(${exactX}, ${exactY})`}
+                      className="pointer-events-none select-none"
+                    >
+                      <rect
+                        x={-pillW / 2}
+                        y={-pillH / 2}
+                        width={pillW}
+                        height={pillH}
+                        rx={4.2 * labelScale}
+                        fill="#1e3a8a"
+                        fillOpacity={0.58}
+                        stroke="#93c5fd"
+                        strokeOpacity={0.55}
+                        strokeWidth={0.95 * labelScale}
                       />
-                    )}
-                    <rect
-                      x={-r * 1.15}
-                      y={-r * 0.72}
-                      width={r * 2.3}
-                      height={r * 1.44}
-                      rx={r * 0.42}
-                      fill={fillCol}
-                      fillOpacity={b.deleted ? 0.55 : 0.96}
-                      stroke={strokeCol}
-                      strokeWidth={(isSelected || isDraftGlow || highlightBaths ? 2.6 : 1.45) * labelScale}
-                      filter="url(#labelShadow)"
-                    />
-                    <text
-                      y={0.8 * labelScale}
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      fill={textCol}
-                      fontSize={9.6 * labelScale}
-                      fontWeight="900"
-                      textDecoration={b.deleted ? 'line-through' : undefined}
-                    >
-                      浴廁
-                    </text>
-                    <text
-                      y={r * 1.28}
-                      textAnchor="middle"
-                      fill={highlightBaths && !b.deleted ? '#fde047' : '#93c5fd'}
-                      fontSize={7.8 * labelScale}
-                      fontWeight="800"
-                    >
-                      {effUnit}
-                    </text>
-                  </g>
-                );
-              })}
+                      <text
+                        y={0.4 * labelScale}
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fill="#dbeafe"
+                        fontSize={8.2 * labelScale}
+                        fontWeight="700"
+                      >
+                        {displayName}
+                      </text>
+                    </g>
+                  );
+                })}
+
+                {/* Bathroom Space Badges — 100% PINNED TO EXACT CAD COORDINATES (ZERO DRIFT) */}
+                {labelVis.bath &&
+                  floor.bathrooms.map((b) => {
+                    if (b.deleted && !showDeletedBaths && !highlightBaths) return null;
+                    const effUnit = getEffectiveBathroomUnit(b, floor.zones);
+                    const isSelected = selectedBathId === b.id;
+                    const isDraftGlow = draftHighlightIds.bathIds.has(b.id);
+                    const exactX = b.x;
+                    const exactY = toSvgY(b.y);
+                    const r = (isSelected || isDraftGlow || highlightBaths ? 14.5 : 12.2) * labelScale;
+
+                    const fillCol = b.deleted
+                      ? '#475569'
+                      : highlightBaths
+                        ? '#f59e0b'
+                        : '#1e3a8a';
+                    const fillOpacity = b.deleted
+                      ? 0.48
+                      : highlightBaths
+                        ? 0.94
+                        : 0.62;
+                    const strokeCol = isSelected
+                      ? '#ffffff'
+                      : isDraftGlow
+                        ? '#fde047'
+                        : highlightBaths
+                          ? b.deleted
+                            ? '#94a3b8'
+                            : '#fef08a'
+                          : '#93c5fd';
+                    const strokeOpacity = isSelected || isDraftGlow || highlightBaths ? 0.95 : 0.6;
+                    const textCol = b.deleted
+                      ? '#cbd5e1'
+                      : highlightBaths
+                        ? '#0f172a'
+                        : '#dbeafe';
+
+                    return (
+                      <g
+                        key={b.id}
+                        data-bath-label="浴廁"
+                        data-bath-id={b.id}
+                        data-cad-x={b.x}
+                        data-cad-y={b.y}
+                        transform={`translate(${exactX}, ${exactY})`}
+                        onClick={(ev) => {
+                          if (toolMode !== 'browse' || stampCategory || gestureRef.current.moved) return;
+                          ev.stopPropagation();
+                          setSelectedMarkerId(null);
+                          setSelectedZoneId(null);
+                          setSelectedBathId(b.id);
+                        }}
+                        className={toolMode === 'browse' && !stampCategory ? 'cursor-pointer' : 'pointer-events-none'}
+                        opacity={b.deleted ? 0.42 : 1}
+                      >
+                        {highlightBaths && !b.deleted && (
+                          <>
+                            <circle
+                              r={r * 2.15}
+                              fill="#f97316"
+                              fillOpacity={0.22}
+                              stroke="#fbbf24"
+                              strokeWidth={2 * labelScale}
+                              strokeDasharray={`${4 * labelScale} ${3 * labelScale}`}
+                            />
+                            <circle
+                              r={r * 1.5}
+                              fill="#fbbf24"
+                              fillOpacity={0.32}
+                              className="animate-pulse"
+                            />
+                          </>
+                        )}
+                        {isDraftGlow && (
+                          <circle
+                            r={r * 1.6}
+                            fill="#22d3ee"
+                            fillOpacity={0.35}
+                            stroke="#67e8f9"
+                            strokeWidth={1.8 * labelScale}
+                          />
+                        )}
+                        <rect
+                          x={-r * 1.04}
+                          y={-r * 0.64}
+                          width={r * 2.08}
+                          height={r * 1.28}
+                          rx={r * 0.36}
+                          fill={fillCol}
+                          fillOpacity={fillOpacity}
+                          stroke={strokeCol}
+                          strokeOpacity={strokeOpacity}
+                          strokeWidth={(isSelected || isDraftGlow || highlightBaths ? 2.2 : 1.05) * labelScale}
+                        />
+                        <text
+                          y={0.5 * labelScale}
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fill={textCol}
+                          fontSize={8.4 * labelScale}
+                          fontWeight="800"
+                          textDecoration={b.deleted ? 'line-through' : undefined}
+                        >
+                          浴廁
+                        </text>
+                        <text
+                          y={r * 1.15}
+                          textAnchor="middle"
+                          fill={highlightBaths && !b.deleted ? '#fde047' : '#93c5fd'}
+                          fillOpacity={highlightBaths ? 1 : 0.85}
+                          fontSize={7.0 * labelScale}
+                          fontWeight="700"
+                        >
+                          {effUnit}
+                        </text>
+                      </g>
+                    );
+                  })}
+              </g>
+
+              {/* LAYER 5: Triangle Unit Code Badges — 100% PINNED TO EXACT CAD COORDINATES (ZERO DRIFT) */}
+              {showUnitBadges && (
+                <g data-svg-layer="unit-badges" className="pointer-events-none select-none">
+                  {computedUnitBadges.map((ub, idx) => {
+                    if (hiddenUnits.has(ub.unit)) return null;
+                    const exactX = ub.x;
+                    const exactY = toSvgY(ub.y);
+                    const triH = 30 * labelScale;
+                    const halfBase = 20 * labelScale;
+                    const triPts = `0,${-triH * 0.6} ${-halfBase},${triH * 0.4} ${halfBase},${triH * 0.4}`;
+                    const fillCol = ub.isPublic ? '#7c3aed' : '#ea580c';
+                    const strokeCol = ub.isPublic ? '#ddd6fe' : '#fde68a';
+                    const labelLen = Array.from(ub.unit).length;
+                    return (
+                      <g
+                        key={`ub_${ub.unit}_${idx}`}
+                        data-unit-badge={ub.unit}
+                        data-cad-x={ub.x}
+                        data-cad-y={ub.y}
+                        transform={`translate(${exactX}, ${exactY})`}
+                      >
+                        <polygon
+                          points={triPts}
+                          fill={fillCol}
+                          fillOpacity={0.86}
+                          stroke={strokeCol}
+                          strokeOpacity={0.9}
+                          strokeWidth={1.5 * labelScale}
+                          strokeLinejoin="round"
+                        />
+                        <text
+                          y={triH * 0.1}
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fill="#ffffff"
+                          fontSize={(labelLen >= 3 ? 8.2 : 9.8) * labelScale}
+                          fontWeight="900"
+                        >
+                          {ub.unit}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </g>
+              )}
+
+              {/* LAYER 6: Crisp Leader Lines + Origin Anchors (ONLY for overlapping Door/Window Markers) */}
+              {markerLayout.active && (
+                <g data-layer="leader-lines" className="pointer-events-none">
+                  {Array.from(markerLayout.markers.entries()).map(([id, node]) =>
+                    node.shifted ? (
+                      <g key={`ll_m_${id}`}>
+                        <line
+                          x1={node.origX}
+                          y1={node.origY}
+                          x2={node.x}
+                          y2={node.y}
+                          stroke="#38bdf8"
+                          strokeOpacity={0.82}
+                          strokeWidth={1.2}
+                          strokeDasharray="2.5 2"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        <circle
+                          cx={node.origX}
+                          cy={node.origY}
+                          r={2.5 * labelScale}
+                          fill="#38bdf8"
+                          fillOpacity={0.92}
+                          stroke="#0f172a"
+                          strokeWidth={0.7 * labelScale}
+                        />
+                      </g>
+                    ) : null
+                  )}
+                </g>
+              )}
 
               {/* Pending Manual Add-Marker Target Crosshair */}
               {addMarkerDraft && (
@@ -2845,7 +2822,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </g>
               )}
 
-              {/* Door & Window Markers (Tier 1 highest priority; supports Code Mode, Category Mode & Stamp Mode) */}
+              {/* LAYER 7 (TOP-MOST): Door & Window Markers — Always unobscured & 100% interactive */}
+              <g data-svg-layer="markers">
               {floor.markers.map((m) => {
                 const spec = getEffectiveMarkerSchedule(m, scheduleDict);
                 const normMarkerCode = normalizeCode(m.code) || m.code;
@@ -2859,7 +2837,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 const isCodeHighlighted =
                   Boolean(highlightedCode) && normalizeCode(highlightedCode) === normMarkerCode;
                 const isDraftGlow = draftHighlightIds.markerIds.has(m.id);
-                const placed = layeredLayout.markers.get(m.id);
+                const placed = markerLayout.markers.get(m.id);
                 const px = placed ? placed.x : m.x;
                 const py = placed ? placed.y : toSvgY(m.y);
 
@@ -3012,6 +2990,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   </g>
                 );
               })}
+              </g>
             </svg>
 
             {/* ============================================================= */}
@@ -3390,7 +3369,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     className="absolute left-full ml-1.5 sm:ml-2 bottom-0 w-[196px] sm:w-60 rounded-2xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl p-2.5 sm:p-3 z-40 space-y-2 max-h-[280px] flex flex-col"
                   >
                     <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800 shrink-0">
-                      <span className="text-xs font-extrabold text-white">🗂️ 框線顯示</span>
+                      <span className="text-xs font-extrabold text-white">🗂️ 框線與底圖</span>
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
@@ -3408,6 +3387,35 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-bold"
                         >
                           全關
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Base Map Detail Toggle inside 框線 menu */}
+                    <div className="rounded-xl bg-slate-950 border border-slate-800 p-1.5 space-y-1 shrink-0">
+                      <div className="text-[10px] font-bold text-slate-400 px-1">底圖細節顯示</div>
+                      <div className="grid grid-cols-2 gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setBaseMapMode('full')}
+                          className={`py-1 px-1.5 rounded-lg text-[10.5px] font-extrabold transition ${
+                            baseMapMode === 'full'
+                              ? 'bg-sky-500 text-slate-950 shadow'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          完整線條
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBaseMapMode('walls_only')}
+                          className={`py-1 px-1.5 rounded-lg text-[10.5px] font-extrabold transition ${
+                            baseMapMode === 'walls_only'
+                              ? 'bg-slate-100 text-slate-950 shadow'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          僅結構牆
                         </button>
                       </div>
                     </div>
@@ -3562,6 +3570,33 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   </div>
                 )}
               </div>
+
+              <div className="w-8 h-px bg-slate-700/80 my-0.5" />
+
+              {/* 6. 🧱 底圖細節一鍵切換 (完整線條 / 僅結構牆) */}
+              <button
+                type="button"
+                onClick={() =>
+                  setBaseMapMode((prev) => (prev === 'full' ? 'walls_only' : 'full'))
+                }
+                aria-pressed={baseMapMode === 'walls_only'}
+                aria-label="底圖細節切換"
+                title={
+                  baseMapMode === 'full'
+                    ? '目前：底圖完整線條（點擊切換為僅結構牆）'
+                    : '目前：底圖僅結構牆（點擊切換為完整線條）'
+                }
+                className={`no-select-touch w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                  baseMapMode === 'walls_only'
+                    ? 'bg-slate-100 text-slate-950 border-white shadow'
+                    : 'bg-slate-900/70 border-transparent text-slate-200 hover:bg-slate-800/80'
+                }`}
+              >
+                <span className="text-xs leading-none">🧱</span>
+                <span className="text-[9px] font-extrabold leading-tight whitespace-nowrap">
+                  {baseMapMode === 'full' ? '完整線' : '僅主牆'}
+                </span>
+              </button>
             </div>
 
             {/* ============================================================= */}
@@ -4485,7 +4520,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       {/* Anchored Speech-Bubble Popover for Selected Door/Window Marker (No dark full-screen backdrop!) */}
       {selectedMarker && (() => {
         void anchorTick;
-        const placedSel = layeredLayout.markers.get(selectedMarker.id);
+        const placedSel = markerLayout.markers.get(selectedMarker.id);
         const anchorPt = (placedSel
           ? svgPointToClient(placedSel.x, placedSel.y)
           : worldToClient(selectedMarker.x, selectedMarker.y)) ?? {

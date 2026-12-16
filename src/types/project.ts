@@ -45,11 +45,15 @@ export interface Point2D {
   y: number;
 }
 
+export type WallLayerType = 'wall' | 'detail';
+
 export interface WallSegment {
   x1: number;
   y1: number;
   x2: number;
   y2: number;
+  /** Architectural hierarchy from CAD backend: 'wall' (structural walls/columns) vs 'detail' (balconies/door arcs/fine lines); undefined for legacy cloud saves */
+  layerType?: WallLayerType;
   layer?: 'wall' | 'balcony' | 'core' | 'partition';
 }
 
