@@ -1,17 +1,39 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  CheckCircle2,
+  Crown,
   FileCode2,
   FileSpreadsheet,
   FolderOpen,
   Layers,
   Loader2,
+  Plus,
   Sparkles,
   Trash2,
   Upload,
   X,
+  XCircle,
 } from 'lucide-react';
 import { parseCadFilesForViewer } from '../services/localEngineApi';
 import type { QuoteTemplate } from '../types/project';
+
+export type DwgImportMode = 'new' | 'append';
+
+export interface DwgBatchImportItemResult {
+  fileName: string;
+  role: 'main' | 'append';
+  sectionLabel: string;
+  payload?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface DwgBatchImportResult {
+  mode: DwgImportMode;
+  projectName: string;
+  selectedQuoteTemplateId: string | null;
+  forceSplit: boolean;
+  items: DwgBatchImportItemResult[];
+}
 
 interface DwgImportModalProps {
   open: boolean;
@@ -20,12 +42,22 @@ interface DwgImportModalProps {
   apiSecret: string;
   quoteTemplates: QuoteTemplate[];
   defaultQuoteTemplateId?: string | null;
+  /** Currently opened project name (null/empty when none — disables 追加 mode) */
+  activeProjectName?: string | null;
+  canAppend: boolean;
   onClose: () => void;
-  onParsedSuccess: (
-    payload: Record<string, unknown>,
-    fallbackName: string,
-    selectedQuoteTemplateId?: string | null
-  ) => void;
+  /** Returns true when at least one file was merged into the workspace */
+  onBatchImported: (result: DwgBatchImportResult) => boolean;
+}
+
+type QueueStatus = 'waiting' | 'parsing' | 'done' | 'failed';
+
+interface QueueItem {
+  key: string;
+  file: File;
+  label: string;
+  status: QueueStatus;
+  error?: string;
 }
 
 function stripExt(filename: string): string {
@@ -38,6 +70,9 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+const isCadFile = (file: File) => /\.(dwg|dxf)$/i.test(file.name);
+const fileKey = (f: File) => `${f.name}__${f.size}`;
+
 export const DwgImportModal: React.FC<DwgImportModalProps> = ({
   open,
   engineBaseUrl,
@@ -45,22 +80,28 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
   apiSecret,
   quoteTemplates,
   defaultQuoteTemplateId,
+  activeProjectName,
+  canAppend,
   onClose,
-  onParsedSuccess,
+  onBatchImported,
 }) => {
+  const [mode, setMode] = useState<DwgImportMode>('new');
   const [scheduleFile, setScheduleFile] = useState<File | null>(null);
-  const [planFiles, setPlanFiles] = useState<File[]>([]);
+  const [queue, setQueue] = useState<QueueItem[]>([]);
   const [projectName, setProjectName] = useState('');
   const [unitDivisor, setUnitDivisor] = useState<100 | 1000 | 1>(100);
+  const [forceSplit, setForceSplit] = useState(false);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
     defaultQuoteTemplateId || quoteTemplates[0]?.id || ''
   );
   const [parsing, setParsing] = useState(false);
+  const [progressText, setProgressText] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [dragZone, setDragZone] = useState<'none' | 'schedule' | 'plan'>('none');
+  const [notice, setNotice] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
 
   const scheduleInputRef = useRef<HTMLInputElement | null>(null);
-  const planInputRef = useRef<HTMLInputElement | null>(null);
+  const queueInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -69,86 +110,149 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
           ? defaultQuoteTemplateId
           : quoteTemplates[0]?.id) || ''
       );
+      if (!canAppend) setMode('new');
     }
-  }, [open, defaultQuoteTemplateId, quoteTemplates]);
+  }, [open, defaultQuoteTemplateId, quoteTemplates, canAppend]);
 
   if (!open) return null;
-
-  const isCadFile = (file: File) => /\.(dwg|dxf)$/i.test(file.name);
 
   const handleScheduleSelect = (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const f = Array.from(files).find(isCadFile) || files[0];
     setScheduleFile(f);
     setError(null);
-    if (!projectName.trim() && planFiles.length === 0) {
-      setProjectName(stripExt(f.name));
-    }
   };
 
-  const handlePlanSelect = (files: FileList | null) => {
+  const addToQueue = (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const incoming = Array.from(files).filter(isCadFile);
     if (incoming.length === 0) {
-      setError('請選擇 .dwg 或 .dxf 圖檔');
+      setError('請選擇 .dwg 圖檔');
       return;
     }
     setError(null);
-    setPlanFiles((prev) => {
-      const existingNames = new Set(prev.map((p) => `${p.name}_${p.size}`));
-      const merged = [...prev];
-      for (const f of incoming) {
-        if (!existingNames.has(`${f.name}_${f.size}`)) {
-          merged.push(f);
-        }
+    const existing = new Set(queue.map((q) => q.key));
+    const additions: QueueItem[] = [];
+    let dupCount = 0;
+    for (const f of incoming) {
+      const k = fileKey(f);
+      if (existing.has(k)) {
+        dupCount += 1;
+        continue;
       }
-      return merged;
-    });
-    if (!projectName.trim()) {
-      setProjectName(stripExt(incoming[0].name));
+      existing.add(k);
+      additions.push({ key: k, file: f, label: '', status: 'waiting' });
+    }
+    setQueue((prev) => [...prev, ...additions.filter((a) => !prev.some((p) => p.key === a.key))]);
+    setNotice(dupCount > 0 ? `已略過 ${dupCount} 份重複檔案（同檔名且同大小）` : null);
+    if (!projectName.trim() && queue.length === 0 && mode === 'new' && additions[0]) {
+      setProjectName(stripExt(additions[0].file.name));
     }
   };
 
+  const updateItem = (key: string, patch: Partial<QueueItem>) => {
+    setQueue((prev) => prev.map((q) => (q.key === key ? { ...q, ...patch } : q)));
+  };
+
+  const setAsMain = (key: string) => {
+    setQueue((prev) => {
+      const idx = prev.findIndex((q) => q.key === key);
+      if (idx <= 0) return prev;
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.unshift(item);
+      return next;
+    });
+  };
+
+  const roleLabel = (idx: number): { text: string; isMain: boolean } => {
+    if (mode === 'new' && idx === 0) return { text: '主檔', isMain: true };
+    const n = mode === 'new' ? idx : idx + 1;
+    return { text: `追加 #${n}`, isMain: false };
+  };
+
+  const showSplitOption = queue.length > 1 || mode === 'append';
+  const appendDisabled = !canAppend;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!scheduleFile && planFiles.length === 0) {
-      setError('請至少選擇一份「建築平面配置圖」或「門窗詳圖」(.dwg / .dxf)');
+    if (queue.length === 0) {
+      setError('請至少加入一份 .dwg 圖檔');
+      return;
+    }
+    if (mode === 'append' && appendDisabled) {
+      setError('目前沒有開啟中的案場，請改用「建立新案場」');
       return;
     }
 
     const fallbackName =
-      projectName.trim() ||
-      (planFiles[0]
-        ? stripExt(planFiles[0].name)
-        : scheduleFile
-          ? stripExt(scheduleFile.name)
-          : '新匯入案場');
+      projectName.trim() || (queue[0] ? stripExt(queue[0].file.name) : '新匯入案場');
 
     setParsing(true);
     setError(null);
-    try {
-      const res = await parseCadFilesForViewer({
-        engineBaseUrl,
-        apiSecret,
-        scheduleFile,
-        planFiles,
-        projectName: fallbackName,
-        unitDivisor,
-      });
+    setNotice(null);
+    setQueue((prev) => prev.map((q) => ({ ...q, status: 'waiting', error: undefined })));
 
-      onParsedSuccess(res.payload, fallbackName, selectedTemplateId || null);
+    const results: DwgBatchImportItemResult[] = [];
+    const snapshot = [...queue];
+    // STRICTLY SEQUENTIAL parsing to avoid overloading the ODA engine memory/CPU
+    for (let i = 0; i < snapshot.length; i += 1) {
+      const item = snapshot[i];
+      const role = mode === 'new' && i === 0 ? 'main' : 'append';
+      setProgressText(`正在解析第 ${i + 1} / ${snapshot.length} 份：${item.file.name}...`);
+      updateItem(item.key, { status: 'parsing', error: undefined });
+      try {
+        const res = await parseCadFilesForViewer({
+          engineBaseUrl,
+          apiSecret,
+          scheduleFile,
+          planFiles: [item.file],
+          projectName: role === 'main' ? fallbackName : stripExt(item.file.name),
+          unitDivisor,
+        });
+        results.push({
+          fileName: item.file.name,
+          role,
+          sectionLabel: item.label.trim(),
+          payload: res.payload,
+        });
+        updateItem(item.key, { status: 'done' });
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : '電腦 ODA 轉檔失敗，請確認檔案未損毀';
+        results.push({
+          fileName: item.file.name,
+          role,
+          sectionLabel: item.label.trim(),
+          error: msg,
+        });
+        updateItem(item.key, { status: 'failed', error: msg });
+      }
+    }
+
+    setProgressText('');
+    setParsing(false);
+
+    const anyOk = results.some((r) => r.payload);
+    if (!anyOk) {
+      setError('所有檔案皆解析失敗，請確認電腦引擎連線與圖檔內容後再試');
+      return;
+    }
+
+    const merged = onBatchImported({
+      mode,
+      projectName: fallbackName,
+      selectedQuoteTemplateId: selectedTemplateId || null,
+      forceSplit,
+      items: results,
+    });
+
+    if (merged) {
       setScheduleFile(null);
-      setPlanFiles([]);
+      setQueue([]);
       setProjectName('');
+      setForceSplit(false);
       onClose();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : '電腦 ODA 轉檔失敗，請確認電腦開機連線且檔案未損毀'
-      );
-    } finally {
-      setParsing(false);
     }
   };
 
@@ -162,14 +266,14 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
         className="w-full sm:max-w-xl rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
-          <div className="flex items-center gap-2.5">
-            <div className="p-2 rounded-xl bg-sky-500/15 text-sky-400">
+        <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-800">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="p-2 rounded-xl bg-sky-500/15 text-sky-400 shrink-0">
               <Upload className="w-5 h-5" />
             </div>
-            <div>
-              <h2 className="text-base font-bold text-slate-100">匯入 DWG / DXF 直傳電腦解析</h2>
-              <p className="text-xs text-emerald-400">
+            <div className="min-w-0">
+              <h2 className="text-base font-bold text-slate-100">多份 DWG 批次匯入</h2>
+              <p className="text-[11px] text-emerald-400 truncate">
                 🟢{' '}
                 {engineChannel === 'remote'
                   ? '已透過遠端 HTTPS 通道連線家裡電腦 ODA 引擎'
@@ -188,13 +292,50 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
           </button>
         </div>
 
-        {/* Form Body */}
-        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto flex-1">
-          {/* Zone 1: Schedule / Detail Drawing */}
+        <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-4 overflow-y-auto flex-1">
+          {/* Mode Switch */}
+          <div className="space-y-1.5">
+            <div role="group" aria-label="匯入模式" className="grid grid-cols-2 gap-1.5 rounded-2xl bg-slate-950 border border-slate-800 p-1">
+              <button
+                type="button"
+                disabled={parsing}
+                onClick={() => setMode('new')}
+                aria-pressed={mode === 'new'}
+                className={`py-2 px-2 rounded-xl text-xs font-extrabold transition ${
+                  mode === 'new' ? 'bg-sky-500 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                建立新案場
+              </button>
+              <button
+                type="button"
+                disabled={parsing || appendDisabled}
+                onClick={() => setMode('append')}
+                aria-pressed={mode === 'append'}
+                title={appendDisabled ? '目前尚未開啟案場，無法追加' : undefined}
+                className={`py-2 px-2 rounded-xl text-xs font-extrabold transition disabled:opacity-40 disabled:cursor-not-allowed ${
+                  mode === 'append' ? 'bg-emerald-400 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                ➕ 追加至目前案場
+              </button>
+            </div>
+            {mode === 'append' ? (
+              <p className="text-[11px] text-emerald-300 px-1 truncate">
+                追加目標：<strong>{activeProjectName}</strong>（所有平面圖將併入「非標準層」）
+              </p>
+            ) : appendDisabled ? (
+              <p className="text-[11px] text-slate-500 px-1">
+                ※ 尚未開啟雲端／匯入案場，「追加至目前案場」暫不可用
+              </p>
+            ) : null}
+          </div>
+
+          {/* Shared schedule drawing (optional, preserved) */}
           <div className="space-y-1.5">
             <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
               <FileCode2 className="w-3.5 h-3.5 text-amber-400" />
-              ① 門窗詳圖 / 門窗表（.dwg / .dxf，選填建議提供）
+              共用門窗詳圖 / 門窗表（選填，每份解析皆會附帶）
             </label>
             <input
               ref={scheduleInputRef}
@@ -207,167 +348,238 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
               }}
             />
             <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragZone('schedule');
-              }}
-              onDragLeave={() => setDragZone('none')}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragZone('none');
-                handleScheduleSelect(e.dataTransfer.files);
-              }}
               onClick={() => !parsing && scheduleInputRef.current?.click()}
-              className={`rounded-2xl border-2 border-dashed p-4 transition cursor-pointer ${
-                dragZone === 'schedule'
-                  ? 'border-amber-400 bg-amber-500/10'
-                  : scheduleFile
-                    ? 'border-emerald-500/50 bg-emerald-950/20'
-                    : 'border-slate-700 bg-slate-950/70 hover:border-slate-500'
+              className={`rounded-xl border border-dashed px-3 py-2.5 cursor-pointer transition ${
+                scheduleFile
+                  ? 'border-emerald-500/50 bg-emerald-950/20'
+                  : 'border-slate-700 bg-slate-950/70 hover:border-slate-500'
               }`}
             >
               {scheduleFile ? (
                 <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-emerald-300 truncate">
-                      📄 {scheduleFile.name}
-                    </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">
-                      {formatBytes(scheduleFile.size)} · 點擊可更換檔案
-                    </div>
-                  </div>
+                  <span className="text-xs font-bold text-emerald-300 truncate min-w-0">
+                    📄 {scheduleFile.name}{' '}
+                    <span className="text-slate-500 font-normal">({formatBytes(scheduleFile.size)})</span>
+                  </span>
                   <button
                     type="button"
+                    disabled={parsing}
                     onClick={(ev) => {
                       ev.stopPropagation();
                       setScheduleFile(null);
                     }}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10"
-                    title="移除門窗詳圖"
+                    className="p-1 rounded-lg text-slate-400 hover:text-rose-400 shrink-0"
+                    aria-label="移除門窗詳圖"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
               ) : (
-                <div className="text-center py-1 space-y-1">
-                  <FolderOpen className="w-6 h-6 text-slate-500 mx-auto" />
-                  <div className="text-xs font-semibold text-slate-300">
-                    點選或拖曳門窗詳圖（.dwg / .dxf）
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    自動建立鋁門窗細項白名單尺寸並過濾非門窗雜訊
-                  </div>
+                <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                  <FolderOpen className="w-4 h-4 text-slate-500 shrink-0" />
+                  點選加入門窗詳圖（未提供時由平面圖自動辨識）
                 </div>
               )}
             </div>
           </div>
 
-          {/* Zone 2: Floor Plans (Multi-select) */}
+          {/* DWG Queue */}
           <div className="space-y-1.5">
-            <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-sky-400" />
-              ② 建築平面配置圖（支援多選 .dwg / .dxf）
+            <label className="text-xs font-bold text-slate-200 flex items-center justify-between gap-1.5">
+              <span className="flex items-center gap-1.5">
+                <Layers className="w-3.5 h-3.5 text-sky-400" />
+                DWG 待匯入佇列（{queue.length} 份）
+              </span>
+              {queue.length > 0 && !parsing && (
+                <button
+                  type="button"
+                  onClick={() => setQueue([])}
+                  className="text-[11px] text-rose-400 hover:underline font-semibold"
+                >
+                  清空全部
+                </button>
+              )}
             </label>
             <input
-              ref={planInputRef}
+              ref={queueInputRef}
               type="file"
               accept=".dwg,.dxf"
               multiple
               className="hidden"
               onChange={(e) => {
-                handlePlanSelect(e.target.files);
+                addToQueue(e.target.files);
                 e.target.value = '';
               }}
             />
+
             <div
               onDragOver={(e) => {
                 e.preventDefault();
-                setDragZone('plan');
+                setDragOver(true);
               }}
-              onDragLeave={() => setDragZone('none')}
+              onDragLeave={() => setDragOver(false)}
               onDrop={(e) => {
                 e.preventDefault();
-                setDragZone('none');
-                handlePlanSelect(e.dataTransfer.files);
+                setDragOver(false);
+                if (!parsing) addToQueue(e.dataTransfer.files);
               }}
-              onClick={() => !parsing && planInputRef.current?.click()}
-              className={`rounded-2xl border-2 border-dashed p-4 transition cursor-pointer ${
-                dragZone === 'plan'
-                  ? 'border-sky-400 bg-sky-500/10'
-                  : planFiles.length > 0
-                    ? 'border-sky-500/50 bg-sky-950/20'
-                    : 'border-slate-700 bg-slate-950/70 hover:border-slate-500'
+              className={`rounded-2xl border-2 border-dashed p-2.5 space-y-2 transition ${
+                dragOver ? 'border-sky-400 bg-sky-500/10' : 'border-slate-700 bg-slate-950/60'
               }`}
             >
-              {planFiles.length > 0 ? (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between text-[11px] text-sky-300 font-semibold">
-                    <span>已選擇 {planFiles.length} 份平面圖（點擊空白處可繼續加選）</span>
-                    <button
-                      type="button"
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        setPlanFiles([]);
-                      }}
-                      className="text-rose-400 hover:underline"
-                    >
-                      清空全部
-                    </button>
-                  </div>
-                  <div className="space-y-1.5 max-h-32 overflow-y-auto">
-                    {planFiles.map((f, idx) => (
-                      <div
-                        key={`${f.name}_${f.size}`}
-                        onClick={(ev) => ev.stopPropagation()}
-                        className="flex items-center justify-between gap-2 rounded-xl bg-slate-900/90 border border-slate-800 px-3 py-1.5 text-xs"
-                      >
-                        <span className="truncate text-slate-200 font-medium">
-                          {idx + 1}. {f.name}{' '}
-                          <span className="text-slate-500 text-[10px]">
-                            ({formatBytes(f.size)})
-                          </span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPlanFiles((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          className="p-1 text-slate-400 hover:text-rose-400"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <div className="text-center py-2 space-y-1">
+              {queue.length === 0 && (
+                <div className="text-center py-3 space-y-1">
                   <Upload className="w-6 h-6 text-sky-400/80 mx-auto" />
                   <div className="text-xs font-semibold text-slate-300">
-                    點選或拖曳一份或多份平面配置圖
+                    可一次選取多份 .dwg（或拖曳至此）
                   </div>
                   <div className="text-[11px] text-slate-500">
-                    自動辨識標準層、非標準層、牆體細線、門窗標點與浴廁空間
+                    將逐份依序解析，單檔失敗不影響其他檔案
                   </div>
                 </div>
               )}
+
+              {queue.map((q, idx) => {
+                const role = roleLabel(idx);
+                return (
+                  <div
+                    key={q.key}
+                    className={`rounded-xl border px-2.5 py-2 space-y-1.5 ${
+                      q.status === 'failed'
+                        ? 'bg-rose-950/30 border-rose-500/45'
+                        : q.status === 'done'
+                          ? 'bg-emerald-950/25 border-emerald-500/40'
+                          : q.status === 'parsing'
+                            ? 'bg-sky-950/40 border-sky-400/60'
+                            : 'bg-slate-900/90 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-extrabold leading-none ${
+                          role.isMain
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/40'
+                        }`}
+                      >
+                        {role.isMain && <Crown className="inline w-2.5 h-2.5 mr-0.5 -mt-0.5" />}
+                        {role.text}
+                      </span>
+                      <span className="flex-1 min-w-0 text-xs text-slate-100 font-medium truncate" title={q.file.name}>
+                        {q.file.name}
+                      </span>
+                      <span className="shrink-0 text-[10px] text-slate-500 font-mono">
+                        {formatBytes(q.file.size)}
+                      </span>
+                      <span className="shrink-0 text-[10px] font-bold">
+                        {q.status === 'waiting' && <span className="text-slate-400">等待中</span>}
+                        {q.status === 'parsing' && (
+                          <span className="text-sky-300 inline-flex items-center gap-0.5">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            解析中
+                          </span>
+                        )}
+                        {q.status === 'done' && (
+                          <span className="text-emerald-300 inline-flex items-center gap-0.5">
+                            <CheckCircle2 className="w-3 h-3" />
+                            完成
+                          </span>
+                        )}
+                        {q.status === 'failed' && (
+                          <span className="text-rose-300 inline-flex items-center gap-0.5">
+                            <XCircle className="w-3 h-3" />
+                            失敗
+                          </span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={parsing}
+                        onClick={() => setQueue((prev) => prev.filter((x) => x.key !== q.key))}
+                        className="shrink-0 p-1 rounded-lg text-slate-400 hover:text-rose-400 disabled:opacity-30"
+                        aria-label={`移除 ${q.file.name}`}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {!role.isMain && (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          disabled={parsing}
+                          value={q.label}
+                          onChange={(e) => updateItem(q.key, { label: e.target.value })}
+                          placeholder="區段標籤／後綴（選填，如 17-26F、1F公設）"
+                          className="flex-1 min-w-0 rounded-lg bg-slate-950 border border-slate-700 px-2 py-1 text-[11px] text-white placeholder:text-slate-600 focus:border-emerald-400 focus:outline-none"
+                        />
+                        {mode === 'new' && (
+                          <button
+                            type="button"
+                            disabled={parsing}
+                            onClick={() => setAsMain(q.key)}
+                            className="shrink-0 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-[10px] font-bold disabled:opacity-40"
+                          >
+                            設為主檔
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {q.error && (
+                      <div className="text-[10.5px] text-rose-300 break-words">⚠️ {q.error}</div>
+                    )}
+                  </div>
+                );
+              })}
+
+              <button
+                type="button"
+                disabled={parsing}
+                onClick={() => queueInputRef.current?.click()}
+                className="w-full py-2.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/60 text-sky-100 text-xs font-extrabold flex items-center justify-center gap-1.5 disabled:opacity-40 transition"
+              >
+                <Plus className="w-4 h-4" />
+                {queue.length === 0 ? '選擇 DWG 檔案（可多選）' : '➕ 增加其餘 DWG'}
+              </button>
             </div>
+            {notice && <p className="text-[11px] text-amber-300 px-1">{notice}</p>}
           </div>
 
-          {/* Project Name & Drawing Unit */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="text-xs font-semibold text-slate-300">案場名稱（選填）</label>
+          {/* Same-name split option */}
+          {showSplitOption && (
+            <label className="flex items-start gap-2 rounded-xl bg-slate-950 border border-slate-800 px-3 py-2.5 cursor-pointer">
               <input
-                type="text"
+                type="checkbox"
                 disabled={parsing}
-                value={projectName}
-                onChange={(e) => setProjectName(e.target.value)}
-                placeholder="預設自動帶入圖檔名稱"
-                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:border-sky-400 focus:outline-none"
+                checked={forceSplit}
+                onChange={(e) => setForceSplit(e.target.checked)}
+                className="mt-0.5 rounded border-slate-600 bg-slate-900 text-sky-500 shrink-0"
               />
-            </div>
+              <span className="text-xs text-slate-200 leading-snug">
+                <strong>同名編號強制獨立拆分（避免不同圖檔共用尺寸）</strong>
+                <span className="block text-[10.5px] text-slate-500 mt-0.5">
+                  未勾選時：同名且寬高一致（誤差 ≤ 0.005m）沿用原編號；尺寸不同仍會自動加後綴拆分
+                </span>
+              </span>
+            </label>
+          )}
 
+          {/* Project Name & Unit */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {mode === 'new' && (
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-slate-300">案場名稱（選填）</label>
+                <input
+                  type="text"
+                  disabled={parsing}
+                  value={projectName}
+                  onChange={(e) => setProjectName(e.target.value)}
+                  placeholder="預設帶入主檔檔名"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:border-sky-400 focus:outline-none"
+                />
+              </div>
+            )}
             <div className="space-y-1">
               <label className="text-xs font-semibold text-slate-300">圖面單位</label>
               <div className="grid grid-cols-2 gap-1.5">
@@ -399,36 +611,37 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
             </div>
           </div>
 
-          {/* Builder Quote Template Selection */}
-          <div className="space-y-1.5 rounded-2xl bg-violet-500/10 border border-violet-500/35 p-3">
-            <label className="text-xs font-bold text-violet-200 flex items-center gap-1.5">
-              <FileSpreadsheet className="w-3.5 h-3.5 text-violet-400" />
-              ③ 套用建商報價單（轉檔完成自動建立報價與設備項目）
-            </label>
-            <select
-              aria-label="匯入 DWG 套用建商報價單"
-              disabled={parsing}
-              value={selectedTemplateId}
-              onChange={(e) => setSelectedTemplateId(e.target.value)}
-              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-bold text-white focus:border-violet-400 focus:outline-none"
-            >
-              <option value="">（使用電腦引擎預設報價結構）</option>
-              {quoteTemplates.map((tpl) => (
-                <option key={tpl.id} value={tpl.id}>
-                  {tpl.name}（{tpl.items.length} 項）
-                </option>
-              ))}
-            </select>
-          </div>
+          {/* Builder Quote Template Selection (preserved; applies to 新案場) */}
+          {mode === 'new' && (
+            <div className="space-y-1.5 rounded-2xl bg-violet-500/10 border border-violet-500/35 p-3">
+              <label className="text-xs font-bold text-violet-200 flex items-center gap-1.5">
+                <FileSpreadsheet className="w-3.5 h-3.5 text-violet-400" />
+                套用建商報價單（轉檔完成自動建立報價與設備項目）
+              </label>
+              <select
+                aria-label="匯入 DWG 套用建商報價單"
+                disabled={parsing}
+                value={selectedTemplateId}
+                onChange={(e) => setSelectedTemplateId(e.target.value)}
+                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-bold text-white focus:border-violet-400 focus:outline-none"
+              >
+                <option value="">（使用電腦引擎預設報價結構）</option>
+                {quoteTemplates.map((tpl) => (
+                  <option key={tpl.id} value={tpl.id}>
+                    {tpl.name}（{tpl.items.length} 項）
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
-          {/* Parsing Progress Banner */}
           {parsing && (
-            <div className="rounded-xl bg-sky-500/15 border border-sky-500/40 p-3.5 flex items-center gap-3">
+            <div className="rounded-xl bg-sky-500/15 border border-sky-500/40 p-3 flex items-center gap-3">
               <Loader2 className="w-5 h-5 text-sky-400 animate-spin shrink-0" />
-              <div className="text-xs text-sky-100 leading-relaxed">
-                <div className="font-bold">正在直傳電腦 ODA 引擎轉檔並解析圖面...</div>
+              <div className="text-xs text-sky-100 leading-relaxed min-w-0">
+                <div className="font-bold break-words">{progressText || '正在解析...'}</div>
                 <div className="text-[11px] text-sky-200/80 mt-0.5">
-                  大張 DWG 圖面約需 5～25 秒，完成後將自動載入工作台。
+                  逐份依序送交電腦 ODA 引擎，每份約 5～25 秒
                 </div>
               </div>
             </div>
@@ -440,7 +653,6 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
             </div>
           )}
 
-          {/* Submit Action */}
           <div className="pt-2 border-t border-slate-800 flex items-center justify-end gap-2">
             <button
               type="button"
@@ -452,18 +664,18 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={parsing || (!scheduleFile && planFiles.length === 0)}
+              disabled={parsing || queue.length === 0 || (mode === 'append' && appendDisabled)}
               className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-400 hover:from-sky-400 hover:to-cyan-300 disabled:opacity-40 text-slate-950 font-extrabold text-xs flex items-center gap-1.5 shadow-lg shadow-sky-950/50 transition"
             >
               {parsing ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  解析轉檔中...
+                  解析中...
                 </>
               ) : (
                 <>
                   <Sparkles className="w-4 h-4" />
-                  開始解析並載入工作台
+                  開始匯入（共 {queue.length} 份）
                 </>
               )}
             </button>

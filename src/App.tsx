@@ -19,7 +19,8 @@ import {
   X,
 } from 'lucide-react';
 import { BillingTab, type AllocationRuleUpdateParams } from './components/BillingTab';
-import { DwgImportModal } from './components/DwgImportModal';
+import { DwgImportModal, type DwgBatchImportResult } from './components/DwgImportModal';
+import { mergeParsedDwgIntoProject } from './utils/dwgMerge';
 import { EquipmentTab } from './components/EquipmentTab';
 import { FloorPlanTab } from './components/FloorPlanTab';
 import { FloorsTab } from './components/FloorsTab';
@@ -638,47 +639,124 @@ export function App() {
     setOfflineTipOpen(true);
   };
 
-  const handleDwgParsedSuccess = (
+  const buildWorkspaceFromParsedPayload = (
     payload: Record<string, unknown>,
     fallbackName: string,
     selectedQuoteTemplateId?: string | null
-  ) => {
-    try {
-      let ws = adaptCloudPayloadToWorkspace(payload, fallbackName);
-      let appliedTplName = '';
-      if (selectedQuoteTemplateId) {
-        const tpl = quoteTemplates.find((t) => t.id === selectedQuoteTemplateId);
-        if (tpl) {
-          ws = applyDefaultAllocationsToWorkspace(
-            {
-              ...ws,
-              active_quote_template_id: tpl.id,
-              billing_items: buildBillingItemsFromQuoteTemplate(tpl, ws.billing_items),
-            },
-            { overwriteExisting: true }
-          );
-          appliedTplName = tpl.name;
-        }
-      } else {
-        ws = applyDefaultAllocationsToWorkspace(ws, { overwriteExisting: false });
+  ): { ws: WorkspaceState; appliedTplName: string } => {
+    let ws = adaptCloudPayloadToWorkspace(payload, fallbackName);
+    let appliedTplName = '';
+    if (selectedQuoteTemplateId) {
+      const tpl = quoteTemplates.find((t) => t.id === selectedQuoteTemplateId);
+      if (tpl) {
+        ws = applyDefaultAllocationsToWorkspace(
+          {
+            ...ws,
+            active_quote_template_id: tpl.id,
+            billing_items: buildBillingItemsFromQuoteTemplate(tpl, ws.billing_items),
+          },
+          { overwriteExisting: true }
+        );
+        appliedTplName = tpl.name;
       }
-      setWorkspace(ws);
-      setLastSyncedUpdatedAt('');
-      setIsDemoMode(false);
-      setHasUnsavedChanges(true);
-      setActiveTab('map');
-      showToast(
-        'success',
-        appliedTplName
-          ? `✅ 已解析「${ws.project_name}」並套用「${appliedTplName}」！微調後請按「💾 儲存至雲端」`
-          : `✅ 已解析並載入「${ws.project_name}」！微調分戶後請按「💾 儲存至雲端」同步試算表`
-      );
-    } catch (err) {
-      showToast(
-        'error',
-        err instanceof Error ? err.message : '載入解析結果失敗'
-      );
+    } else {
+      ws = applyDefaultAllocationsToWorkspace(ws, { overwriteExisting: false });
     }
+    return { ws, appliedTplName };
+  };
+
+  // Unified multi-DWG batch import: 建立新案場（1～N 份）或 ➕ 追加至目前案場（1～N 份）
+  const handleDwgBatchImported = (result: DwgBatchImportResult): boolean => {
+    const okItems = result.items.filter((it) => it.payload);
+    const failedItems = result.items.filter((it) => !it.payload);
+    if (okItems.length === 0) return false;
+
+    try {
+      let baseWs: WorkspaceState;
+      let appliedTplName = '';
+      let mainFallbackNote = '';
+      let appendQueue = okItems;
+      let totalFloors = 0;
+
+      if (result.mode === 'new') {
+        const mainItem = okItems.find((it) => it.role === 'main') || okItems[0];
+        if (mainItem.role !== 'main') {
+          mainFallbackNote = `（主檔失敗，改以「${mainItem.fileName}」為主檔）`;
+        }
+        const built = buildWorkspaceFromParsedPayload(
+          mainItem.payload as Record<string, unknown>,
+          result.projectName,
+          result.selectedQuoteTemplateId
+        );
+        baseWs = built.ws;
+        appliedTplName = built.appliedTplName;
+        totalFloors += 1 + baseWs.non_standard_floors.length;
+        appendQueue = okItems.filter((it) => it !== mainItem);
+      } else {
+        baseWs = workspace;
+      }
+
+      let addedCodes = 0;
+      let splitCodes = 0;
+      let appendIdx = 0;
+      for (const item of appendQueue) {
+        appendIdx += 1;
+        const incoming = adaptCloudPayloadToWorkspace(
+          item.payload as Record<string, unknown>,
+          item.fileName.replace(/\.(dwg|dxf)$/i, '')
+        );
+        const merged = mergeParsedDwgIntoProject(baseWs, incoming, {
+          sectionLabel: item.sectionLabel,
+          appendIndex: appendIdx,
+          forceSplit: result.forceSplit,
+        });
+        baseWs = merged.workspace;
+        totalFloors += merged.addedFloorCount;
+        addedCodes += merged.addedCodes.length;
+        splitCodes += merged.splitCodes.length;
+      }
+
+      // Fill quote allocations for newly added / split codes without touching existing ones
+      const finalWs = applyDefaultAllocationsToWorkspace(baseWs, { overwriteExisting: false });
+
+      if (result.mode === 'new') {
+        setWorkspace(syncCustomCategoriesAndBilling(finalWs));
+        setLastSyncedUpdatedAt('');
+        setIsDemoMode(false);
+        setHasUnsavedChanges(true);
+        setActiveTab('map');
+      } else {
+        mutateWorkspace(() => finalWs);
+        setActiveTab('floors');
+      }
+
+      const failNote =
+        failedItems.length > 0
+          ? `；⚠️ ${failedItems.length} 份失敗：${failedItems
+              .map((f) => `${f.fileName}（${f.error || '未知錯誤'}）`)
+              .join('、')}，可再用「追加至目前案場」補匯`
+          : '';
+      const tplNote = appliedTplName ? `，套用「${appliedTplName}」` : '';
+      showToast(
+        failedItems.length > 0 ? 'info' : 'success',
+        `✓ 已匯入 ${okItems.length} 份 DWG（共 ${totalFloors} 張平面圖），新增 ${addedCodes} 組門窗、自動拆分 ${splitCodes} 組同名編號${tplNote}${mainFallbackNote}${failNote}`
+      );
+      return true;
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : '合併解析結果失敗');
+      return false;
+    }
+  };
+
+  const handleDeleteNonStandardFloor = (floorId: string) => {
+    const target = workspace.non_standard_floors.find((fl) => fl.id === floorId);
+    if (!target) return;
+    mutateWorkspace((prev) => ({
+      ...prev,
+      non_standard_floors: prev.non_standard_floors.filter((fl) => fl.id !== floorId),
+    }));
+    if (inspectFloorId === floorId) setInspectFloorId(null);
+    showToast('success', `🗑️ 已移除平面圖「${target.name}」並重算全案數量`);
   };
 
   // On-Demand Project Switching: Instant IndexedDB cache hit if version matches, otherwise single `?action=get&id=`
@@ -1860,6 +1938,7 @@ export function App() {
               setInspectFloorId(id);
             }}
             onSetAsStandardFloor={handleSetAsStandardFloor}
+            onDeleteFloor={handleDeleteNonStandardFloor}
           />
         )}
 
@@ -1967,8 +2046,10 @@ export function App() {
         apiSecret={gasConfig.secret}
         quoteTemplates={quoteTemplates}
         defaultQuoteTemplateId={workspace.active_quote_template_id ?? null}
+        activeProjectName={isDemoMode ? null : workspace.project_name}
+        canAppend={!isDemoMode && Boolean(workspace.project_name)}
         onClose={() => setDwgImportOpen(false)}
-        onParsedSuccess={handleDwgParsedSuccess}
+        onBatchImported={handleDwgBatchImported}
       />
 
       {/* Builder Quote Template Library Manager & PDF Import Modal */}

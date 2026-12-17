@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -7,6 +7,8 @@ import {
   Minus,
   Plus,
   Star,
+  Trash2,
+  X,
 } from 'lucide-react';
 import type { FloorPlanData, ScheduleEntry } from '../types/project';
 import { computeFloorBathStats, getEffectiveMarkerSchedule, roundTo } from '../utils/calcEngine';
@@ -20,6 +22,7 @@ interface FloorsTabProps {
   onChangeMultiplier: (floorId: string, multiplier: number) => void;
   onInspectFloor: (floorId: string) => void;
   onSetAsStandardFloor: (floorId: string) => void;
+  onDeleteFloor?: (floorId: string) => void;
 }
 
 export const FloorsTab: React.FC<FloorsTabProps> = ({
@@ -31,7 +34,9 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
   onChangeMultiplier,
   onInspectFloor,
   onSetAsStandardFloor,
+  onDeleteFloor,
 }) => {
+  const [confirmDeleteFloor, setConfirmDeleteFloor] = useState<FloorPlanData | null>(null);
   const activeCount = floors.filter((f) => f.enabled).length;
   const totalLayers = floors.reduce((sum, f) => sum + (f.enabled ? f.multiplier : 0), 0);
 
@@ -214,12 +219,97 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                     <MapIcon className="w-3 h-3 shrink-0" />
                     2D 圖與微調
                   </button>
+
+                  {onDeleteFloor && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteFloor(floor)}
+                      aria-label={`移除 ${floor.name}`}
+                      title="移除此張非標準層平面圖"
+                      className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 border border-slate-700/80 hover:border-rose-500/50 transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
           );
         })}
       </div>
+
+      {/* Secondary Confirmation Modal for Deleting a Non-Standard Floor */}
+      {confirmDeleteFloor && onDeleteFloor && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => setConfirmDeleteFloor(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="移除非標準層確認"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-rose-500/60 shadow-2xl overflow-hidden safe-bottom"
+          >
+            <div className="p-4 sm:p-5 border-b border-slate-800 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <div className="p-2 rounded-xl bg-rose-500/20 text-rose-300 shrink-0">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-extrabold text-white">
+                    確認移除非標準層平面圖？
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    移除後將立即重算全案門窗數量、米數與未稅總計
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteFloor(null)}
+                aria-label="關閉視窗"
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-2">
+              <div className="rounded-xl bg-rose-950/35 border border-rose-500/40 p-3.5 text-xs text-rose-100 leading-relaxed">
+                即將移除「<strong className="text-white">{confirmDeleteFloor.name}</strong>」
+                （乘數 <span className="font-mono font-bold text-amber-300">×{confirmDeleteFloor.multiplier}</span>，含{' '}
+                <span className="font-mono font-bold text-amber-300">
+                  {confirmDeleteFloor.markers.filter((m) => !m.ignored).length}
+                </span>{' '}
+                樘門窗標點）。若為誤匯入可安全刪除，需找回時請重新追加 DWG。
+              </div>
+            </div>
+
+            <div className="p-4 border-t border-slate-800 bg-slate-950/90 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteFloor(null)}
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 transition"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = confirmDeleteFloor.id;
+                  setConfirmDeleteFloor(null);
+                  onDeleteFloor(targetId);
+                }}
+                className="px-4 py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-extrabold text-xs inline-flex items-center gap-1.5 shadow transition"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                確認移除此層
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
