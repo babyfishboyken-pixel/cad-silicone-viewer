@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -22,6 +22,7 @@ import type {
 } from '../types/project';
 import { getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
 import { findScheduleEntry, normalizeCode } from '../utils/codeUtils';
+import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPress';
 import {
   ADD_CUSTOM_CATEGORY_SENTINEL,
   DEFAULT_CATEGORY_BADGE_COLORS,
@@ -103,6 +104,54 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   const [newH, setNewH] = useState('2.1');
   const [newCat, setNewCat] = useState<DoorCategory>('落地窗、房間窗');
   const [newInt, setNewInt] = useState(true);
+
+  // Inline long-press / double-click dimension editor state
+  const [editingDim, setEditingDim] = useState<{
+    code: string;
+    field: 'width' | 'height';
+  } | null>(null);
+  const [dimDraft, setDimDraft] = useState('');
+  const dimInputRef = useRef<HTMLInputElement | null>(null);
+  const dimEditCancelledRef = useRef(false);
+
+  const startDimEdit = useCallback(
+    (target: { code: string; field: 'width' | 'height'; value: number }) => {
+      clearBrowserSelection();
+      dimEditCancelledRef.current = false;
+      setEditingDim({ code: target.code, field: target.field });
+      setDimDraft(target.value.toFixed(2));
+    },
+    []
+  );
+
+  const commitDimEdit = useCallback(() => {
+    if (!editingDim) return;
+    const parsed = parseFloat(dimDraft.trim());
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      onUpdateEntry(editingDim.code, {
+        [editingDim.field]: roundTo(parsed, 2),
+      });
+    }
+    setEditingDim(null);
+  }, [editingDim, dimDraft, onUpdateEntry]);
+
+  useEffect(() => {
+    if (editingDim && dimInputRef.current) {
+      dimInputRef.current.focus();
+      dimInputRef.current.select();
+    }
+  }, [editingDim]);
+
+  const { pressingKey: pressingDimKey, bindLongPress: bindDimLongPress } = useLongPressManager<{
+    code: string;
+    field: 'width' | 'height';
+    value: number;
+  }>(
+    (target) => {
+      startDimEdit(target);
+    },
+    { durationMs: 450, moveTolerancePx: 8, enabled: editingDim === null }
+  );
 
   // Aggregate usage metrics & per-marker occurrences (total / ignored / active) across all enabled floors
   const { usageByCode, occurrencesByCode } = useMemo(() => {
@@ -466,12 +515,13 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-xs min-w-[500px] sm:min-w-0">
+            <table className="w-full border-collapse text-xs min-w-[540px] sm:min-w-0">
               <thead>
                 <tr className="bg-slate-900/95 border-b border-slate-800 text-[11px] font-semibold text-slate-400">
                   <th className="sticky left-0 z-10 bg-slate-900 px-3 py-2.5 text-left whitespace-nowrap border-r border-slate-800/70">
-                    編號 / 尺寸
+                    編號
                   </th>
+                  <th className="px-2.5 py-2.5 text-left whitespace-nowrap">寬 × 高 (m)</th>
                   <th className="px-2.5 py-2.5 text-left whitespace-nowrap">工項分類</th>
                   <th className="px-2.5 py-2.5 text-left whitespace-nowrap">全案 / 忽略 / 實際</th>
                   <th className="px-3 py-2.5 text-right whitespace-nowrap">總米數 / 才數</th>
@@ -507,33 +557,133 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                             : 'hover:bg-slate-900/70'
                         }`}
                       >
-                        {/* 編號 / 尺寸 (sticky left) */}
+                        {/* 編號 (sticky left) */}
                         <td
-                          className={`sticky left-0 z-10 px-3 py-2.5 border-r border-slate-800/70 ${
+                          className={`sticky left-0 z-10 px-3 py-2.5 border-r border-slate-800/70 whitespace-nowrap ${
                             isOpen ? 'bg-slate-900' : 'bg-slate-950/95'
                           }`}
                         >
-                          <div className="flex items-start gap-1.5 min-w-[112px] max-w-[155px] sm:max-w-[200px]">
-                            <span className="mt-0.5 text-slate-400 shrink-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-slate-400 shrink-0">
                               {isOpen ? (
                                 <ChevronDown className="w-3.5 h-3.5 text-sky-400" />
                               ) : (
                                 <ChevronRight className="w-3.5 h-3.5" />
                               )}
                             </span>
-                            <div className="min-w-0">
-                              <div className="font-mono text-sm font-extrabold text-white leading-tight">
-                                {entry.code}
-                              </div>
-                              <div className="text-[10px] text-slate-400 font-mono whitespace-nowrap mt-0.5">
-                                {entry.width.toFixed(2)}×{entry.height.toFixed(2)}m
-                                {entry.label ? (
-                                  <span className="font-sans text-slate-500 ml-1 truncate inline-block align-bottom max-w-[78px] sm:max-w-[115px]">
-                                    {entry.label}
-                                  </span>
-                                ) : null}
-                              </div>
-                            </div>
+                            <span className="font-mono text-sm font-extrabold text-white leading-tight">
+                              {entry.code}
+                            </span>
+                          </div>
+                        </td>
+
+                        {/* 寬 × 高 (m) 獨立雙格 (長按 >=450ms / 雙擊編輯) */}
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            {(['width', 'height'] as const).map((field, idx) => {
+                              const cellKey = `${entry.code}::${field}`;
+                              const val = field === 'width' ? entry.width : entry.height;
+                              const isEditing =
+                                editingDim?.code === entry.code && editingDim?.field === field;
+                              const isPressing = pressingDimKey === cellKey;
+                              const lpHandlers = bindDimLongPress(cellKey, {
+                                code: entry.code,
+                                field,
+                                value: val,
+                              });
+
+                              return (
+                                <React.Fragment key={field}>
+                                  {idx === 1 && (
+                                    <span
+                                      className="text-slate-500 text-[11px] font-mono select-none px-0.5"
+                                      style={{
+                                        WebkitUserSelect: 'none',
+                                        WebkitTouchCallout: 'none',
+                                        userSelect: 'none',
+                                      }}
+                                    >
+                                      ×
+                                    </span>
+                                  )}
+                                  {isEditing ? (
+                                    <input
+                                      ref={dimInputRef}
+                                      type="text"
+                                      inputMode="decimal"
+                                      value={dimDraft}
+                                      aria-label={`${entry.code} ${field === 'width' ? '寬度' : '高度'}`}
+                                      onChange={(e) => setDimDraft(e.target.value)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onPointerDown={(e) => e.stopPropagation()}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          commitDimEdit();
+                                        } else if (e.key === 'Escape') {
+                                          e.preventDefault();
+                                          dimEditCancelledRef.current = true;
+                                          setEditingDim(null);
+                                        }
+                                      }}
+                                      onBlur={() => {
+                                        if (!dimEditCancelledRef.current) {
+                                          commitDimEdit();
+                                        }
+                                        dimEditCancelledRef.current = false;
+                                      }}
+                                      className="w-[56px] sm:w-[62px] h-7 px-1.5 text-center rounded-lg bg-slate-950 border border-sky-400 ring-2 ring-sky-400/30 font-mono text-xs font-bold text-white tabular-nums focus:outline-none"
+                                    />
+                                  ) : (
+                                    <span
+                                      role="button"
+                                      tabIndex={0}
+                                      title={`長按或雙擊編輯${field === 'width' ? '寬度' : '高度'}`}
+                                      aria-label={`${entry.code} ${field === 'width' ? '寬度' : '高度'} ${val.toFixed(2)} 公尺`}
+                                      style={{
+                                        WebkitUserSelect: 'none',
+                                        WebkitTouchCallout: 'none',
+                                        userSelect: 'none',
+                                      }}
+                                      onPointerDown={(e) => {
+                                        e.stopPropagation();
+                                        lpHandlers.onPointerDown(e);
+                                      }}
+                                      onPointerMove={lpHandlers.onPointerMove}
+                                      onPointerUp={(e) => {
+                                        e.stopPropagation();
+                                        lpHandlers.onPointerUp(e);
+                                      }}
+                                      onPointerCancel={lpHandlers.onPointerCancel}
+                                      onPointerLeave={lpHandlers.onPointerLeave}
+                                      onTouchStart={(e) => {
+                                        e.stopPropagation();
+                                        lpHandlers.onTouchStart(e);
+                                      }}
+                                      onContextMenu={(e) => {
+                                        e.stopPropagation();
+                                        lpHandlers.onContextMenu(e);
+                                      }}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        lpHandlers.onClick(e);
+                                      }}
+                                      onDoubleClick={(e) => {
+                                        e.stopPropagation();
+                                        lpHandlers.onDoubleClick(e);
+                                      }}
+                                      className={`inline-flex items-center justify-center w-[56px] sm:w-[62px] h-7 px-1.5 rounded-lg border font-mono text-xs font-bold tabular-nums select-none transition ${
+                                        isPressing
+                                          ? 'bg-sky-500/20 border-sky-400 text-sky-200 ring-2 ring-sky-400/35'
+                                          : 'bg-slate-900/90 border-slate-700/80 text-slate-100 hover:border-slate-500'
+                                      }`}
+                                    >
+                                      {val.toFixed(2)}
+                                    </span>
+                                  )}
+                                </React.Fragment>
+                              );
+                            })}
                           </div>
                         </td>
 
@@ -618,8 +768,24 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                       {/* Inline Expanded Editor Row */}
                       {isOpen && (
                         <tr className="bg-slate-900/95">
-                          <td colSpan={4} className="p-0 border-t border-sky-500/30">
+                          <td colSpan={5} className="p-0 border-t border-sky-500/30">
                             <div className="sticky left-0 max-w-[calc(100vw-2rem)] sm:max-w-none px-3.5 py-3.5 space-y-3 bg-slate-900/95">
+                              {(entry.label || entry.note) && (
+                                <div className="rounded-lg bg-slate-950/80 border border-slate-800 px-3 py-2 text-[11px] text-slate-300 space-y-0.5">
+                                  {entry.label && (
+                                    <div>
+                                      <span className="text-slate-500">CAD 名稱：</span>
+                                      <span className="font-medium text-slate-200">{entry.label}</span>
+                                    </div>
+                                  )}
+                                  {entry.note && (
+                                    <div>
+                                      <span className="text-slate-500">CAD 備註：</span>
+                                      <span className="text-slate-300">{entry.note}</span>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                               <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
                                 <div className="space-y-1">
                                   <label className="text-[11px] font-medium text-slate-400">
