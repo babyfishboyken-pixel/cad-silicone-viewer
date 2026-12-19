@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -96,6 +96,7 @@ import {
   isScheduleEntryWetZone,
 } from '../utils/quoteAllocations';
 import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPress';
+import { renderCadBasemapToCanvas } from '../utils/cadCanvasRenderer';
 
 type ToolMode = 'browse' | 'rect' | 'polygon' | 'add_marker';
 type SpaceCategoryKey = 'bath' | 'kitchen' | 'living' | 'bedroom' | 'balcony' | 'public';
@@ -518,8 +519,83 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<Point2D>({ x: 0, y: 0 });
+  const [canvasTick, setCanvasTick] = useState(0);
+
+  const basemapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const viewportTransformRef = useRef<HTMLDivElement | null>(null);
+  const liveViewRef = useRef<{ zoom: number; pan: Point2D; dirty: boolean }>({
+    zoom: 1,
+    pan: { x: 0, y: 0 },
+    dirty: false,
+  });
+  const rafIdRef = useRef<number | null>(null);
+  const wheelSettleTimerRef = useRef<number | null>(null);
+
+  const applyLiveGpuTransform = useCallback(
+    (nextZoom: number, nextPan: Point2D) => {
+      liveViewRef.current = { zoom: nextZoom, pan: nextPan, dirty: true };
+      if (rafIdRef.current !== null) return;
+      rafIdRef.current = window.requestAnimationFrame(() => {
+        rafIdRef.current = null;
+        const box = viewportTransformRef.current;
+        const cont = canvasContainerRef.current;
+        if (!box || !cont) return;
+        const w = cont.clientWidth;
+        const h = cont.clientHeight;
+        if (w <= 0 || h <= 0) return;
+
+        const lz = liveViewRef.current.zoom;
+        const lp = liveViewRef.current.pan;
+
+        const curW0 = vbWidth / zoom;
+        const curH0 = vbHeight / zoom;
+        const scale0 = Math.min(w / curW0, h / curH0);
+        const offsetX0 = (w - curW0 * scale0) / 2;
+        const offsetY0 = (h - curH0 * scale0) / 2;
+        const curMinX0 = paddedBounds.minX + (vbWidth - curW0) / 2 - pan.x;
+        const curMinY0 = paddedBounds.minY + (vbHeight - curH0) / 2 - pan.y;
+
+        const curW1 = vbWidth / lz;
+        const curH1 = vbHeight / lz;
+        const scale1 = Math.min(w / curW1, h / curH1);
+        const offsetX1 = (w - curW1 * scale1) / 2;
+        const offsetY1 = (h - curH1 * scale1) / 2;
+        const curMinX1 = paddedBounds.minX + (vbWidth - curW1) / 2 - lp.x;
+        const curMinY1 = paddedBounds.minY + (vbHeight - curH1) / 2 - lp.y;
+
+        const s = lz / zoom;
+        const tx = offsetX1 - s * offsetX0 + (s * curMinX0 - curMinX1) * scale1;
+        const ty = offsetY1 - s * offsetY0 + (s * curMinY0 - curMinY1) * scale1;
+
+        box.style.transformOrigin = '0 0';
+        box.style.willChange = 'transform';
+        box.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
+      });
+    },
+    [zoom, pan, vbWidth, vbHeight, paddedBounds]
+  );
+
+  const commitLiveTransform = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    if (wheelSettleTimerRef.current !== null) {
+      window.clearTimeout(wheelSettleTimerRef.current);
+      wheelSettleTimerRef.current = null;
+    }
+    if (!liveViewRef.current.dirty) return;
+    liveViewRef.current.dirty = false;
+    setZoom(liveViewRef.current.zoom);
+    setPan(liveViewRef.current.pan);
+  }, []);
 
   const handleResetFitView = () => {
+    liveViewRef.current = { zoom: 1, pan: { x: 0, y: 0 }, dirty: false };
+    if (viewportTransformRef.current) {
+      viewportTransformRef.current.style.transform = '';
+      viewportTransformRef.current.style.willChange = '';
+    }
     setZoom(1);
     setPan({ x: 0, y: 0 });
   };
@@ -920,8 +996,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     resetLayoffTap();
     stampTapRef.current = null;
     setRectDraft(null);
+    commitLiveTransform();
     clearBrowserSelection();
-  }, []);
+  }, [commitLiveTransform]);
 
   // Global window pointer/touch/blur safety net: prevents ghost pointers if finger lifts outside SVG or over popover
   useEffect(() => {
@@ -944,6 +1021,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           gestureRef.current.moved = false;
           resetTapGuard();
           setRectDraft(null);
+          commitLiveTransform();
         }
       }
     };
@@ -956,6 +1034,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         gestureRef.current.moved = false;
         resetTapGuard();
         setRectDraft(null);
+        commitLiveTransform();
       }
     };
 
@@ -976,7 +1055,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       window.removeEventListener('touchcancel', onWinTouchEnd);
       window.removeEventListener('blur', onWinBlur);
     };
-  }, [resetCanvasInteractionState]);
+  }, [resetCanvasInteractionState, commitLiveTransform]);
 
   // Block native selectstart / contextmenu on 2D canvas container for Android Chrome long-press hygiene
   useEffect(() => {
@@ -1033,6 +1112,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       gestureRef.current.type = 'none';
       resetTapGuard();
       resetLayoffTap();
+      commitLiveTransform();
     }
   };
 
@@ -1065,8 +1145,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       const center = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
       gestureRef.current = {
         type: 'pinch',
-        startPan: { ...pan },
-        startZoom: zoom,
+        startPan: { ...liveViewRef.current.pan },
+        startZoom: liveViewRef.current.zoom,
         startCenter: center,
         startDist: Math.max(10, dist),
         moved: true,
@@ -1078,8 +1158,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     if (toolMode === 'browse') {
       gestureRef.current = {
         type: 'pan',
-        startPan: { ...pan },
-        startZoom: zoom,
+        startPan: { ...liveViewRef.current.pan },
+        startZoom: liveViewRef.current.zoom,
         startCenter: { x: e.clientX, y: e.clientY },
         startDist: 0,
         moved: false,
@@ -1166,8 +1246,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       const dx = (center.x - gestureRef.current.startCenter.x) / scale;
       const dy = (center.y - gestureRef.current.startCenter.y) / scale;
 
-      setZoom(nextZoom);
-      setPan({
+      applyLiveGpuTransform(nextZoom, {
         x: gestureRef.current.startPan.x + dx,
         y: gestureRef.current.startPan.y + dy,
       });
@@ -1212,12 +1291,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         }
       }
       if (gestureRef.current.moved) {
-        const curW = vbWidth / zoom;
-        const curH = vbHeight / zoom;
+        const curZoom = liveViewRef.current.zoom;
+        const curW = vbWidth / curZoom;
+        const curH = vbHeight / curZoom;
         const scale = Math.min(rect.width / curW, rect.height / curH);
         const dx = (e.clientX - gestureRef.current.startCenter.x) / scale;
         const dy = (e.clientY - gestureRef.current.startCenter.y) / scale;
-        setPan({
+        applyLiveGpuTransform(curZoom, {
           x: gestureRef.current.startPan.x + dx,
           y: gestureRef.current.startPan.y + dy,
         });
@@ -1234,6 +1314,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size === 0) {
+      commitLiveTransform();
+    }
 
     if (gestureRef.current.type === 'rect' && rectDraft) {
       const w = Math.abs(rectDraft.current.x - rectDraft.start.x);
@@ -1365,11 +1448,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.15 : 0.87;
-      setZoom((z) => Math.min(5, Math.max(0.7, roundTo(z * factor, 2))));
+      const nextZoom = Math.min(5, Math.max(0.7, roundTo(liveViewRef.current.zoom * factor, 2)));
+      applyLiveGpuTransform(nextZoom, liveViewRef.current.pan);
+      if (wheelSettleTimerRef.current !== null) {
+        window.clearTimeout(wheelSettleTimerRef.current);
+      }
+      wheelSettleTimerRef.current = window.setTimeout(() => {
+        commitLiveTransform();
+      }, 150);
     };
     svg.addEventListener('wheel', onWheel, { passive: false });
     return () => svg.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [applyLiveGpuTransform, commitLiveTransform]);
 
   // Compute current SVG viewBox
   const curW = vbWidth / zoom;
@@ -1586,6 +1676,62 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     }
     return { detailWalls: detail, structuralWalls: structural, legacyWalls: legacy };
   }, [floor.walls, rawSpanX, rawSpanY]);
+
+  // Redraw crisp high-DPI basemap canvas & clear GPU transform synchronously when settled
+  useEffect(() => {
+    const cont = canvasContainerRef.current;
+    if (!cont) return;
+    const ro = new ResizeObserver(() => setCanvasTick((t) => t + 1));
+    ro.observe(cont);
+    return () => ro.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    liveViewRef.current = { zoom, pan, dirty: false };
+    const box = viewportTransformRef.current;
+    if (box) {
+      box.style.transform = '';
+      box.style.willChange = '';
+    }
+    const canvas = basemapCanvasRef.current;
+    const cont = canvasContainerRef.current;
+    if (!canvas || !cont) return;
+    renderCadBasemapToCanvas({
+      canvas,
+      cssWidth: cont.clientWidth,
+      cssHeight: cont.clientHeight,
+      curMinX,
+      curMinY,
+      curW,
+      curH,
+      yUp,
+      paddedMinY: paddedBounds.minY,
+      paddedMaxY: paddedBounds.maxY,
+      hasCadLayers,
+      orderedVisibleCadLayers,
+      showDetailWalls: baseMapMode === 'full',
+      detailWalls,
+      structuralWalls,
+      legacyWalls,
+    });
+  }, [
+    zoom,
+    pan,
+    curMinX,
+    curMinY,
+    curW,
+    curH,
+    yUp,
+    paddedBounds.minY,
+    paddedBounds.maxY,
+    hasCadLayers,
+    orderedVisibleCadLayers,
+    baseMapMode,
+    detailWalls,
+    structuralWalls,
+    legacyWalls,
+    canvasTick,
+  ]);
 
   // Compute enlarged triangle unit code badges (supports floor.unit_markers AND legacy cloud saves via zones/marker centroids)
   const computedUnitBadges = useMemo(() => {
@@ -2594,28 +2740,33 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               fullscreen ? 'flex-1 min-h-0' : 'h-[430px] sm:h-[520px] lg:h-[600px]'
             }`}
           >
-            <svg
-              ref={svgRef}
-              viewBox={`${curMinX} ${curMinY} ${curW} ${curH}`}
-              preserveAspectRatio="xMidYMid meet"
-              onTouchStart={handleTouchStartOrMove}
-              onTouchMove={handleTouchStartOrMove}
-              onTouchEnd={handleTouchEnd}
-              onTouchCancel={handleTouchCancel}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-              onPointerCancel={handlePointerCancel}
-              onContextMenu={(e) => e.preventDefault()}
-              style={{ touchAction: 'none' }}
-              className={`no-select-touch w-full h-full ${
-                layoffMode
-                  ? 'cursor-crosshair'
-                  : toolMode === 'browse'
-                    ? 'cursor-grab active:cursor-grabbing'
-                    : 'cursor-crosshair'
-              }`}
-            >
+            <div ref={viewportTransformRef} className="relative w-full h-full">
+              <canvas
+                ref={basemapCanvasRef}
+                className="absolute inset-0 w-full h-full pointer-events-none"
+              />
+              <svg
+                ref={svgRef}
+                viewBox={`${curMinX} ${curMinY} ${curW} ${curH}`}
+                preserveAspectRatio="xMidYMid meet"
+                onTouchStart={handleTouchStartOrMove}
+                onTouchMove={handleTouchStartOrMove}
+                onTouchEnd={handleTouchEnd}
+                onTouchCancel={handleTouchCancel}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerCancel}
+                onContextMenu={(e) => e.preventDefault()}
+                style={{ touchAction: 'none' }}
+                className={`no-select-touch relative z-10 w-full h-full ${
+                  layoffMode
+                    ? 'cursor-crosshair'
+                    : toolMode === 'browse'
+                      ? 'cursor-grab active:cursor-grabbing'
+                      : 'cursor-crosshair'
+                }`}
+              >
               {/* Subtle CAD Engineering Grid & High-Contrast Label Drop Shadow */}
               <defs>
                 <pattern
@@ -2654,117 +2805,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 }}
               />
 
-              {/* LAYER 1 & 2 (Bottom): Architectural CAD Layers (Modern multi-layer OR legacy fallback) */}
-              {/* PERFORMANCE RULE: ZERO per-line event listeners — all lines stay pointer-events-none for 60fps zoom/pan */}
-              {hasCadLayers ? (
-                <g data-wall-layer="cad-layers" className="pointer-events-none">
-                  {orderedVisibleCadLayers.map((layer) => {
-                    const isWall = layer.role === 'wall';
-                    const isDashedOrBeam = layer.isDashed || layer.role === 'beam';
-                    const isDetail = layer.role === 'detail';
-                    const strokeColor = layer.color ?? (isWall ? '#CBD5E1' : '#94A3B8');
-                    const strokeOpacity = layer.color
-                      ? isDashedOrBeam
-                        ? 0.7
-                        : 0.9
-                      : isWall
-                      ? 0.94
-                      : isDashedOrBeam
-                        ? 0.3
-                        : isDetail
-                          ? 0.42
-                          : 0.52;
-                    const strokeWidth = isWall ? 1.6 : isDetail ? 0.9 : 1;
-                    const dashArray = isDashedOrBeam ? '6 4' : undefined;
-                    return (
-                      <g
-                        key={layer.name}
-                        data-cad-layer={layer.name}
-                        data-cad-role={layer.role}
-                        className="pointer-events-none"
-                      >
-                        {layer.lines.map((seg, idx) => (
-                          <line
-                            key={idx}
-                            x1={seg[0]}
-                            y1={toSvgY(seg[1])}
-                            x2={seg[2]}
-                            y2={toSvgY(seg[3])}
-                            stroke={strokeColor}
-                            strokeOpacity={strokeOpacity}
-                            strokeWidth={strokeWidth}
-                            vectorEffect="non-scaling-stroke"
-                            strokeLinecap="round"
-                            strokeDasharray={dashArray}
-                          />
-                        ))}
-                      </g>
-                    );
-                  })}
-                </g>
-              ) : (
-                <>
-                  {/* Legacy Layer 1: Fine Architectural Detail Lines */}
-                  {baseMapMode === 'full' && detailWalls.length > 0 && (
-                    <g data-wall-layer="detail" className="pointer-events-none">
-                      {detailWalls.map((w, idx) => (
-                        <line
-                          key={`wd_${idx}`}
-                          x1={w.x1}
-                          y1={toSvgY(w.y1)}
-                          x2={w.x2}
-                          y2={toSvgY(w.y2)}
-                          stroke="#94a3b8"
-                          strokeOpacity={0.35}
-                          strokeWidth={0.9}
-                          vectorEffect="non-scaling-stroke"
-                          strokeLinecap="round"
-                          strokeDasharray={w.layer === 'balcony' ? '4 4' : undefined}
-                        />
-                      ))}
-                    </g>
-                  )}
-
-                  {/* Legacy Layer 2: High-Contrast Structural Walls & Columns */}
-                  {structuralWalls.length > 0 && (
-                    <g data-wall-layer="wall" className="pointer-events-none">
-                      {structuralWalls.map((w, idx) => (
-                        <line
-                          key={`ws_${idx}`}
-                          x1={w.x1}
-                          y1={toSvgY(w.y1)}
-                          x2={w.x2}
-                          y2={toSvgY(w.y2)}
-                          stroke="#e2e8f0"
-                          strokeOpacity={0.94}
-                          strokeWidth={2}
-                          vectorEffect="non-scaling-stroke"
-                          strokeLinecap="round"
-                        />
-                      ))}
-                    </g>
-                  )}
-
-                  {legacyWalls.length > 0 && (
-                    <g data-wall-layer="legacy" className="pointer-events-none">
-                      {legacyWalls.map((w, idx) => (
-                        <line
-                          key={`wl_${idx}`}
-                          x1={w.x1}
-                          y1={toSvgY(w.y1)}
-                          x2={w.x2}
-                          y2={toSvgY(w.y2)}
-                          stroke="#94a3b8"
-                          strokeOpacity={0.85}
-                          strokeWidth={1.2}
-                          vectorEffect="non-scaling-stroke"
-                          strokeLinecap="round"
-                        />
-                      ))}
-                    </g>
-                  )}
-                </>
-              )}
+              {/* LAYER 1 & 2 (Bottom): Architectural CAD Layers are rendered on high-DPI batched <canvas> behind this SVG */}
 
               {/* LAYER 3: Existing Unit Zone Shapes (Respecting individual hiddenZoneIds & showZones) */}
               {showZones &&
@@ -3301,7 +3342,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 );
               })}
               </g>
-            </svg>
+              </svg>
+            </div>
 
             {/* ============================================================= */}
             {/* LEFT VERTICAL FLOATING RAIL — Layer & View Controls           */}
@@ -3996,6 +4038,33 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                             className="py-1.5 px-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-extrabold text-emerald-300 transition"
                           >
                             全部顯示
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const keepRe = /牆|柱|門|窗|wall|col|door|win/i;
+                              const hidden = cadLayers
+                                .filter((l) => l.role !== 'wall' && !keepRe.test(l.name))
+                                .map((l) => l.name);
+                              applyHiddenLayers(hidden, true);
+                            }}
+                            className="py-1.5 px-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-extrabold text-sky-200 transition"
+                          >
+                            只留牆與門窗
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              applyHiddenLayers(
+                                cadLayers.map((l) => l.name),
+                                true
+                              )
+                            }
+                            className="py-1.5 px-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-extrabold text-rose-300 transition"
+                          >
+                            全部關閉
                           </button>
                         </div>
 

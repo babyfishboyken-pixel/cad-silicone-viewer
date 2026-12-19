@@ -73,7 +73,7 @@ interface FloorMatrixTableProps {
   onLongPressEditMarker: (markerId: string, scope: 'code' | 'single') => void;
 }
 
-export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
+export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = React.memo(({
   floor,
   residentialUnits,
   scheduleDict,
@@ -569,4 +569,4 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = ({
       })}
     </div>
   );
-};
+});
