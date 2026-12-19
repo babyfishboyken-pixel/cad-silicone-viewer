@@ -523,6 +523,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   const basemapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewportTransformRef = useRef<HTMLDivElement | null>(null);
+  const committedViewRef = useRef<{ zoom: number; pan: Point2D }>({
+    zoom: 1,
+    pan: { x: 0, y: 0 },
+  });
   const liveViewRef = useRef<{ zoom: number; pan: Point2D; dirty: boolean }>({
     zoom: 1,
     pan: { x: 0, y: 0 },
@@ -544,16 +548,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         const h = cont.clientHeight;
         if (w <= 0 || h <= 0) return;
 
+        const baseZoom = committedViewRef.current.zoom;
+        const basePan = committedViewRef.current.pan;
         const lz = liveViewRef.current.zoom;
         const lp = liveViewRef.current.pan;
 
-        const curW0 = vbWidth / zoom;
-        const curH0 = vbHeight / zoom;
+        const curW0 = vbWidth / baseZoom;
+        const curH0 = vbHeight / baseZoom;
         const scale0 = Math.min(w / curW0, h / curH0);
         const offsetX0 = (w - curW0 * scale0) / 2;
         const offsetY0 = (h - curH0 * scale0) / 2;
-        const curMinX0 = paddedBounds.minX + (vbWidth - curW0) / 2 - pan.x;
-        const curMinY0 = paddedBounds.minY + (vbHeight - curH0) / 2 - pan.y;
+        const curMinX0 = paddedBounds.minX + (vbWidth - curW0) / 2 - basePan.x;
+        const curMinY0 = paddedBounds.minY + (vbHeight - curH0) / 2 - basePan.y;
 
         const curW1 = vbWidth / lz;
         const curH1 = vbHeight / lz;
@@ -563,7 +569,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         const curMinX1 = paddedBounds.minX + (vbWidth - curW1) / 2 - lp.x;
         const curMinY1 = paddedBounds.minY + (vbHeight - curH1) / 2 - lp.y;
 
-        const s = lz / zoom;
+        const s = lz / baseZoom;
         const tx = offsetX1 - s * offsetX0 + (s * curMinX0 - curMinX1) * scale1;
         const ty = offsetY1 - s * offsetY0 + (s * curMinY0 - curMinY1) * scale1;
 
@@ -572,7 +578,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         box.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
       });
     },
-    [zoom, pan, vbWidth, vbHeight, paddedBounds]
+    [vbWidth, vbHeight, paddedBounds]
   );
 
   const commitLiveTransform = useCallback(() => {
@@ -1697,6 +1703,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   }, []);
 
   useLayoutEffect(() => {
+    committedViewRef.current = { zoom, pan };
     liveViewRef.current = { zoom, pan, dirty: false };
     const box = viewportTransformRef.current;
     if (box) {
@@ -3353,6 +3360,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               })}
               </g>
               </svg>
+            </div>
+            <div className="pointer-events-none absolute right-2 bottom-1.5 z-20 text-[9px] font-mono text-slate-500/70 select-none">
+              v1219-1550
             </div>
 
             {/* ============================================================= */}

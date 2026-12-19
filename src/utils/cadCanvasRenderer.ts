@@ -19,7 +19,7 @@ export interface CadCanvasRenderParams {
   legacyWalls: WallSegment[];
 }
 
-const CHUNK_LIMIT = 10000;
+const CHUNK_LIMIT = 1000;
 
 function drawTupleBatch(
   ctx: CanvasRenderingContext2D,
@@ -129,11 +129,18 @@ export function renderCadBasemapToCanvas(p: CadCanvasRenderParams): void {
   const sy0 = offsetY - curMinY * scale;
   const ySum = paddedMaxY + paddedMinY;
 
-  const marginSvg = 12 / Math.max(scale, 1e-9);
-  const visMinX = curMinX - marginSvg;
-  const visMaxX = curMinX + curW + marginSvg;
-  const visMinSvgY = curMinY - marginSvg;
-  const visMaxSvgY = curMinY + curH + marginSvg;
+  // Cull against the ACTUAL full <canvas> CSS bounds (not just curW/curH) + 35% buffer
+  // so portrait/letterbox areas at the top/bottom are never clipped.
+  const actualW = cssWidth / Math.max(scale, 1e-9);
+  const actualH = cssHeight / Math.max(scale, 1e-9);
+  const actualMinX = curMinX - offsetX / Math.max(scale, 1e-9);
+  const actualMinY = curMinY - offsetY / Math.max(scale, 1e-9);
+  const bufX = actualW * 0.35;
+  const bufY = actualH * 0.35;
+  const visMinX = actualMinX - bufX;
+  const visMaxX = actualMinX + actualW + bufX;
+  const visMinSvgY = actualMinY - bufY;
+  const visMaxSvgY = actualMinY + actualH + bufY;
   const visMinCadY = yUp ? ySum - visMaxSvgY : visMinSvgY;
   const visMaxCadY = yUp ? ySum - visMinSvgY : visMaxSvgY;
 
