@@ -1142,7 +1142,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
       const pts = Array.from(pointersRef.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const center = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+      const contRect = canvasContainerRef.current?.getBoundingClientRect();
+      const center = {
+        x: (pts[0].x + pts[1].x) / 2 - (contRect?.left ?? 0),
+        y: (pts[0].y + pts[1].y) / 2 - (contRect?.top ?? 0),
+      };
       gestureRef.current = {
         type: 'pinch',
         startPan: { ...liveViewRef.current.pan },
@@ -1214,9 +1218,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     if (!pointersRef.current.has(e.pointerId)) return;
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-    const svg = svgRef.current;
-    if (!svg) return;
-    const rect = svg.getBoundingClientRect();
+    const cont = canvasContainerRef.current;
+    const rect = cont?.getBoundingClientRect();
+    if (!cont || !rect || rect.width <= 0 || rect.height <= 0) return;
 
     if (pointersRef.current.size >= 2) {
       tapGuardRef.current.multiTouchGuard = true;
@@ -1236,19 +1240,22 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     if (gestureRef.current.type === 'pinch' && pointersRef.current.size === 2) {
       const pts = Array.from(pointersRef.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const center = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+      const mx1 = (pts[0].x + pts[1].x) / 2 - rect.left;
+      const my1 = (pts[0].y + pts[1].y) / 2 - rect.top;
+      const mx0 = gestureRef.current.startCenter.x;
+      const my0 = gestureRef.current.startCenter.y;
       const ratio = dist / gestureRef.current.startDist;
       const nextZoom = Math.min(5, Math.max(0.7, gestureRef.current.startZoom * ratio));
 
-      const curW = vbWidth / nextZoom;
-      const curH = vbHeight / nextZoom;
-      const scale = Math.min(rect.width / curW, rect.height / curH);
-      const dx = (center.x - gestureRef.current.startCenter.x) / scale;
-      const dy = (center.y - gestureRef.current.startCenter.y) / scale;
+      const baseScale = Math.min(rect.width / vbWidth, rect.height / vbHeight);
+      const s0 = gestureRef.current.startZoom * baseScale;
+      const s1 = nextZoom * baseScale;
+      const halfW = rect.width / 2;
+      const halfH = rect.height / 2;
 
       applyLiveGpuTransform(nextZoom, {
-        x: gestureRef.current.startPan.x + dx,
-        y: gestureRef.current.startPan.y + dy,
+        x: gestureRef.current.startPan.x + (mx1 - halfW) / s1 - (mx0 - halfW) / s0,
+        y: gestureRef.current.startPan.y + (my1 - halfH) / s1 - (my0 - halfH) / s0,
       });
       return;
     }
@@ -1314,7 +1321,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     pointersRef.current.delete(e.pointerId);
-    if (pointersRef.current.size === 0) {
+    if (gestureRef.current.type === 'pinch' && pointersRef.current.size < 2) {
+      gestureRef.current.type = 'none';
+      commitLiveTransform();
+    } else if (pointersRef.current.size === 0) {
       commitLiveTransform();
     }
 
