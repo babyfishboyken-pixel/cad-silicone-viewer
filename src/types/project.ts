@@ -55,6 +55,8 @@ export interface CadLayer {
   name: string;
   role: CadLayerRole;
   isDashed?: boolean;
+  /** Optional display colour (e.g. imported from a vector PDF); undefined => role-based default grey */
+  color?: string;
   defaultVisible: boolean;
   lines: CadLineTuple[];
 }

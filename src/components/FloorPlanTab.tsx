@@ -2662,8 +2662,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     const isWall = layer.role === 'wall';
                     const isDashedOrBeam = layer.isDashed || layer.role === 'beam';
                     const isDetail = layer.role === 'detail';
-                    const strokeColor = isWall ? '#CBD5E1' : '#94A3B8';
-                    const strokeOpacity = isWall
+                    const strokeColor = layer.color ?? (isWall ? '#CBD5E1' : '#94A3B8');
+                    const strokeOpacity = layer.color
+                      ? isDashedOrBeam
+                        ? 0.7
+                        : 0.9
+                      : isWall
                       ? 0.94
                       : isDashedOrBeam
                         ? 0.3

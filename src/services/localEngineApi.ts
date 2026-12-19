@@ -262,3 +262,71 @@ export async function parseQuotePdfViaEngine(
 
   return (json || { ok: false }) as unknown as EngineQuotePdfResponse;
 }
+
+export interface VectorPdfGroup {
+  groupId: string;
+  label: string;
+  layerName: string;
+  colorHex: string;
+  isDashed: boolean;
+  strokeWidth: number;
+  isFilled: boolean;
+  segmentCount: number;
+  avgLength: number;
+  warning: string | null;
+  /** flat [x1,y1,x2,y2,...] in PDF points, Y-up */
+  lines: number[];
+}
+
+export interface VectorPdfResult {
+  ok: boolean;
+  pageCount: number;
+  page: number;
+  width: number;
+  height: number;
+  bbox: [number, number, number, number];
+  hasLayers: boolean;
+  pdfLayers: string[];
+  totalSegments: number;
+  warnings: string[];
+  groups: VectorPdfGroup[];
+}
+
+/** Calls engine `POST /api/parse-vector-pdf` (PyMuPDF vector extraction). */
+export async function parseVectorPdfViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  file: File,
+  page = 1
+): Promise<VectorPdfResult> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('電腦轉檔引擎未連線，無法解析向量 PDF');
+  }
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('page', String(page));
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  const res = await fetch(`${baseUrl}/api/parse-vector-pdf`, { method: 'POST', headers, body: fd });
+  if (res.status === 401) {
+    throw new Error('API Secret 驗證失敗，請確認電腦與網頁金鑰是否一致');
+  }
+  const text = await res.text();
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // ignore non-json
+  }
+  if (!res.ok) {
+    const detail =
+      (json && (json.detail || json.error || json.message)) ||
+      (res.status === 404
+        ? '電腦引擎尚未更新（找不到向量 PDF 功能），請重啟電腦端引擎'
+        : `向量 PDF 解析失敗 (HTTP ${res.status})`);
+    throw new Error(String(detail));
+  }
+  return json as unknown as VectorPdfResult;
+}

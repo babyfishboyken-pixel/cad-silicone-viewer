@@ -24,6 +24,7 @@ import { mergeParsedDwgIntoProject } from './utils/dwgMerge';
 import { EquipmentTab } from './components/EquipmentTab';
 import { FloorPlanTab } from './components/FloorPlanTab';
 import { FloorsTab } from './components/FloorsTab';
+import { PdfBasemapModal } from './components/PdfBasemapModal';
 import { QuoteTemplateManagerModal } from './components/QuoteTemplateManagerModal';
 import { ScheduleTab } from './components/ScheduleTab';
 import { SettingsModal } from './components/SettingsModal';
@@ -56,6 +57,7 @@ import type {
   BillingItemConfig,
   BlockDefinition,
   BuilderTemplate,
+  CadLayer,
   DoorCategory,
   FloorPlanData,
   GasConfig,
@@ -176,6 +178,11 @@ export function App() {
   // UI states
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dwgImportOpen, setDwgImportOpen] = useState(false);
+  const [pdfBasemapOpen, setPdfBasemapOpen] = useState(false);
+  const [pdfBackup, setPdfBackup] = useState<{
+    cadLayers?: CadLayer[];
+    hiddenLayers?: string[];
+  } | null>(null);
   const [quoteManagerOpen, setQuoteManagerOpen] = useState(false);
   const [inspectFloorId, setInspectFloorId] = useState<string | null>(null);
   const [jumpHighlightCode, setJumpHighlightCode] = useState<string | null>(null);
@@ -1122,6 +1129,28 @@ export function App() {
     }));
   };
 
+  const handleApplyPdfBasemap = (layers: CadLayer[]) => {
+    const sf = workspace.standard_floor;
+    setPdfBackup((prev) => prev ?? { cadLayers: sf.cadLayers, hiddenLayers: sf.hiddenLayers });
+    handleUpdateStandardFloor((f) => ({ ...f, cadLayers: layers, hiddenLayers: [] }));
+    showToast(
+      'success',
+      `已替換標準層底圖（${layers.length} 個圖層），標點與報價未變動。請肉眼確認沒跑位後再「儲存至雲端」`
+    );
+  };
+
+  const handleRestorePdfBasemap = () => {
+    if (!pdfBackup) return;
+    const snap = pdfBackup;
+    handleUpdateStandardFloor((f) => ({
+      ...f,
+      cadLayers: snap.cadLayers,
+      hiddenLayers: snap.hiddenLayers,
+    }));
+    setPdfBackup(null);
+    showToast('info', '已還原為替換前的底圖');
+  };
+
   const handleUpdateNonStandardFloor = (
     floorId: string,
     updater: (prev: FloorPlanData) => FloorPlanData
@@ -1707,6 +1736,26 @@ export function App() {
             </button>
             <button
               type="button"
+              onClick={() => {
+                if (!isEngineOnline) {
+                  showToast('error', '電腦引擎離線，無法解析向量 PDF');
+                  return;
+                }
+                setPdfBasemapOpen(true);
+              }}
+              aria-label="替換 PDF 底圖"
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
+                isEngineOnline
+                  ? 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border-cyan-500/40'
+                  : 'bg-slate-900/70 text-slate-500 border-slate-800 hover:text-slate-300'
+              }`}
+              title="用向量 PDF 替換標準層背景底圖（不動標點與報價）"
+            >
+              <MapIcon className="w-4 h-4" />
+              <span className="hidden sm:inline">替換 PDF 底圖</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleRefreshProject()}
               disabled={loadingProject}
               className="p-2 sm:px-2.5 sm:py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-xs font-semibold flex items-center gap-1 transition"
@@ -2050,6 +2099,18 @@ export function App() {
         canAppend={!isDemoMode && Boolean(workspace.project_name)}
         onClose={() => setDwgImportOpen(false)}
         onBatchImported={handleDwgBatchImported}
+      />
+
+      {/* Vector PDF basemap replacement (standard floor, background only) */}
+      <PdfBasemapModal
+        open={pdfBasemapOpen}
+        floor={workspace.standard_floor}
+        engineBaseUrl={engineInfo.activeUrl || ''}
+        apiSecret={gasConfig.secret}
+        hasBackup={pdfBackup !== null}
+        onClose={() => setPdfBasemapOpen(false)}
+        onApply={handleApplyPdfBasemap}
+        onRestore={handleRestorePdfBasemap}
       />
 
       {/* Builder Quote Template Library Manager & PDF Import Modal */}

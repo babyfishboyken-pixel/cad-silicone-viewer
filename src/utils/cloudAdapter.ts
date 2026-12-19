@@ -247,6 +247,9 @@ function parseCadLayers(raw: unknown): CadLayer[] | undefined {
         name,
         role,
         ...(isDashed ? { isDashed: true } : {}),
+        ...(typeof o.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(o.color)
+          ? { color: o.color }
+          : {}),
         defaultVisible,
         lines,
       });
@@ -270,6 +273,9 @@ function parseCadLayers(raw: unknown): CadLayer[] | undefined {
           name,
           role,
           ...(isDashed ? { isDashed: true } : {}),
+          ...(typeof o.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(o.color)
+            ? { color: o.color }
+            : {}),
           defaultVisible,
           lines,
         });
@@ -1494,6 +1500,7 @@ export function buildGasSavePayload(
             name: layer.name,
             role: layer.role,
             ...(layer.isDashed ? { isDashed: true } : {}),
+            ...(layer.color ? { color: layer.color } : {}),
             defaultVisible: layer.defaultVisible,
             lines: layer.lines.map(
               (ln): CadLineTuple => [
