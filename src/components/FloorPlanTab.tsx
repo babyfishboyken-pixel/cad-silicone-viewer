@@ -558,27 +558,23 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         const scale0 = Math.min(w / curW0, h / curH0);
         const offsetX0 = (w - curW0 * scale0) / 2;
         const offsetY0 = (h - curH0 * scale0) / 2;
-        const curMinX0 = paddedBounds.minX + (vbWidth - curW0) / 2 - basePan.x;
-        const curMinY0 = paddedBounds.minY + (vbHeight - curH0) / 2 - basePan.y;
 
         const curW1 = vbWidth / lz;
         const curH1 = vbHeight / lz;
         const scale1 = Math.min(w / curW1, h / curH1);
         const offsetX1 = (w - curW1 * scale1) / 2;
         const offsetY1 = (h - curH1 * scale1) / 2;
-        const curMinX1 = paddedBounds.minX + (vbWidth - curW1) / 2 - lp.x;
-        const curMinY1 = paddedBounds.minY + (vbHeight - curH1) / 2 - lp.y;
 
         const s = lz / baseZoom;
-        const tx = offsetX1 - s * offsetX0 + (s * curMinX0 - curMinX1) * scale1;
-        const ty = offsetY1 - s * offsetY0 + (s * curMinY0 - curMinY1) * scale1;
+        const tx = offsetX1 - s * offsetX0 + ((curW1 - curW0) / 2 + (lp.x - basePan.x)) * scale1;
+        const ty = offsetY1 - s * offsetY0 + ((curH1 - curH0) / 2 + (lp.y - basePan.y)) * scale1;
 
         box.style.transformOrigin = '0 0';
         box.style.willChange = 'transform';
         box.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${s})`;
       });
     },
-    [vbWidth, vbHeight, paddedBounds]
+    [vbWidth, vbHeight]
   );
 
   const commitLiveTransform = useCallback(() => {
@@ -3362,7 +3358,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </svg>
             </div>
             <div className="pointer-events-none absolute right-2 bottom-1.5 z-20 text-[9px] font-mono text-slate-500/70 select-none">
-              v1219-1550
+              v1219-1645
             </div>
 
             {/* ============================================================= */}
