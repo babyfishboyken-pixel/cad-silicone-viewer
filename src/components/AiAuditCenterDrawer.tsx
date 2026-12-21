@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -17,8 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import {
+  getDimensionAuditJobStatusViaEngine,
   getDoorWindowPdfStatusViaEngine,
-  runDimensionAuditViaEngine,
+  startDimensionAuditViaEngine,
 } from '../services/localEngineApi';
 import type {
   DimensionAuditIssue,
@@ -85,6 +86,13 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
   const [deletePdfAfterAudit, setDeletePdfAfterAudit] = useState(false);
 
   const [checking, setChecking] = useState(false);
+  const [jobProgress, setJobProgress] = useState<{
+    jobId: string;
+    done: number;
+    total: number;
+    extracted: number;
+    stage: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<DimensionCheckResponse | null>(null);
   const [issues, setIssues] = useState<DimensionAuditIssue[]>([]);
@@ -95,13 +103,39 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
   const [missingOpen, setMissingOpen] = useState(false);
   const [notFoundOpen, setNotFoundOpen] = useState(false);
   const [handledOpen, setHandledOpen] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  const pollTimerRef = useRef<number | null>(null);
+  const pollActiveRef = useRef(false);
+
+  const stopPolling = useCallback(() => {
+    pollActiveRef.current = false;
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
+    stopPolling();
+    setChecking(false);
+    setJobProgress(null);
     setIgnoredCodes(loadIgnoredCodes(projectName));
     setResult(null);
     setIssues([]);
     setError(null);
-  }, [projectName]);
+  }, [projectName, stopPolling]);
+
+  useEffect(() => {
+    if (!open) {
+      stopPolling();
+      setChecking(false);
+      setJobProgress(null);
+    }
+    return () => {
+      stopPolling();
+    };
+  }, [open, stopPolling]);
 
   const refreshStatus = useCallback(async () => {
     if (!isEngineOnline || !engineBaseUrl || !projectName.trim()) {
@@ -154,8 +188,31 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
 
   if (!open) return null;
 
+  const applyAuditResult = (res: DimensionCheckResponse) => {
+    const currentIgnored = loadIgnoredCodes(projectName);
+    setIgnoredCodes(currentIgnored);
+    setResult(res);
+    setIssues(
+      (res.issues || []).map((iss) => ({
+        ...iss,
+        status: currentIgnored.has(iss.normalized_code) ? 'ignored' : 'open',
+      }))
+    );
+    void refreshStatus();
+  };
+
+  const handleCancelWaiting = () => {
+    stopPolling();
+    setChecking(false);
+    setJobProgress(null);
+    onNotify?.('info', '已取消前端等待，後端仍會保留已完成的辨識快取進度');
+  };
+
   const handleRunDimensionAudit = async (forceRefresh: boolean) => {
     setError(null);
+    stopPolling();
+    setJobProgress(null);
+
     if (!isEngineOnline || !engineBaseUrl) {
       setError('家裡電腦轉檔引擎目前離線，請確認電腦開機並啟動服務後再試。');
       return;
@@ -168,34 +225,100 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
 
     setChecking(true);
     try {
-      const res = await runDimensionAuditViaEngine(engineBaseUrl, apiSecret, {
-        project_name: projectName,
-        items: entries.map((e) => ({
-          target_id: e.code,
-          code: e.code,
-          width_m: e.width,
-          height_m: e.height,
-          category: e.category,
-        })),
-        force_refresh: forceRefresh,
-        delete_pdf_after_audit: deletePdfAfterAudit,
+      const startRes = await startDimensionAuditViaEngine(
+        engineBaseUrl,
+        apiSecret,
+        {
+          project_name: projectName,
+          items: entries.map((e) => ({
+            target_id: e.code,
+            code: e.code,
+            width_m: e.width,
+            height_m: e.height,
+            category: e.category,
+          })),
+          force_refresh: forceRefresh,
+          delete_pdf_after_audit: deletePdfAfterAudit,
+        }
+      );
+
+      if (startRes.status === 'completed' && startRes.result) {
+        applyAuditResult(startRes.result);
+        setChecking(false);
+        setJobProgress(null);
+        return;
+      }
+
+      if (startRes.status === 'failed') {
+        setError(startRes.error || '門窗表辨識失敗');
+        setChecking(false);
+        setJobProgress(null);
+        return;
+      }
+
+      setJobProgress({
+        jobId: startRes.job_id,
+        done: startRes.progress_done,
+        total: startRes.progress_total,
+        extracted: startRes.extracted_count_so_far,
+        stage: startRes.current_stage,
       });
 
-      const currentIgnored = loadIgnoredCodes(projectName);
-      setIgnoredCodes(currentIgnored);
-      setResult(res);
-      setIssues(
-        (res.issues || []).map((iss) => ({
-          ...iss,
-          status: currentIgnored.has(iss.normalized_code) ? 'ignored' : 'open',
-        }))
-      );
-      void refreshStatus();
+      pollActiveRef.current = true;
+      const pollOnce = async () => {
+        if (!pollActiveRef.current) return;
+        try {
+          const st = await getDimensionAuditJobStatusViaEngine(
+            engineBaseUrl,
+            apiSecret,
+            startRes.job_id
+          );
+          if (!pollActiveRef.current) return;
+
+          setJobProgress({
+            jobId: st.job_id,
+            done: st.progress_done,
+            total: st.progress_total,
+            extracted: st.extracted_count_so_far,
+            stage: st.current_stage,
+          });
+
+          if (st.status === 'completed' && st.result) {
+            stopPolling();
+            applyAuditResult(st.result);
+            setChecking(false);
+            setJobProgress(null);
+            return;
+          }
+          if (st.status === 'failed') {
+            stopPolling();
+            setError(st.error || '門窗表辨識失敗');
+            setChecking(false);
+            setJobProgress(null);
+            return;
+          }
+          pollTimerRef.current = window.setTimeout(() => {
+            void pollOnce();
+          }, 1500);
+        } catch (pollErr) {
+          if (!pollActiveRef.current) return;
+          stopPolling();
+          setError(
+            pollErr instanceof Error ? pollErr.message : '輪詢門窗尺寸核對進度失敗'
+          );
+          setChecking(false);
+          setJobProgress(null);
+        }
+      };
+
+      pollTimerRef.current = window.setTimeout(() => {
+        void pollOnce();
+      }, 1500);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '門窗尺寸核對失敗';
+      const msg = err instanceof Error ? err.message : '啟動門窗尺寸核對失敗';
       setError(msg);
-    } finally {
       setChecking(false);
+      setJobProgress(null);
     }
   };
 
@@ -367,6 +490,48 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
                     </button>
                   )}
                 </div>
+
+                {/* Live Async Progress Bar */}
+                {checking && jobProgress && (
+                  <div className="rounded-xl bg-slate-900 border border-cyan-500/35 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-cyan-200">
+                        正在辨識門窗表：已完成 {jobProgress.done} / {jobProgress.total} 片・已讀出{' '}
+                        {jobProgress.extracted} 個編號
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleCancelWaiting}
+                        className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[10.5px] font-bold shrink-0"
+                      >
+                        取消等待
+                      </button>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-cyan-400 transition-all duration-300"
+                        style={{
+                          width: `${
+                            jobProgress.total > 0
+                              ? Math.max(
+                                  5,
+                                  Math.min(
+                                    100,
+                                    Math.round((jobProgress.done / jobProgress.total) * 100)
+                                  )
+                                )
+                              : 10
+                          }%`,
+                        }}
+                      />
+                    </div>
+                    {jobProgress.stage && (
+                      <div className="text-[10.5px] text-slate-400 truncate">
+                        {jobProgress.stage}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -728,6 +893,77 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
                           </div>
                         </div>
                       ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Collapsible: AI Extracted Table Preview */}
+              {(result.extracted_table_preview?.length ?? 0) > 0 && (
+                <div className="rounded-xl border border-slate-800 bg-slate-950/75 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewOpen((v) => !v)}
+                    className="w-full px-3 py-2.5 flex items-center justify-between text-xs font-bold text-cyan-300 hover:bg-slate-900/70"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      {previewOpen ? (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      )}
+                      AI 實際讀出的門窗表清單 ({result.extracted_table_preview!.length} 筆)
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      {previewOpen ? '點擊收合' : '點擊檢視'}
+                    </span>
+                  </button>
+                  {previewOpen && (
+                    <div className="p-2.5 pt-0 border-t border-slate-800/80 overflow-x-auto">
+                      <table className="w-full text-left text-[11px] border-collapse">
+                        <thead>
+                          <tr className="text-slate-400 border-b border-slate-800">
+                            <th className="py-1.5 pr-2">編號</th>
+                            <th className="py-1.5 px-2">辨識寬×高</th>
+                            <th className="py-1.5 px-2">單位</th>
+                            <th className="py-1.5 px-2">信心度</th>
+                            <th className="py-1.5 pl-2 text-right">頁碼</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60">
+                          {result.extracted_table_preview!.map((ent, idx) => (
+                            <tr key={`${ent.code}_${idx}`} className="text-slate-200">
+                              <td className="py-1.5 pr-2 font-mono font-bold text-white whitespace-nowrap">
+                                {ent.raw_code || ent.code}
+                              </td>
+                              <td className="py-1.5 px-2 font-mono whitespace-nowrap">
+                                {ent.width_m != null && ent.height_m != null
+                                  ? `${ent.width_m.toFixed(2)} × ${ent.height_m.toFixed(2)} m`
+                                  : '無法判讀'}
+                              </td>
+                              <td className="py-1.5 px-2 font-mono text-slate-400 whitespace-nowrap">
+                                {ent.unit_detected || '-'}
+                              </td>
+                              <td className="py-1.5 px-2 whitespace-nowrap">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    ent.confidence === 'high'
+                                      ? 'bg-emerald-500/15 text-emerald-300'
+                                      : ent.confidence === 'medium'
+                                        ? 'bg-sky-500/15 text-sky-300'
+                                        : 'bg-amber-500/15 text-amber-300'
+                                  }`}
+                                >
+                                  {ent.confidence}
+                                </span>
+                              </td>
+                              <td className="py-1.5 pl-2 text-right font-mono text-slate-400 whitespace-nowrap">
+                                P{ent.page ?? 1}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   )}
                 </div>

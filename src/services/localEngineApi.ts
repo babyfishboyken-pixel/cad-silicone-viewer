@@ -1,6 +1,7 @@
 import type {
   CategoryCheckRequest,
   CategoryCheckResponse,
+  DimensionAuditJobStatus,
   DimensionCheckRequest,
   DimensionCheckResponse,
   DoorWindowPdfStatus,
@@ -590,4 +591,68 @@ export async function runDimensionAuditViaEngine(
   }
 
   return handleEngineJsonResponse<DimensionCheckResponse>(res, '門窗尺寸核對失敗');
+}
+
+/**
+ * POST /api/audit/dimension-check/start
+ * Starts an asynchronous background dimension extraction & audit job and returns job_id immediately.
+ */
+export async function startDimensionAuditViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  payload: DimensionCheckRequest
+): Promise<DimensionAuditJobStatus> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error(
+      '尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址，或確認本機引擎已啟動。'
+    );
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/api/audit/dimension-check/start`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+  }
+
+  return handleEngineJsonResponse<DimensionAuditJobStatus>(res, '啟動門窗尺寸核對失敗');
+}
+
+/**
+ * GET /api/audit/dimension-check/jobs/{job_id}
+ */
+export async function getDimensionAuditJobStatusViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  jobId: string
+): Promise<DimensionAuditJobStatus> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址，請先於右上角「⚙️ 設定」確認連線。');
+  }
+
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `${baseUrl}/api/audit/dimension-check/jobs/${encodeURIComponent(jobId)}`,
+      { method: 'GET', headers }
+    );
+  } catch {
+    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或網路中斷），請稍後再試。');
+  }
+
+  return handleEngineJsonResponse<DimensionAuditJobStatus>(res, '查詢門窗尺寸核對進度失敗');
 }

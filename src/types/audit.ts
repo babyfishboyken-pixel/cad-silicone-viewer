@@ -125,6 +125,9 @@ export interface DimensionPdfCandidate {
 export interface DimensionExtractedEntry {
   code: string;
   raw_code?: string;
+  width_raw?: string | null;
+  height_raw?: string | null;
+  unit_detected?: string;
   width_m: number | null;
   height_m: number | null;
   confidence: 'high' | 'medium' | 'low' | 'unreadable' | string;
@@ -188,4 +191,15 @@ export interface DimensionCheckResponse {
   missing_in_system: DimensionMissingInSystem[];
   not_found_in_pdf: DimensionNotFoundInPdf[];
   extracted_table_preview?: DimensionExtractedEntry[];
+}
+
+export interface DimensionAuditJobStatus {
+  job_id: string;
+  status: 'running' | 'completed' | 'failed';
+  progress_done: number;
+  progress_total: number;
+  extracted_count_so_far: number;
+  current_stage: string;
+  error?: string | null;
+  result?: DimensionCheckResponse | null;
 }
