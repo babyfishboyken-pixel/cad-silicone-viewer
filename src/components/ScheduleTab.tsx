@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { flushSync } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import {
+  ArrowDown,
+  ArrowUp,
   ChevronDown,
   Eye,
   EyeOff,
+  Filter,
   MapPin,
   Plus,
   Ruler,
@@ -94,6 +97,7 @@ const FORMULA_EXPR: Record<PerimeterMode, string> = {
 const SWIPE_THRESHOLD_PX = 8;
 
 type ScheduleColKey =
+  | 'code'
   | 'category'
   | 'allocItems'
   | 'dimensions'
@@ -102,15 +106,20 @@ type ScheduleColKey =
   | 'counts'
   | 'totalMeasure';
 
-type ScheduleSortKey =
-  | 'code_asc'
-  | 'code_desc'
-  | 'totalM_desc'
-  | 'activeQty_desc'
-  | 'category'
-  | 'width_desc';
+const FROZEN_COLS: ReadonlyArray<'code' | 'category' | 'allocItems'> = [
+  'code',
+  'category',
+  'allocItems',
+];
+
+const FROZEN_WIDTHS: Record<'code' | 'category' | 'allocItems', number> = {
+  code: 72,
+  category: 128,
+  allocItems: 168,
+};
 
 const COLUMN_LABELS: Array<[ScheduleColKey, string]> = [
+  ['code', '編號'],
   ['category', '分類'],
   ['allocItems', '請款品項'],
   ['dimensions', '尺寸'],
@@ -118,15 +127,6 @@ const COLUMN_LABELS: Array<[ScheduleColKey, string]> = [
   ['singleMeasure', '單一個米數'],
   ['counts', '全案 / 忽略 / 實際'],
   ['totalMeasure', '總米數 / 才數'],
-];
-
-const SORT_LABELS: Array<[ScheduleSortKey, string]> = [
-  ['code_asc', '編號 (A → Z)'],
-  ['code_desc', '編號 (Z → A)'],
-  ['totalM_desc', '總米數 (高 → 低)'],
-  ['activeQty_desc', '實際樘數 (高 → 低)'],
-  ['category', '分類名稱'],
-  ['width_desc', '寬度 (大 → 小)'],
 ];
 
 export const ScheduleTab: React.FC<ScheduleTabProps> = ({
@@ -149,8 +149,20 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   const [search, setSearch] = useState('');
   const [showSearch, setShowSearch] = useState(false);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
-  const [sortBy, setSortBy] = useState<ScheduleSortKey>('code_asc');
+  const [sortConfig, setSortConfig] = useState<{
+    col: ScheduleColKey;
+    dir: 'asc' | 'desc';
+  }>({ col: 'code', dir: 'asc' });
+  const [selectedCodes, setSelectedCodes] = useState<Set<string> | null>(null);
+  const [selectedCategories, setSelectedCategories] = useState<Set<string> | null>(null);
+  const [selectedAllocItems, setSelectedAllocItems] = useState<Set<string> | null>(null);
+  const [headerMenu, setHeaderMenu] = useState<{
+    col: ScheduleColKey;
+    top: number;
+    left: number;
+  } | null>(null);
   const [visibleCols, setVisibleCols] = useState<Record<ScheduleColKey, boolean>>({
+    code: true,
     category: true,
     allocItems: true,
     dimensions: true,
@@ -159,7 +171,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     counts: true,
     totalMeasure: true,
   });
-  const [categoryFilter, setCategoryFilter] = useState<'全部' | DoorCategory>('全部');
   const [showAddForm, setShowAddForm] = useState(false);
 
   // Distribution detail modal state
@@ -383,11 +394,86 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     return { usageByCode: map, occurrencesByCode: occMap };
   }, [standardFloor, nonStandardFloors, spaceBases.standard_floors, matrixRows]);
 
+  // Dynamic multi-column sticky freeze layout (for visible columns among first 3)
+  const { visibleFrozenCols, frozenLeftMap, lastFrozenCol } = useMemo(() => {
+    const visible = FROZEN_COLS.filter((k) => visibleCols[k]);
+    const leftMap: Partial<Record<'code' | 'category' | 'allocItems', number>> = {};
+    let acc = 0;
+    for (const k of visible) {
+      leftMap[k] = acc;
+      acc += FROZEN_WIDTHS[k];
+    }
+    return {
+      visibleFrozenCols: visible,
+      frozenLeftMap: leftMap,
+      lastFrozenCol: visible[visible.length - 1] ?? null,
+    };
+  }, [visibleCols]);
+
+  // Unique filter option lists derived from scheduleDict
+  const { codeOptions, categoryOptions, allocItemOptions } = useMemo(() => {
+    const allEntries = Object.values(scheduleDict);
+    const codes = Array.from(new Set(allEntries.map((e) => e.code))).sort((a, b) =>
+      a.localeCompare(b, 'zh-Hant', { numeric: true })
+    );
+    const cats = Array.from(new Set(allEntries.map((e) => e.category))).sort((a, b) =>
+      a.localeCompare(b, 'zh-Hant')
+    );
+    const itemSet = new Set<string>();
+    let hasEmpty = false;
+    for (const e of allEntries) {
+      const allocs = e.quoteAllocations ?? [];
+      if (allocs.length === 0) hasEmpty = true;
+      for (const a of allocs) {
+        itemSet.add(a.quoteItemName);
+      }
+    }
+    const items = Array.from(itemSet).sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+    if (hasEmpty) items.push('(未掛載)');
+    return { codeOptions: codes, categoryOptions: cats, allocItemOptions: items };
+  }, [scheduleDict]);
+
+  const hasActiveFilter =
+    selectedCodes !== null || selectedCategories !== null || selectedAllocItems !== null;
+
+  const clearAllFilters = () => {
+    setSelectedCodes(null);
+    setSelectedCategories(null);
+    setSelectedAllocItems(null);
+  };
+
+  const openHeaderMenu = (col: ScheduleColKey, e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (headerMenu?.col === col) {
+      setHeaderMenu(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuW = 248;
+    const menuH = 340;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+    const left = Math.max(8, Math.min(rect.left, vw - menuW - 8));
+    const top = Math.max(8, Math.min(rect.bottom + 4, vh - menuH - 8));
+    setHeaderMenu({ col, top, left });
+  };
+
   const entries = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = Object.values(scheduleDict).filter((entry) => {
-      if (categoryFilter !== '全部' && entry.category !== categoryFilter) {
+      if (selectedCodes !== null && !selectedCodes.has(entry.code)) {
         return false;
+      }
+      if (selectedCategories !== null && !selectedCategories.has(entry.category)) {
+        return false;
+      }
+      if (selectedAllocItems !== null) {
+        const allocs = entry.quoteAllocations ?? [];
+        if (allocs.length === 0) {
+          if (!selectedAllocItems.has('(未掛載)')) return false;
+        } else if (!allocs.some((a) => selectedAllocItems.has(a.quoteItemName))) {
+          return false;
+        }
       }
       if (!q) return true;
       return (
@@ -398,30 +484,80 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       );
     });
 
+    const getPrimarySingle = (e: ScheduleEntry) => {
+      const first = (e.quoteAllocations ?? [])[0];
+      return first
+        ? computeSingleAllocationMeasure(e.width, e.height, first.perimeterMode)
+        : roundTo(2 * (e.width + e.height), 2);
+    };
+
+    const getRowTotalSum = (e: ScheduleEntry, activeQty: number) => {
+      const allocs = e.quoteAllocations ?? [];
+      if (allocs.length === 0) {
+        return usageByCode[normalizeCode(e.code) || e.code]?.totalM ?? 0;
+      }
+      return allocs.reduce(
+        (sum, a) =>
+          sum + computeSingleAllocationMeasure(e.width, e.height, a.perimeterMode) * a.multiplier * activeQty,
+        0
+      );
+    };
+
+    const dirSign = sortConfig.dir === 'asc' ? 1 : -1;
     return list.sort((a, b) => {
-      if (sortBy === 'code_desc') {
-        return b.code.localeCompare(a.code, 'zh-Hant', { numeric: true });
+      let cmp = 0;
+      const ua = usageByCode[normalizeCode(a.code) || a.code];
+      const ub = usageByCode[normalizeCode(b.code) || b.code];
+      switch (sortConfig.col) {
+        case 'code':
+          cmp = a.code.localeCompare(b.code, 'zh-Hant', { numeric: true });
+          break;
+        case 'category':
+          cmp = a.category.localeCompare(b.category, 'zh-Hant');
+          break;
+        case 'allocItems': {
+          const aa = a.quoteAllocations?.[0]?.quoteItemName ?? '';
+          const bb = b.quoteAllocations?.[0]?.quoteItemName ?? '';
+          cmp = aa.localeCompare(bb, 'zh-Hant');
+          break;
+        }
+        case 'dimensions':
+          cmp = a.width !== b.width ? a.width - b.width : a.height - b.height;
+          break;
+        case 'formula': {
+          const fa = a.quoteAllocations?.[0]
+            ? `${a.quoteAllocations[0].quoteItemName}:${FORMULA_EXPR[a.quoteAllocations[0].perimeterMode]}`
+            : '';
+          const fb = b.quoteAllocations?.[0]
+            ? `${b.quoteAllocations[0].quoteItemName}:${FORMULA_EXPR[b.quoteAllocations[0].perimeterMode]}`
+            : '';
+          cmp = fa.localeCompare(fb, 'zh-Hant');
+          break;
+        }
+        case 'singleMeasure':
+          cmp = getPrimarySingle(a) - getPrimarySingle(b);
+          break;
+        case 'counts':
+          cmp = (ua?.activeQty ?? 0) - (ub?.activeQty ?? 0);
+          break;
+        case 'totalMeasure':
+          cmp =
+            getRowTotalSum(a, ua?.activeQty ?? 0) -
+            getRowTotalSum(b, ub?.activeQty ?? 0);
+          break;
       }
-      if (sortBy === 'totalM_desc') {
-        const ua = usageByCode[normalizeCode(a.code) || a.code]?.totalM ?? 0;
-        const ub = usageByCode[normalizeCode(b.code) || b.code]?.totalM ?? 0;
-        if (ub !== ua) return ub - ua;
-      }
-      if (sortBy === 'activeQty_desc') {
-        const ua = usageByCode[normalizeCode(a.code) || a.code]?.activeQty ?? 0;
-        const ub = usageByCode[normalizeCode(b.code) || b.code]?.activeQty ?? 0;
-        if (ub !== ua) return ub - ua;
-      }
-      if (sortBy === 'category') {
-        const cmp = a.category.localeCompare(b.category, 'zh-Hant');
-        if (cmp !== 0) return cmp;
-      }
-      if (sortBy === 'width_desc') {
-        if (b.width !== a.width) return b.width - a.width;
-      }
+      if (cmp !== 0) return cmp * dirSign;
       return a.code.localeCompare(b.code, 'zh-Hant', { numeric: true });
     });
-  }, [scheduleDict, search, categoryFilter, sortBy, usageByCode]);
+  }, [
+    scheduleDict,
+    search,
+    selectedCodes,
+    selectedCategories,
+    selectedAllocItems,
+    sortConfig,
+    usageByCode,
+  ]);
 
   const handleCreateCustomCategoryInline = (e: React.FormEvent) => {
     e.preventDefault();
@@ -487,7 +623,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 flex-wrap">
-            {/* Windows Explorer-style Show/Hide Columns & Sort Dropdown */}
+            {/* Column Visibility Dropdown (with at-least-1-frozen-col guard) */}
             <div className="relative">
               <button
                 type="button"
@@ -499,7 +635,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                 }`}
               >
                 <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span>顯示內容與排序</span>
+                <span>顯示欄位</span>
                 <ChevronDown className="w-3.5 h-3.5 opacity-70" />
               </button>
 
@@ -509,58 +645,62 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     className="fixed inset-0 z-30"
                     onClick={() => setViewMenuOpen(false)}
                   />
-                  <div className="absolute right-0 mt-1.5 z-40 w-64 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3 space-y-3">
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-bold text-slate-400 px-1">
+                  <div className="absolute right-0 mt-1.5 z-40 w-60 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3 space-y-2">
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-[11px] font-bold text-slate-400">
                         顯示欄位
-                      </div>
-                      <div className="space-y-1">
-                        {COLUMN_LABELS.map(([key, label]) => (
+                      </span>
+                      <span className="text-[10px] text-slate-500">
+                        前三凍結欄至少保留 1 欄
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      {COLUMN_LABELS.map(([key, label]) => {
+                        const isFrozen =
+                          key === 'code' || key === 'category' || key === 'allocItems';
+                        const lockedLastFrozen =
+                          isFrozen &&
+                          visibleCols[key] &&
+                          visibleFrozenCols.length <= 1;
+                        return (
                           <label
                             key={key}
-                            className="flex items-center justify-between px-2 py-1 rounded-lg hover:bg-slate-800/80 text-xs text-slate-200 cursor-pointer"
+                            className={`flex items-center justify-between px-2 py-1 rounded-lg text-xs ${
+                              lockedLastFrozen
+                                ? 'opacity-60 cursor-not-allowed text-slate-400'
+                                : 'hover:bg-slate-800/80 text-slate-200 cursor-pointer'
+                            }`}
+                            title={
+                              lockedLastFrozen
+                                ? '凍結欄位至少需保留 1 欄，不可全部隱藏'
+                                : undefined
+                            }
                           >
-                            <span>{label}</span>
+                            <span className="flex items-center gap-1.5">
+                              <span>{label}</span>
+                              {isFrozen && (
+                                <span className="text-[9.5px] px-1 py-0.2 rounded bg-slate-800 text-sky-300">
+                                  凍結
+                                </span>
+                              )}
+                            </span>
                             <input
                               type="checkbox"
+                              disabled={lockedLastFrozen}
                               checked={visibleCols[key]}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                if (!checked && lockedLastFrozen) return;
                                 setVisibleCols((prev) => ({
                                   ...prev,
-                                  [key]: e.target.checked,
-                                }))
-                              }
+                                  [key]: checked,
+                                }));
+                              }}
                               className="rounded border-slate-600 bg-slate-950 text-sky-500"
                             />
                           </label>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="border-t border-slate-800 pt-2.5 space-y-1.5">
-                      <div className="text-[11px] font-bold text-slate-400 px-1">
-                        排序方式
-                      </div>
-                      <div className="space-y-1">
-                        {SORT_LABELS.map(([key, label]) => (
-                          <button
-                            key={key}
-                            type="button"
-                            onClick={() => {
-                              setSortBy(key);
-                              setViewMenuOpen(false);
-                            }}
-                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs transition flex items-center justify-between ${
-                              sortBy === key
-                                ? 'bg-sky-500/20 text-sky-300 font-bold'
-                                : 'text-slate-300 hover:bg-slate-800'
-                            }`}
-                          >
-                            <span>{label}</span>
-                            {sortBy === key && <span className="text-sky-400">✓</span>}
-                          </button>
-                        ))}
-                      </div>
+                        );
+                      })}
                     </div>
                   </div>
                 </>
@@ -627,16 +767,31 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </div>
         )}
 
-        {/* Category Filter Pills */}
+        {/* Category Filter Pills (synced single-source with header category filter) */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
           {(['全部', ...allCategories] as const).map((cat) => {
-            const active = categoryFilter === cat;
+            const active =
+              cat === '全部'
+                ? selectedCategories === null
+                : selectedCategories !== null && selectedCategories.has(cat);
             const isCustom = cat !== '全部' && !isDefaultCategory(cat);
             return (
               <button
                 key={cat}
                 type="button"
-                onClick={() => setCategoryFilter(cat)}
+                onClick={() => {
+                  if (cat === '全部') {
+                    setSelectedCategories(null);
+                  } else if (
+                    selectedCategories !== null &&
+                    selectedCategories.size === 1 &&
+                    selectedCategories.has(cat)
+                  ) {
+                    setSelectedCategories(null);
+                  } else {
+                    setSelectedCategories(new Set([cat]));
+                  }
+                }}
                 className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium border transition ${
                   active
                     ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
@@ -705,7 +860,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            if (categoryFilter === cat) setCategoryFilter('全部');
+                            if (selectedCategories?.has(cat)) setSelectedCategories(null);
                             onDeleteCustomCategory(cat);
                           }}
                           title={`刪除未使用的自訂分類「${cat}」`}
@@ -817,46 +972,144 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
         )}
       </div>
 
-      {/* Expandable Dictionary Matrix Table */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-950/80 overflow-hidden shadow-lg shadow-slate-950/40">
+      {/* Active Filter Status Bar */}
+      {hasActiveFilter && (
+        <div className="rounded-xl bg-cyan-950/35 border border-cyan-500/40 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-1.5 flex-wrap text-cyan-200">
+            <Filter className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span className="font-bold">已啟用篩選：</span>
+            {selectedCodes !== null && (
+              <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/40 text-[11px]">
+                編號 ({selectedCodes.size})
+              </span>
+            )}
+            {selectedCategories !== null && (
+              <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/40 text-[11px]">
+                分類 ({selectedCategories.size})
+              </span>
+            )}
+            {selectedAllocItems !== null && (
+              <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/40 text-[11px]">
+                請款品項 ({selectedAllocItems.size})
+              </span>
+            )}
+            <span className="text-slate-400 text-[11px]">
+              顯示 {entries.length} 筆
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={clearAllFilters}
+            className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 text-[11px] font-bold"
+          >
+            一鍵清除篩選
+          </button>
+        </div>
+      )}
+
+      {/* Expandable Dictionary Matrix Table (Sticky Headers + Dynamic 3-Col Freeze) */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-950 overflow-hidden shadow-lg shadow-slate-950/40">
         {entries.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500">
-            找不到符合條件的門窗編號
+          <div className="p-10 text-center text-sm text-slate-500 space-y-2">
+            <div>找不到符合條件的門窗編號</div>
+            {hasActiveFilter && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 text-cyan-300 text-xs font-bold"
+              >
+                清除篩選條件
+              </button>
+            )}
           </div>
         ) : (
           <div
-            className="overflow-x-auto"
+            className="overflow-auto max-h-[70vh]"
             onScroll={() => {
               gestureRef.current.moved = true;
             }}
           >
-            <table className="w-full border-collapse text-xs min-w-[680px] sm:min-w-0">
+            <table className="w-full border-collapse text-xs min-w-[740px] sm:min-w-0">
               <thead>
-                <tr className="bg-slate-900/95 border-b border-slate-800 text-[11px] font-semibold text-slate-400">
-                  <th className="sticky left-0 z-10 bg-slate-900 px-2 py-2.5 text-left whitespace-nowrap border-r border-slate-800/70 w-[64px]">
-                    編號
-                  </th>
-                  {visibleCols.category && (
-                    <th className="px-2 py-2.5 text-left whitespace-nowrap">分類</th>
-                  )}
-                  {visibleCols.allocItems && (
-                    <th className="px-2 py-2.5 text-left whitespace-nowrap">請款品項</th>
-                  )}
-                  {visibleCols.dimensions && (
-                    <th className="px-2 py-2.5 text-left whitespace-nowrap">尺寸 (m)</th>
-                  )}
-                  {visibleCols.formula && (
-                    <th className="px-2 py-2.5 text-left whitespace-nowrap">公式（點擊調整）</th>
-                  )}
-                  {visibleCols.singleMeasure && (
-                    <th className="px-2 py-2.5 text-right whitespace-nowrap">單一個米數</th>
-                  )}
-                  {visibleCols.counts && (
-                    <th className="px-2 py-2.5 text-left whitespace-nowrap">全案 / 忽略 / 實際</th>
-                  )}
-                  {visibleCols.totalMeasure && (
-                    <th className="px-2.5 py-2.5 text-right whitespace-nowrap">總米數 / 才數</th>
-                  )}
+                <tr className="bg-slate-900 border-b border-slate-800 text-[11px] font-semibold text-slate-400">
+                  {(
+                    [
+                      ['code', '編號', 'left'],
+                      ['category', '分類', 'left'],
+                      ['allocItems', '請款品項', 'left'],
+                      ['dimensions', '尺寸 (m)', 'left'],
+                      ['formula', '公式（點擊調整）', 'left'],
+                      ['singleMeasure', '單一個米數', 'right'],
+                      ['counts', '全案 / 忽略 / 實際', 'left'],
+                      ['totalMeasure', '總米數 / 才數', 'right'],
+                    ] as Array<[ScheduleColKey, string, 'left' | 'right']>
+                  ).map(([colKey, colTitle, align]) => {
+                    if (!visibleCols[colKey]) return null;
+                    const isFrozen =
+                      colKey === 'code' ||
+                      colKey === 'category' ||
+                      colKey === 'allocItems';
+                    const isLastFrozen = lastFrozenCol === colKey;
+                    const frozenLeft = isFrozen
+                      ? frozenLeftMap[colKey]
+                      : undefined;
+                    const frozenWidth = isFrozen
+                      ? FROZEN_WIDTHS[colKey]
+                      : undefined;
+                    const isSorted = sortConfig.col === colKey;
+                    const isFiltered =
+                      (colKey === 'code' && selectedCodes !== null) ||
+                      (colKey === 'category' && selectedCategories !== null) ||
+                      (colKey === 'allocItems' && selectedAllocItems !== null);
+
+                    return (
+                      <th
+                        key={colKey}
+                        style={
+                          isFrozen
+                            ? {
+                                left: frozenLeft,
+                                width: frozenWidth,
+                                minWidth: frozenWidth,
+                                maxWidth: frozenWidth,
+                              }
+                            : undefined
+                        }
+                        className={`sticky top-0 ${
+                          isFrozen ? 'z-30' : 'z-20'
+                        } bg-slate-900 px-2 py-2.5 whitespace-nowrap ${
+                          align === 'right' ? 'text-right' : 'text-left'
+                        } ${
+                          isLastFrozen
+                            ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
+                            : isFrozen
+                              ? 'border-r border-slate-800/70'
+                              : ''
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => openHeaderMenu(colKey, e)}
+                          className={`inline-flex items-center gap-1 rounded px-1 py-0.5 transition hover:bg-slate-800 ${
+                            isFiltered || isSorted ? 'text-cyan-300' : 'text-slate-300'
+                          }`}
+                        >
+                          <span>{colTitle}</span>
+                          {isSorted &&
+                            (sortConfig.dir === 'asc' ? (
+                              <ArrowUp className="w-3 h-3 text-cyan-400" />
+                            ) : (
+                              <ArrowDown className="w-3 h-3 text-cyan-400" />
+                            ))}
+                          {isFiltered ? (
+                            <Filter className="w-3 h-3 text-cyan-400 fill-cyan-400/20" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3 opacity-60" />
+                          )}
+                        </button>
+                      </th>
+                    );
+                  })}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
@@ -889,28 +1142,55 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                           : 'hover:bg-slate-900/70'
                       }`}
                     >
-                      {/* 1. 編號 (narrow sticky left, no chevron) */}
-                      <td
-                        className={`sticky left-0 z-10 px-2 py-2 border-r border-slate-800/70 whitespace-nowrap align-top ${
-                          isHot ? 'bg-cyan-950' : 'bg-slate-950/95'
-                        }`}
-                      >
-                        <div className="h-6 flex items-center">
-                          <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight">
-                            {entry.code}
-                          </span>
-                        </div>
-                      </td>
+                      {/* 1. 編號 (dynamic sticky freeze) */}
+                      {visibleCols.code && (
+                        <td
+                          style={{
+                            left: frozenLeftMap.code,
+                            width: FROZEN_WIDTHS.code,
+                            minWidth: FROZEN_WIDTHS.code,
+                            maxWidth: FROZEN_WIDTHS.code,
+                          }}
+                          className={`sticky z-10 px-2 py-2 whitespace-nowrap align-top ${
+                            isHot ? 'bg-cyan-950' : 'bg-slate-950'
+                          } ${
+                            lastFrozenCol === 'code'
+                              ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
+                              : 'border-r border-slate-800/70'
+                          }`}
+                        >
+                          <div className="h-6 flex items-center">
+                            <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight truncate">
+                              {entry.code}
+                            </span>
+                          </div>
+                        </td>
+                      )}
 
-                      {/* 2. 分類 */}
+                      {/* 2. 分類 (dynamic sticky freeze) */}
                       {visibleCols.category && (
-                        <td className="px-2 py-2 whitespace-nowrap align-top">
+                        <td
+                          style={{
+                            left: frozenLeftMap.category,
+                            width: FROZEN_WIDTHS.category,
+                            minWidth: FROZEN_WIDTHS.category,
+                            maxWidth: FROZEN_WIDTHS.category,
+                          }}
+                          className={`sticky z-10 px-2 py-2 whitespace-nowrap align-top ${
+                            isHot ? 'bg-cyan-950' : 'bg-slate-950'
+                          } ${
+                            lastFrozenCol === 'category'
+                              ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
+                              : 'border-r border-slate-800/70'
+                          }`}
+                        >
                           <div className="h-6 flex items-center">
                             <span
-                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border truncate max-w-[112px] ${getCategoryBadgeClass(
                                 entry.category,
                                 customCategories
                               )}`}
+                              title={entry.category}
                             >
                               {entry.category}
                             </span>
@@ -918,9 +1198,23 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         </td>
                       )}
 
-                      {/* 3. 請款品項 (line-by-line aligned) */}
+                      {/* 3. 請款品項 (dynamic sticky freeze, line-by-line aligned) */}
                       {visibleCols.allocItems && (
-                        <td className="px-2 py-2 whitespace-nowrap align-top">
+                        <td
+                          style={{
+                            left: frozenLeftMap.allocItems,
+                            width: FROZEN_WIDTHS.allocItems,
+                            minWidth: FROZEN_WIDTHS.allocItems,
+                            maxWidth: FROZEN_WIDTHS.allocItems,
+                          }}
+                          className={`sticky z-10 px-2 py-2 whitespace-nowrap align-top ${
+                            isHot ? 'bg-cyan-950' : 'bg-slate-950'
+                          } ${
+                            lastFrozenCol === 'allocItems'
+                              ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
+                              : 'border-r border-slate-800/70'
+                          }`}
+                        >
                           {allocs.length === 0 ? (
                             <div className="h-6 flex items-center text-[11px] text-slate-500">
                               -
@@ -930,7 +1224,8 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                               {allocs.map((a) => (
                                 <div
                                   key={a.id}
-                                  className="h-6 leading-6 flex items-center text-[11px] font-semibold text-slate-200"
+                                  className="h-6 leading-6 flex items-center text-[11px] font-semibold text-slate-200 truncate"
+                                  title={a.quoteItemName}
                                 >
                                   {a.quoteItemName}
                                 </div>
@@ -1172,6 +1467,138 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* Portal Header Sort & Checkbox Filter Menu */}
+      {headerMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <>
+            <div
+              className="fixed inset-0 z-50"
+              onClick={() => setHeaderMenu(null)}
+            />
+            <div
+              style={{ top: headerMenu.top, left: headerMenu.left }}
+              onClick={(e) => e.stopPropagation()}
+              className="fixed z-50 w-64 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3 space-y-2.5 text-xs"
+            >
+              <div className="space-y-1">
+                <div className="text-[10.5px] font-bold text-slate-400 px-1">
+                  排序方式
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSortConfig({ col: headerMenu.col, dir: 'asc' });
+                    setHeaderMenu(null);
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 transition ${
+                    sortConfig.col === headerMenu.col && sortConfig.dir === 'asc'
+                      ? 'bg-cyan-500/20 text-cyan-200 font-bold'
+                      : 'text-slate-200 hover:bg-slate-800'
+                  }`}
+                >
+                  <ArrowUp className="w-3.5 h-3.5" />
+                  升冪排序（小 → 大 / A → Z）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSortConfig({ col: headerMenu.col, dir: 'desc' });
+                    setHeaderMenu(null);
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 transition ${
+                    sortConfig.col === headerMenu.col && sortConfig.dir === 'desc'
+                      ? 'bg-cyan-500/20 text-cyan-200 font-bold'
+                      : 'text-slate-200 hover:bg-slate-800'
+                  }`}
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                  降冪排序（大 → 小 / Z → A）
+                </button>
+              </div>
+
+              {(headerMenu.col === 'code' ||
+                headerMenu.col === 'category' ||
+                headerMenu.col === 'allocItems') && (() => {
+                const col = headerMenu.col;
+                const options =
+                  col === 'code'
+                    ? codeOptions
+                    : col === 'category'
+                      ? categoryOptions
+                      : allocItemOptions;
+                const activeSet =
+                  col === 'code'
+                    ? selectedCodes
+                    : col === 'category'
+                      ? selectedCategories
+                      : selectedAllocItems;
+                const setFn =
+                  col === 'code'
+                    ? setSelectedCodes
+                    : col === 'category'
+                      ? setSelectedCategories
+                      : setSelectedAllocItems;
+
+                return (
+                  <div className="border-t border-slate-800 pt-2 space-y-1.5">
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-[10.5px] font-bold text-slate-400">
+                        顯示項目勾選
+                      </span>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setFn(null)}
+                          className="text-sky-400 hover:underline font-semibold"
+                        >
+                          全選
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setFn(new Set())}
+                          className="text-rose-300 hover:underline font-semibold"
+                        >
+                          清除
+                        </button>
+                      </div>
+                    </div>
+                    <div className="max-h-44 overflow-y-auto space-y-0.5 pr-1">
+                      {options.map((opt) => {
+                        const checked = activeSet === null || activeSet.has(opt);
+                        return (
+                          <label
+                            key={opt}
+                            className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-slate-800/80 text-slate-200 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                const isChecked = e.target.checked;
+                                setFn((prev) => {
+                                  const next =
+                                    prev === null ? new Set(options) : new Set(prev);
+                                  if (isChecked) next.add(opt);
+                                  else next.delete(opt);
+                                  return next.size === options.length ? null : next;
+                                });
+                              }}
+                              className="rounded border-slate-600 bg-slate-950 text-cyan-500"
+                            />
+                            <span className="truncate">{opt}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          </>,
+          document.body
+        )}
 
       {/* Compact Formula Editor Modal (Opened on tapping a formula row) */}
       {editingAlloc && (() => {
