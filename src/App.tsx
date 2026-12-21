@@ -1690,38 +1690,53 @@ export function App() {
           {/* Right: Compact Action Buttons */}
           <div className="flex items-center gap-1.5 shrink-0">
             {/* Compact Status Light Pill (Visible on ALL viewports: 🟢 Online / 🟠 Offline) */}
-            <button
-              type="button"
-              onClick={handleEngineLightClick}
-              aria-label={isEngineOnline ? '電腦在線・可傳圖' : '電腦離線・暫停上傳'}
-              title={
-                isEngineOnline
-                  ? `🟢 電腦在線（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}），點擊重新偵測`
-                  : '🟠 電腦離線・暫停上傳（點擊查看說明與重測）'
-              }
-              className={`px-2 sm:px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 transition ${
-                isEngineOnline
-                  ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 hover:bg-emerald-500/25'
-                  : 'bg-amber-500/15 border-amber-500/45 text-amber-300 hover:bg-amber-500/25'
-              }`}
-            >
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  engineInfo.state === 'checking'
-                    ? 'bg-sky-400 animate-ping'
-                    : isEngineOnline
-                      ? 'bg-emerald-400'
-                      : 'bg-amber-400'
-                }`}
-              />
-              <span className="hidden lg:inline">
-                {engineInfo.state === 'checking'
-                  ? '偵測中...'
-                  : isEngineOnline
-                    ? '電腦在線・可傳圖'
-                    : '電腦離線・暫停上傳'}
-              </span>
-            </button>
+            {(() => {
+              const bv = engineInfo.backendVersion
+                ? engineInfo.backendVersion.startsWith('v')
+                  ? engineInfo.backendVersion
+                  : `v${engineInfo.backendVersion}`
+                : '';
+              const onlineTitle =
+                bv || engineInfo.startedAt || engineInfo.geminiModel
+                  ? `後端版本：${bv || '未知'}｜啟動時間：${engineInfo.startedAt || '未知'}｜AI 模型：${engineInfo.geminiModel || '未知'}（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}，點擊重新偵測）`
+                  : `🟢 電腦在線（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}），點擊重新偵測`;
+              return (
+                <button
+                  type="button"
+                  onClick={handleEngineLightClick}
+                  aria-label={isEngineOnline ? '電腦在線・可傳圖' : '電腦離線・暫停上傳'}
+                  title={
+                    isEngineOnline
+                      ? onlineTitle
+                      : '🟠 電腦離線・暫停上傳（點擊查看說明與重測）'
+                  }
+                  className={`px-2 sm:px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 transition whitespace-nowrap ${
+                    isEngineOnline
+                      ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 hover:bg-emerald-500/25'
+                      : 'bg-amber-500/15 border-amber-500/45 text-amber-300 hover:bg-amber-500/25'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      engineInfo.state === 'checking'
+                        ? 'bg-sky-400 animate-ping'
+                        : isEngineOnline
+                          ? 'bg-emerald-400'
+                          : 'bg-amber-400'
+                    }`}
+                  />
+                  <span className="hidden lg:inline whitespace-nowrap">
+                    {engineInfo.state === 'checking'
+                      ? '偵測中...'
+                      : isEngineOnline
+                        ? bv
+                          ? `電腦在線 · 後端 ${bv}`
+                          : '電腦在線・可傳圖'
+                        : '電腦離線・暫停上傳'}
+                  </span>
+                </button>
+              );
+            })()}
 
             {/* Unified Project Assets Button & AI Audit Center Button */}
             <button
@@ -2146,6 +2161,8 @@ export function App() {
           });
         }}
         onNotify={showToast}
+        backendVersion={engineInfo.backendVersion}
+        geminiModel={engineInfo.geminiModel}
       />
 
       {/* Vector PDF basemap replacement (standard floor, background only) */}

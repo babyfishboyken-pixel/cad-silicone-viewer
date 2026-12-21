@@ -66,6 +66,8 @@ interface AiAuditCenterDrawerProps {
   onJumpCategoryAudit: () => void;
   onApplyDimension: (code: string, widthM: number, heightM: number) => void;
   onNotify?: (type: 'success' | 'error' | 'info', text: string) => void;
+  backendVersion?: string;
+  geminiModel?: string;
 }
 
 export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
@@ -80,6 +82,8 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
   onJumpCategoryAudit,
   onApplyDimension,
   onNotify,
+  backendVersion,
+  geminiModel,
 }) => {
   const [pdfStatus, setPdfStatus] = useState<DoorWindowPdfStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
@@ -383,9 +387,21 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
             <ShieldCheck className="w-5 h-5 text-cyan-400 shrink-0" />
             <div>
               <h2 className="text-sm font-extrabold text-white">AI 核對中心</h2>
-              <p className="text-[11px] text-slate-400 truncate max-w-[260px]">
-                案場：{projectName || '未命名案場'}
-              </p>
+              <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                <p className="text-[11px] text-slate-400 truncate max-w-[200px]">
+                  案場：{projectName || '未命名案場'}
+                </p>
+                {backendVersion && (
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800/90 border border-slate-700 text-slate-300">
+                    後端 {backendVersion.startsWith('v') ? backendVersion : `v${backendVersion}`}
+                  </span>
+                )}
+                {geminiModel && (
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-800/90 border border-slate-700 text-cyan-300/90">
+                    {geminiModel}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
           <button

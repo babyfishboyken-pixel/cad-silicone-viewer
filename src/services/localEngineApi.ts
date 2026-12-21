@@ -15,12 +15,18 @@ export interface EngineConnectionInfo {
   state: EngineProbeState;
   activeUrl: string | null;
   channel: 'local' | 'remote' | null;
+  backendVersion?: string;
+  startedAt?: string;
+  geminiModel?: string;
 }
 
 export interface EngineHealthResponse {
   ok: boolean;
   service?: string;
   oda_ready: boolean;
+  backend_version?: string;
+  started_at?: string;
+  gemini_model?: string;
 }
 
 export function normalizeBaseUrl(raw?: string): string {
@@ -92,6 +98,18 @@ async function checkHealthOnce(
       ok: true,
       service: data.service,
       oda_ready: Boolean(data.oda_ready ?? data.oda_exists),
+      backend_version:
+        typeof data.backend_version === 'string' && data.backend_version.trim()
+          ? data.backend_version.trim()
+          : undefined,
+      started_at:
+        typeof data.started_at === 'string' && data.started_at.trim()
+          ? data.started_at.trim()
+          : undefined,
+      gemini_model:
+        typeof data.gemini_model === 'string' && data.gemini_model.trim()
+          ? data.gemini_model.trim()
+          : undefined,
     };
   } catch {
     return null;
@@ -118,6 +136,9 @@ export async function probeEngineOnce(
         state: 'online',
         activeUrl: LOCAL_ENGINE_BASE_URL,
         channel: 'local',
+        backendVersion: localHealth.backend_version,
+        startedAt: localHealth.started_at,
+        geminiModel: localHealth.gemini_model,
       };
     }
   }
@@ -129,6 +150,9 @@ export async function probeEngineOnce(
         state: 'online',
         activeUrl: cleanRemote,
         channel: 'remote',
+        backendVersion: remoteHealth.backend_version,
+        startedAt: remoteHealth.started_at,
+        geminiModel: remoteHealth.gemini_model,
       };
     }
   }
