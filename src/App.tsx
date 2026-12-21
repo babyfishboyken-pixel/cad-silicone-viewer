@@ -6,9 +6,7 @@ import {
   Building2,
   Calculator,
   CheckCircle2,
-  Cloud,
   CloudOff,
-  Download,
   FolderOpen,
   Map as MapIcon,
   RefreshCw,
@@ -670,14 +668,6 @@ export function App() {
   }, []);
 
   const isEngineOnline = engineInfo.state === 'online' && Boolean(engineInfo.activeUrl);
-
-  const handleEngineLightClick = () => {
-    if (isEngineOnline) {
-      void runSingleEngineProbe(gasConfig.engineUrl, true);
-    } else {
-      setOfflineTipOpen((prev) => !prev);
-    }
-  };
 
   const handleDwgImportClick = () => {
     if (isEngineOnline) {
@@ -1805,79 +1795,21 @@ export function App() {
               </span>
             ) : (
               Boolean(gasConfig.url) &&
-              (syncStatus === 'syncing_list' ? (
+              (syncStatus === 'syncing_list' || syncStatus === 'fetching_project') && (
                 <span
-                  aria-label="雲端同步清單中"
+                  aria-label="雲端載入中"
                   className="hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-sky-500/15 border-sky-500/40 text-sky-300"
                 >
                   <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                  同步清單中...
+                  {syncStatus === 'syncing_list' ? '同步清單中...' : '載入案場中...'}
                 </span>
-              ) : syncStatus === 'fetching_project' ? (
-                <span
-                  aria-label="載入案場中"
-                  className="hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-sky-500/15 border-sky-500/40 text-sky-300"
-                >
-                  <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                  載入案場中...
-                </span>
-              ) : savingCloud || autoSaveState === 'saving' ? (
-                <span
-                  aria-label="雲端同步中"
-                  className="hidden sm:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-sky-500/15 border-sky-500/45 text-sky-300"
-                >
-                  <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                  雲端同步中…
-                </span>
-              ) : autoSaveState === 'error' ? (
-                <button
-                  type="button"
-                  onClick={() => void handleSaveToCloud(undefined, false, false)}
-                  title={autoSaveError || '雲端同步失敗，點擊立即重試'}
-                  aria-label="同步失敗，點此重試"
-                  className="inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/50 text-rose-300 transition"
-                >
-                  <AlertCircle className="w-2.5 h-2.5" />
-                  同步失敗，點此重試
-                </button>
-              ) : hasUnsavedChanges || autoSaveState === 'pending' ? (
-                <span
-                  aria-label="有變更，3秒後自動儲存"
-                  className="hidden sm:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-amber-500/15 border-amber-500/45 text-amber-300"
-                >
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                  有變更（3秒後自動儲存…）
-                </span>
-              ) : syncStatus === 'offline' ? (
-                <span
-                  aria-label="本機快取"
-                  className="hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-amber-500/15 border-amber-500/40 text-amber-300"
-                >
-                  <CloudOff className="w-2.5 h-2.5" />
-                  本機快取
-                </span>
-              ) : (
-                <span
-                  aria-label="雲端已同步"
-                  title={
-                    lastCloudSyncDisplay
-                      ? `最後同步時間：${lastCloudSyncDisplay}`
-                      : lastSyncedUpdatedAt
-                        ? `最後同步：${lastSyncedUpdatedAt}`
-                        : '雲端已同步'
-                  }
-                  className="hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
-                >
-                  <Cloud className="w-2.5 h-2.5" />
-                  雲端已同步
-                </span>
-              ))
+              )
             )}
           </div>
 
           {/* Right: Compact Action Buttons */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Compact Status Light Pill (Visible on ALL viewports: 🟢 Online / 🟠 Offline) */}
+            {/* Unified Project Assets + Engine Online/Offline Indicator */}
             {(() => {
               const bv = engineInfo.backendVersion
                 ? engineInfo.backendVersion.startsWith('v')
@@ -1886,22 +1818,22 @@ export function App() {
                 : '';
               const onlineTitle =
                 bv || engineInfo.startedAt || engineInfo.geminiModel
-                  ? `後端版本：${bv || '未知'}｜啟動時間：${engineInfo.startedAt || '未知'}｜AI 模型：${engineInfo.geminiModel || '未知'}（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}，點擊重新偵測）`
-                  : `🟢 電腦在線（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}），點擊重新偵測`;
+                  ? `後端版本：${bv || '未知'}｜啟動時間：${engineInfo.startedAt || '未知'}｜AI 模型：${engineInfo.geminiModel || '未知'}（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}）— 點擊管理專案圖資`
+                  : `🟢 電腦在線（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}）— 點擊管理專案圖資`;
               return (
                 <button
                   type="button"
-                  onClick={handleEngineLightClick}
-                  aria-label={isEngineOnline ? '電腦在線・可傳圖' : '電腦離線・暫停上傳'}
+                  onClick={() => setProjectAssetsOpen(true)}
+                  aria-label="專案圖資"
                   title={
                     isEngineOnline
                       ? onlineTitle
-                      : '🟠 電腦離線・暫停上傳（點擊查看說明與重測）'
+                      : '🟠 電腦離線・暫停上傳與本機解析（仍可檢視說明）'
                   }
-                  className={`px-2 sm:px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 transition whitespace-nowrap ${
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap ${
                     isEngineOnline
-                      ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300 hover:bg-emerald-500/25'
-                      : 'bg-amber-500/15 border-amber-500/45 text-amber-300 hover:bg-amber-500/25'
+                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/45 text-emerald-200'
+                      : 'bg-slate-900/80 hover:bg-slate-800 border-amber-500/45 text-slate-300'
                   }`}
                 >
                   <span
@@ -1913,39 +1845,16 @@ export function App() {
                           : 'bg-amber-400'
                     }`}
                   />
-                  <span className="hidden lg:inline whitespace-nowrap">
-                    {engineInfo.state === 'checking'
-                      ? '偵測中...'
-                      : isEngineOnline
-                        ? bv
-                          ? `電腦在線 · 後端 ${bv}`
-                          : '電腦在線・可傳圖'
-                        : '電腦離線・暫停上傳'}
-                  </span>
+                  <FolderOpen className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">專案圖資</span>
                 </button>
               );
             })()}
-
-            {/* Unified Project Assets Button & AI Audit Center Button */}
-            <button
-              type="button"
-              onClick={() => setProjectAssetsOpen(true)}
-              aria-label="專案圖資"
-              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
-                isEngineOnline
-                  ? 'bg-sky-500 hover:bg-sky-400 text-slate-950 border-sky-300 shadow-md shadow-sky-950/50'
-                  : 'bg-slate-900/70 text-slate-300 border-slate-700 hover:text-white'
-              }`}
-              title="管理平面圖 DWG、門窗詳圖 DWG、PDF 底圖與門窗表 PDF"
-            >
-              <FolderOpen className="w-4 h-4" />
-              <span className="hidden sm:inline">專案圖資</span>
-            </button>
             <button
               type="button"
               onClick={() => setAuditCenterOpen(true)}
               aria-label="AI 核對中心"
-              className="px-2.5 sm:px-3 py-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-xs font-bold flex items-center gap-1.5 transition"
+              className="px-2.5 sm:px-3 py-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap"
               title="門窗表 PDF 尺寸核對與標準層分類健檢"
             >
               <ShieldCheck className="w-4 h-4" />
@@ -1962,37 +1871,73 @@ export function App() {
               <span className="hidden lg:inline">重整</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => void handleSaveToCloud()}
-              disabled={savingCloud}
-              className={`relative px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
-                hasUnsavedChanges
-                  ? 'bg-sky-500 hover:bg-sky-400 text-slate-950 border-sky-300 shadow-lg shadow-sky-950/60'
-                  : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700'
-              }`}
-              title="儲存至雲端 Google 試算表"
-            >
-              <Save className="w-4 h-4" />
-              <span className="hidden sm:inline">{savingCloud ? '儲存中...' : '儲存至雲端'}</span>
-              {hasUnsavedChanges && (
-                <span
-                  className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-orange-500 ring-2 ring-slate-950 animate-pulse"
-                  aria-label="尚有未儲存變更"
-                />
-              )}
-            </button>
+            {/* Unified Cloud Sync Status + Save to Cloud Button */}
+            {(() => {
+              const isErr = !isDemoMode && Boolean(gasConfig.url) && autoSaveState === 'error';
+              const isSavingOrPending =
+                !isDemoMode &&
+                Boolean(gasConfig.url) &&
+                (savingCloud ||
+                  autoSaveState === 'saving' ||
+                  hasUnsavedChanges ||
+                  autoSaveState === 'pending');
+              const isSynced =
+                !isDemoMode && Boolean(gasConfig.url) && !isErr && !isSavingOrPending;
 
-            <button
-              type="button"
-              onClick={() => void handleExportExcel()}
-              disabled={exportingExcel}
-              className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center gap-1.5 transition"
-              title="匯出活公式 Excel (.xlsx)"
-            >
-              <Download className={`w-4 h-4 ${exportingExcel ? 'animate-bounce' : ''}`} />
-              <span className="hidden sm:inline">{exportingExcel ? '產出中...' : '匯出 Excel'}</span>
-            </button>
+              const btnClass = isErr
+                ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/55 text-rose-200'
+                : isSavingOrPending
+                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-300 shadow-md shadow-amber-950/40'
+                  : isSynced
+                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/45 text-emerald-300'
+                    : hasUnsavedChanges
+                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-300'
+                      : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700';
+
+              const btnTitle = isErr
+                ? autoSaveError || '雲端同步失敗，點擊立即重試'
+                : savingCloud || autoSaveState === 'saving'
+                  ? '雲端同步中…'
+                  : hasUnsavedChanges || autoSaveState === 'pending'
+                    ? '有變更（3秒後自動儲存），點擊可立即儲存至雲端'
+                    : lastCloudSyncDisplay
+                      ? `最後同步時間：${lastCloudSyncDisplay}，點擊可手動儲存`
+                      : lastSyncedUpdatedAt
+                        ? `最後同步：${lastSyncedUpdatedAt}，點擊可手動儲存`
+                        : '儲存至雲端 Google 試算表';
+
+              return (
+                <button
+                  type="button"
+                  onClick={() => void handleSaveToCloud(undefined, false, false)}
+                  disabled={savingCloud}
+                  className={`relative px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap ${btnClass}`}
+                  title={btnTitle}
+                >
+                  {savingCloud || autoSaveState === 'saving' ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Save className="w-4 h-4" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {isErr
+                      ? '同步失敗・重試'
+                      : savingCloud || autoSaveState === 'saving'
+                        ? '儲存中...'
+                        : '儲存至雲端'}
+                  </span>
+                  {(hasUnsavedChanges || autoSaveState === 'pending') &&
+                    !savingCloud &&
+                    autoSaveState !== 'saving' &&
+                    !isErr && (
+                      <span
+                        className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-300 ring-2 ring-slate-950 animate-pulse"
+                        aria-label="尚有未儲存變更"
+                      />
+                    )}
+                </button>
+              );
+            })()}
 
             <button
               type="button"
@@ -2243,6 +2188,8 @@ export function App() {
             onOpenQuoteManager={() => setQuoteManagerOpen(true)}
             onSyncPriceToQuoteTemplate={handleSyncPriceToQuoteTemplate}
             onOpenEquipmentTab={() => setActiveTab('equipment')}
+            onExportExcel={() => void handleExportExcel()}
+            exportingExcel={exportingExcel}
           />
         )}
       </main>

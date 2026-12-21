@@ -4,6 +4,7 @@ import {
   Calculator,
   Check,
   ChevronRight,
+  Download,
   FileSpreadsheet,
   Pencil,
   RefreshCw,
@@ -72,6 +73,8 @@ interface BillingTabProps {
   onOpenQuoteManager: () => void;
   onSyncPriceToQuoteTemplate: (item: BillingItemConfig) => Promise<void>;
   onOpenEquipmentTab: () => void;
+  onExportExcel?: () => void;
+  exportingExcel?: boolean;
 }
 
 export const BillingTab: React.FC<BillingTabProps> = ({
@@ -89,6 +92,8 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   onOpenQuoteManager,
   onSyncPriceToQuoteTemplate,
   onOpenEquipmentTab,
+  onExportExcel,
+  exportingExcel = false,
 }) => {
   const [activeSheetTab, setActiveSheetTab] = useState<'summary' | string>('summary');
   const [editingItem, setEditingItem] = useState<BillingItemConfig | null>(null);
@@ -334,7 +339,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
           className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/45 text-violet-200 text-xs font-extrabold whitespace-nowrap transition"
         >
           <Settings className="w-3.5 h-3.5" />
-          ⚙️ 管理建商報價單
+          報價單
         </button>
       </div>
 
@@ -368,8 +373,20 @@ export const BillingTab: React.FC<BillingTabProps> = ({
           <div className="text-3xl sm:text-4xl font-mono font-extrabold text-sky-200 tracking-tight mt-1.5">
             ${summary.self_total_with_tax.toLocaleString()}
           </div>
-          <div className="text-[11px] text-slate-500 mt-1">
-            所有啟用之門窗與設備品項即時加總
+          <div className="text-[11px] text-slate-500 mt-1 flex items-center justify-between gap-2 flex-wrap">
+            <span>所有啟用之門窗與設備品項即時加總</span>
+            {onExportExcel && (
+              <button
+                type="button"
+                onClick={onExportExcel}
+                disabled={exportingExcel}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-bold transition"
+                title="匯出活公式 Excel 請款單 (.xlsx)"
+              >
+                <Download className={`w-4 h-4 ${exportingExcel ? 'animate-bounce' : ''}`} />
+                <span>{exportingExcel ? '產出中...' : '請款單'}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

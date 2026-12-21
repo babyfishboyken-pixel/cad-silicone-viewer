@@ -2,13 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom';
 import {
   ChevronDown,
-  ChevronRight,
   Eye,
   EyeOff,
   MapPin,
   Plus,
   Ruler,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Tag,
   Trash2,
@@ -85,7 +85,49 @@ const ALLOC_UNIT: Record<PerimeterMode, string> = {
   area_cai: '才',
   count: '樘',
 };
+const FORMULA_EXPR: Record<PerimeterMode, string> = {
+  four_sides: '(高+寬)*2',
+  three_sides: '(高*2+寬)',
+  area_cai: '(高*寬*10.89)',
+  count: '1',
+};
 const SWIPE_THRESHOLD_PX = 8;
+
+type ScheduleColKey =
+  | 'category'
+  | 'allocItems'
+  | 'dimensions'
+  | 'formula'
+  | 'singleMeasure'
+  | 'counts'
+  | 'totalMeasure';
+
+type ScheduleSortKey =
+  | 'code_asc'
+  | 'code_desc'
+  | 'totalM_desc'
+  | 'activeQty_desc'
+  | 'category'
+  | 'width_desc';
+
+const COLUMN_LABELS: Array<[ScheduleColKey, string]> = [
+  ['category', '分類'],
+  ['allocItems', '請款品項'],
+  ['dimensions', '尺寸'],
+  ['formula', '公式'],
+  ['singleMeasure', '單一個米數'],
+  ['counts', '全案 / 忽略 / 實際'],
+  ['totalMeasure', '總米數 / 才數'],
+];
+
+const SORT_LABELS: Array<[ScheduleSortKey, string]> = [
+  ['code_asc', '編號 (A → Z)'],
+  ['code_desc', '編號 (Z → A)'],
+  ['totalM_desc', '總米數 (高 → 低)'],
+  ['activeQty_desc', '實際樘數 (高 → 低)'],
+  ['category', '分類名稱'],
+  ['width_desc', '寬度 (大 → 小)'],
+];
 
 export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   scheduleDict,
@@ -105,8 +147,19 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onOpenAuditCenter,
 }) => {
   const [search, setSearch] = useState('');
+  const [showSearch, setShowSearch] = useState(false);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const [sortBy, setSortBy] = useState<ScheduleSortKey>('code_asc');
+  const [visibleCols, setVisibleCols] = useState<Record<ScheduleColKey, boolean>>({
+    category: true,
+    allocItems: true,
+    dimensions: true,
+    formula: true,
+    singleMeasure: true,
+    counts: true,
+    totalMeasure: true,
+  });
   const [categoryFilter, setCategoryFilter] = useState<'全部' | DoorCategory>('全部');
-  const [expandedCode, setExpandedCode] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
 
   // Distribution detail modal state
@@ -184,24 +237,29 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   const [editingAlloc, setEditingAlloc] = useState<{
     code: string;
     allocId: string;
+    itemName: string;
     mode: PerimeterMode;
     multDraft: string;
   } | null>(null);
 
-  const toggleAllocEdit = (code: string, a: QuoteAllocation) => {
-    setEditingAlloc((prev) =>
-      prev && prev.code === code && prev.allocId === a.id
-        ? null
-        : { code, allocId: a.id, mode: a.perimeterMode, multDraft: String(a.multiplier) }
-    );
+  const openAllocEdit = (code: string, a: QuoteAllocation) => {
+    setEditingAlloc({
+      code,
+      allocId: a.id,
+      itemName: a.quoteItemName,
+      mode: a.perimeterMode,
+      multDraft: String(a.multiplier),
+    });
   };
 
-  const applyAllocEdit = (entry: ScheduleEntry) => {
+  const applyAllocEdit = () => {
     if (!editingAlloc) return;
+    const targetEntry = findScheduleEntry(scheduleDict, editingAlloc.code)?.entry;
+    if (!targetEntry) return;
     const mult = parseFloat(editingAlloc.multDraft);
     if (!Number.isFinite(mult) || mult < 0) return;
-    onUpdateEntry(entry.code, {
-      quoteAllocations: (entry.quoteAllocations ?? []).map((a) =>
+    onUpdateEntry(targetEntry.code, {
+      quoteAllocations: (targetEntry.quoteAllocations ?? []).map((a) =>
         a.id === editingAlloc.allocId
           ? { ...a, perimeterMode: editingAlloc.mode, multiplier: mult }
           : a
@@ -327,21 +385,43 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
 
   const entries = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return Object.values(scheduleDict)
-      .filter((entry) => {
-        if (categoryFilter !== '全部' && entry.category !== categoryFilter) {
-          return false;
-        }
-        if (!q) return true;
-        return (
-          entry.code.toLowerCase().includes(q) ||
-          (entry.label || '').toLowerCase().includes(q) ||
-          entry.category.toLowerCase().includes(q) ||
-          (entry.note || '').toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => a.code.localeCompare(b.code, 'zh-Hant', { numeric: true }));
-  }, [scheduleDict, search, categoryFilter]);
+    const list = Object.values(scheduleDict).filter((entry) => {
+      if (categoryFilter !== '全部' && entry.category !== categoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        entry.code.toLowerCase().includes(q) ||
+        (entry.label || '').toLowerCase().includes(q) ||
+        entry.category.toLowerCase().includes(q) ||
+        (entry.note || '').toLowerCase().includes(q)
+      );
+    });
+
+    return list.sort((a, b) => {
+      if (sortBy === 'code_desc') {
+        return b.code.localeCompare(a.code, 'zh-Hant', { numeric: true });
+      }
+      if (sortBy === 'totalM_desc') {
+        const ua = usageByCode[normalizeCode(a.code) || a.code]?.totalM ?? 0;
+        const ub = usageByCode[normalizeCode(b.code) || b.code]?.totalM ?? 0;
+        if (ub !== ua) return ub - ua;
+      }
+      if (sortBy === 'activeQty_desc') {
+        const ua = usageByCode[normalizeCode(a.code) || a.code]?.activeQty ?? 0;
+        const ub = usageByCode[normalizeCode(b.code) || b.code]?.activeQty ?? 0;
+        if (ub !== ua) return ub - ua;
+      }
+      if (sortBy === 'category') {
+        const cmp = a.category.localeCompare(b.category, 'zh-Hant');
+        if (cmp !== 0) return cmp;
+      }
+      if (sortBy === 'width_desc') {
+        if (b.width !== a.width) return b.width - a.width;
+      }
+      return a.code.localeCompare(b.code, 'zh-Hant', { numeric: true });
+    });
+  }, [scheduleDict, search, categoryFilter, sortBy, usageByCode]);
 
   const handleCreateCustomCategoryInline = (e: React.FormEvent) => {
     e.preventDefault();
@@ -379,91 +459,196 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     setNewCode('');
     setNewLabel('');
     setShowAddForm(false);
-    setExpandedCode(code);
   };
 
   return (
     <div className="space-y-4 pb-6">
-      {/* Header & Search */}
-      <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div>
+      {/* Header & Collapsible Search + View/Sort Controls */}
+      <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 sm:p-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
             <h2 className="text-base font-bold text-slate-100 flex items-center gap-2">
               <Ruler className="w-4 h-4 text-sky-400" />
               鋁門窗細項
             </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              修改門窗寬高、工項分類或室內側開關，即時連動重算全案米數、才數與請款金額
-            </p>
+            <button
+              type="button"
+              onClick={() => setShowSearch((v) => !v)}
+              aria-label="展開或收合編號搜尋"
+              title="搜尋門窗編號"
+              className={`p-1.5 rounded-lg border text-xs transition ${
+                showSearch || search.trim()
+                  ? 'bg-sky-500/20 border-sky-400/60 text-sky-300'
+                  : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+            </button>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {/* Windows Explorer-style Show/Hide Columns & Sort Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setViewMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition ${
+                  viewMenuOpen
+                    ? 'bg-slate-800 border-sky-400/60 text-sky-200'
+                    : 'bg-slate-950/80 hover:bg-slate-800 border-slate-700/80 text-slate-300'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>顯示內容與排序</span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+              </button>
+
+              {viewMenuOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    onClick={() => setViewMenuOpen(false)}
+                  />
+                  <div className="absolute right-0 mt-1.5 z-40 w-64 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3 space-y-3">
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-bold text-slate-400 px-1">
+                        顯示欄位
+                      </div>
+                      <div className="space-y-1">
+                        {COLUMN_LABELS.map(([key, label]) => (
+                          <label
+                            key={key}
+                            className="flex items-center justify-between px-2 py-1 rounded-lg hover:bg-slate-800/80 text-xs text-slate-200 cursor-pointer"
+                          >
+                            <span>{label}</span>
+                            <input
+                              type="checkbox"
+                              checked={visibleCols[key]}
+                              onChange={(e) =>
+                                setVisibleCols((prev) => ({
+                                  ...prev,
+                                  [key]: e.target.checked,
+                                }))
+                              }
+                              className="rounded border-slate-600 bg-slate-950 text-sky-500"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-slate-800 pt-2.5 space-y-1.5">
+                      <div className="text-[11px] font-bold text-slate-400 px-1">
+                        排序方式
+                      </div>
+                      <div className="space-y-1">
+                        {SORT_LABELS.map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => {
+                              setSortBy(key);
+                              setViewMenuOpen(false);
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs transition flex items-center justify-between ${
+                              sortBy === key
+                                ? 'bg-sky-500/20 text-sky-300 font-bold'
+                                : 'text-slate-300 hover:bg-slate-800'
+                            }`}
+                          >
+                            <span>{label}</span>
+                            {sortBy === key && <span className="text-sky-400">✓</span>}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
             {onOpenAuditCenter && (
               <button
                 type="button"
                 onClick={onOpenAuditCenter}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/35 text-xs font-bold transition"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/35 text-xs font-bold transition"
               >
-                <Sparkles className="w-4 h-4" />
+                <Sparkles className="w-3.5 h-3.5" />
                 AI 尺寸核對
               </button>
             )}
+
             <button
+              type="button"
               onClick={() => setShowAddForm((v) => !v)}
-              className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-xs font-semibold transition"
+              title="新增門窗編號"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl bg-slate-950/70 hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-slate-800 text-[11px] font-semibold transition"
             >
-              <Plus className="w-4 h-4" />
-              新增編號
+              <Plus className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">新增編號</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCatManager((v) => !v)}
+              title="管理自訂工項分類"
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-xl border text-[11px] font-semibold transition ${
+                showCatManager
+                  ? 'bg-orange-500/20 text-orange-200 border-orange-500/50'
+                  : 'bg-slate-950/70 hover:bg-slate-800 text-slate-400 hover:text-slate-200 border-slate-800'
+              }`}
+            >
+              <Tag className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">分類</span>
             </button>
           </div>
         </div>
 
-        <div className="relative">
-          <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜尋編號（如 W1、D3、FD1）或名稱..."
-            className="w-full rounded-xl bg-slate-950 border border-slate-800 pl-10 pr-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
-          />
-        </div>
-
-        {/* Category Filter Pills + Add Custom Category Button */}
-        <div className="flex items-center gap-1.5">
-          <div className="flex-1 min-w-0 flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-            {(['全部', ...allCategories] as const).map((cat) => {
-              const active = categoryFilter === cat;
-              const isCustom = cat !== '全部' && !isDefaultCategory(cat);
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setCategoryFilter(cat)}
-                  className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-medium border transition ${
-                    active
-                      ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
-                      : isCustom
-                        ? `${getCategoryBadgeClass(cat, customCategories)} opacity-85 hover:opacity-100`
-                        : 'bg-slate-950/70 text-slate-400 border-slate-800 hover:text-slate-200'
-                  }`}
-                >
-                  {cat}
-                </button>
-              );
-            })}
+        {(showSearch || search.trim() !== '') && (
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              autoFocus={showSearch}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜尋編號（如 W1、D3、FD1）或名稱..."
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 pl-10 pr-8 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="清除搜尋"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={() => setShowCatManager((v) => !v)}
-            className={`shrink-0 px-2.5 py-1.5 rounded-full text-xs font-bold border inline-flex items-center gap-1 transition mb-1 ${
-              showCatManager
-                ? 'bg-orange-500 text-slate-950 border-orange-300'
-                : 'bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border-orange-500/40'
-            }`}
-          >
-            <Plus className="w-3.5 h-3.5" />
-            新增分類
-          </button>
+        )}
+
+        {/* Category Filter Pills */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+          {(['全部', ...allCategories] as const).map((cat) => {
+            const active = categoryFilter === cat;
+            const isCustom = cat !== '全部' && !isDefaultCategory(cat);
+            return (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setCategoryFilter(cat)}
+                className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium border transition ${
+                  active
+                    ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
+                    : isCustom
+                      ? `${getCategoryBadgeClass(cat, customCategories)} opacity-85 hover:opacity-100`
+                      : 'bg-slate-950/70 text-slate-400 border-slate-800 hover:text-slate-200'
+                }`}
+              >
+                {cat}
+              </button>
+            );
+          })}
         </div>
 
         {/* Inline Custom Category Manager Panel */}
@@ -645,21 +830,37 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               gestureRef.current.moved = true;
             }}
           >
-            <table className="w-full border-collapse text-xs min-w-[540px] sm:min-w-0">
+            <table className="w-full border-collapse text-xs min-w-[680px] sm:min-w-0">
               <thead>
                 <tr className="bg-slate-900/95 border-b border-slate-800 text-[11px] font-semibold text-slate-400">
-                  <th className="sticky left-0 z-10 bg-slate-900 px-3 py-2.5 text-left whitespace-nowrap border-r border-slate-800/70">
+                  <th className="sticky left-0 z-10 bg-slate-900 px-2 py-2.5 text-left whitespace-nowrap border-r border-slate-800/70 w-[64px]">
                     編號
                   </th>
-                  <th className="px-2.5 py-2.5 text-left whitespace-nowrap">寬 × 高 (m)</th>
-                  <th className="px-2.5 py-2.5 text-left whitespace-nowrap">工項分類</th>
-                  <th className="px-2.5 py-2.5 text-left whitespace-nowrap">全案 / 忽略 / 實際</th>
-                  <th className="px-3 py-2.5 text-right whitespace-nowrap">總米數 / 才數</th>
+                  {visibleCols.category && (
+                    <th className="px-2 py-2.5 text-left whitespace-nowrap">分類</th>
+                  )}
+                  {visibleCols.allocItems && (
+                    <th className="px-2 py-2.5 text-left whitespace-nowrap">請款品項</th>
+                  )}
+                  {visibleCols.dimensions && (
+                    <th className="px-2 py-2.5 text-left whitespace-nowrap">尺寸 (m)</th>
+                  )}
+                  {visibleCols.formula && (
+                    <th className="px-2 py-2.5 text-left whitespace-nowrap">公式（點擊調整）</th>
+                  )}
+                  {visibleCols.singleMeasure && (
+                    <th className="px-2 py-2.5 text-right whitespace-nowrap">單一個米數</th>
+                  )}
+                  {visibleCols.counts && (
+                    <th className="px-2 py-2.5 text-left whitespace-nowrap">全案 / 忽略 / 實際</th>
+                  )}
+                  {visibleCols.totalMeasure && (
+                    <th className="px-2.5 py-2.5 text-right whitespace-nowrap">總米數 / 才數</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {entries.map((entry) => {
-                  const isOpen = expandedCode === entry.code;
                   const normEntryCode = normalizeCode(entry.code) || entry.code;
                   const usage = usageByCode[normEntryCode] || {
                     totalQty: 0,
@@ -669,49 +870,79 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     cai: 0,
                   };
                   const allocs = entry.quoteAllocations ?? [];
-                  const isHot = isOpen || editingDim?.code === entry.code;
+                  const isHot =
+                    editingDim?.code === entry.code || editingAlloc?.code === entry.code;
                   const showCai =
                     entry.category === '落地窗、房間窗' ||
                     entry.category === '工作陽台二次窗' ||
                     entry.category === '廁所窗' ||
                     entry.category === '梯廳排煙窗' ||
                     entry.category === '工作陽台三合一門';
+                  const singleCai = roundTo(entry.width * entry.height * 10.89, 1);
 
                   return (
-                    <React.Fragment key={entry.code}>
-                      <tr
-                        {...tapProps(() => {
-                          setEditingAlloc(null);
-                          setExpandedCode(isOpen ? null : entry.code);
-                        })}
-                        className={`cursor-pointer select-none transition-colors ${
-                          isHot
-                            ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-400/50'
-                            : 'hover:bg-slate-900/70'
+                    <tr
+                      key={entry.code}
+                      className={`transition-colors ${
+                        isHot
+                          ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-400/50'
+                          : 'hover:bg-slate-900/70'
+                      }`}
+                    >
+                      {/* 1. 編號 (narrow sticky left, no chevron) */}
+                      <td
+                        className={`sticky left-0 z-10 px-2 py-2 border-r border-slate-800/70 whitespace-nowrap align-top ${
+                          isHot ? 'bg-cyan-950' : 'bg-slate-950/95'
                         }`}
                       >
-                        {/* 編號 (sticky left) */}
-                        <td
-                          className={`sticky left-0 z-10 px-3 py-2.5 border-r border-slate-800/70 whitespace-nowrap ${
-                            isHot ? 'bg-cyan-950' : 'bg-slate-950/95'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-slate-400 shrink-0">
-                              {isOpen ? (
-                                <ChevronDown className="w-3.5 h-3.5 text-sky-400" />
-                              ) : (
-                                <ChevronRight className="w-3.5 h-3.5" />
-                              )}
-                            </span>
-                            <span className="font-mono text-sm font-extrabold text-white leading-tight">
-                              {entry.code}
+                        <div className="h-6 flex items-center">
+                          <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight">
+                            {entry.code}
+                          </span>
+                        </div>
+                      </td>
+
+                      {/* 2. 分類 */}
+                      {visibleCols.category && (
+                        <td className="px-2 py-2 whitespace-nowrap align-top">
+                          <div className="h-6 flex items-center">
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                                entry.category,
+                                customCategories
+                              )}`}
+                            >
+                              {entry.category}
                             </span>
                           </div>
                         </td>
+                      )}
 
-                        {/* 寬 × 高 (m) 獨立雙格 (單次點擊編輯) */}
-                        <td className="px-2.5 py-2 whitespace-nowrap">
+                      {/* 3. 請款品項 (line-by-line aligned) */}
+                      {visibleCols.allocItems && (
+                        <td className="px-2 py-2 whitespace-nowrap align-top">
+                          {allocs.length === 0 ? (
+                            <div className="h-6 flex items-center text-[11px] text-slate-500">
+                              -
+                            </div>
+                          ) : (
+                            <div className="space-y-1">
+                              {allocs.map((a) => (
+                                <div
+                                  key={a.id}
+                                  className="h-6 leading-6 flex items-center text-[11px] font-semibold text-slate-200"
+                                >
+                                  {a.quoteItemName}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      )}
+
+                      {/* 4. 尺寸 (單次點擊編輯) */}
+                      {visibleCols.dimensions && (
+                        <td className="px-2 py-1.5 whitespace-nowrap align-top">
                           <div className="inline-flex items-center gap-1">
                             {(['width', 'height'] as const).map((field, idx) => {
                               const val = field === 'width' ? entry.width : entry.height;
@@ -755,7 +986,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                                         }
                                         dimEditCancelledRef.current = false;
                                       }}
-                                      className="w-[56px] sm:w-[62px] h-7 px-1.5 text-center rounded-lg bg-slate-950 border border-slate-700 ring-2 ring-cyan-400 font-mono text-xs font-bold text-white tabular-nums focus:outline-none"
+                                      className="w-[52px] sm:w-[58px] h-6 px-1 text-center rounded-lg bg-slate-950 border border-slate-700 ring-2 ring-cyan-400 font-mono text-xs font-bold text-white tabular-nums focus:outline-none"
                                     />
                                   ) : (
                                     <span
@@ -764,7 +995,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                                       title={`點擊編輯${label}`}
                                       aria-label={`${entry.code} ${label} ${val.toFixed(2)} 公尺`}
                                       {...tapProps(() => openDimEdit(entry.code, field, val))}
-                                      className="inline-flex items-center justify-center w-[56px] sm:w-[62px] h-7 px-1.5 rounded-lg border bg-slate-900/90 border-slate-700/80 text-slate-100 hover:border-cyan-400/60 font-mono text-xs font-bold tabular-nums select-none transition cursor-text"
+                                      className="inline-flex items-center justify-center w-[52px] sm:w-[58px] h-6 px-1 rounded-lg border bg-slate-900/90 border-slate-700/80 text-slate-100 hover:border-cyan-400/60 font-mono text-xs font-bold tabular-nums select-none transition cursor-text"
                                     >
                                       {val.toFixed(2)}
                                     </span>
@@ -774,29 +1005,78 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                             })}
                           </div>
                         </td>
+                      )}
 
-                        {/* 工項分類 + 掛載品項摘要 */}
-                        <td className="px-2.5 py-2.5 whitespace-nowrap">
-                          <div className="flex items-center gap-1 flex-wrap">
-                            <span
-                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
-                                entry.category,
-                                customCategories
-                              )}`}
-                            >
-                              {entry.category}
-                            </span>
-                            {(entry.quoteAllocations?.length ?? 0) > 0 && (
-                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                                掛載 {entry.quoteAllocations!.length} 項
-                              </span>
-                            )}
-                          </div>
+                      {/* 5. 公式 (line-by-line aligned & clickable per row) */}
+                      {visibleCols.formula && (
+                        <td className="px-2 py-2 whitespace-nowrap align-top">
+                          {allocs.length === 0 ? (
+                            <div className="h-6 flex items-center text-[11px] text-slate-500">
+                              未掛載公式
+                            </div>
+                          ) : (
+                            <div className="space-y-1">
+                              {allocs.map((a) => (
+                                <button
+                                  key={a.id}
+                                  type="button"
+                                  {...tapProps(() => openAllocEdit(entry.code, a))}
+                                  className="h-6 leading-6 px-2 rounded-md bg-slate-900/90 hover:bg-cyan-500/15 border border-slate-800 hover:border-cyan-400/50 font-mono text-[10.5px] text-cyan-200 flex items-center gap-1 transition select-none"
+                                  title={`點擊調整 ${entry.code}「${a.quoteItemName}」計算公式`}
+                                >
+                                  <span className="text-slate-400 font-sans truncate max-w-[110px]">
+                                    {a.quoteItemName}：
+                                  </span>
+                                  <span>
+                                    {FORMULA_EXPR[a.perimeterMode]}×{a.multiplier}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </td>
+                      )}
 
-                        {/* 全案 / 忽略 / 實際 (Clickable Pills) */}
-                        <td className="px-2.5 py-2.5 whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
+                      {/* 6. 單一個米數 (line-by-line aligned) */}
+                      {visibleCols.singleMeasure && (
+                        <td className="px-2 py-2 text-right font-mono whitespace-nowrap align-top">
+                          {allocs.length === 0 ? (
+                            <div className="h-6 flex items-center justify-end text-[11px] text-slate-400 tabular-nums">
+                              {roundTo(2 * (entry.width + entry.height), 2).toFixed(2)} M
+                            </div>
+                          ) : (
+                            <div className="space-y-1">
+                              {allocs.map((a) => {
+                                const single = computeSingleAllocationMeasure(
+                                  entry.width,
+                                  entry.height,
+                                  a.perimeterMode
+                                );
+                                return (
+                                  <div
+                                    key={a.id}
+                                    className="h-6 leading-6 flex items-center justify-end gap-1.5 text-[11px] text-slate-200 tabular-nums"
+                                  >
+                                    <span>
+                                      {single.toFixed(2)} {ALLOC_UNIT[a.perimeterMode]}
+                                    </span>
+                                    {showCai && a.perimeterMode !== 'area_cai' && /拆紙/.test(a.quoteItemName) && (
+                                      <span className="text-[10px] text-amber-300/90">
+                                        ({singleCai} 才)
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </td>
+                      )}
+
+                      {/* 7. 全案 / 忽略 / 實際 (Clickable Pills) */}
+                      {visibleCols.counts && (
+                        <td className="px-2 py-2 whitespace-nowrap align-top">
+                          <div className="h-6 inline-flex items-center gap-1">
                             <button
                               type="button"
                               onClick={(e) => {
@@ -839,178 +1119,52 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                             </button>
                           </div>
                         </td>
+                      )}
 
-                        {/* 總米數 / 才數 */}
-                        <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
-                          <div className="font-bold text-sky-300">
-                            {usage.totalM.toLocaleString()} M
-                          </div>
-                          {showCai && (
-                            <div className="text-[10px] text-amber-300/90 mt-0.5">
-                              {usage.cai.toLocaleString()} 才
+                      {/* 8. 總米數 / 才數 (line-by-line aligned) */}
+                      {visibleCols.totalMeasure && (
+                        <td className="px-2.5 py-2 text-right font-mono whitespace-nowrap align-top">
+                          {allocs.length === 0 ? (
+                            <div className="h-6 flex items-center justify-end gap-1.5 tabular-nums">
+                              <span className="font-bold text-sky-300">
+                                {usage.totalM.toLocaleString()} M
+                              </span>
+                              {showCai && (
+                                <span className="text-[10px] text-amber-300/90">
+                                  / {usage.cai.toLocaleString()} 才
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="space-y-1">
+                              {allocs.map((a) => {
+                                const single = computeSingleAllocationMeasure(
+                                  entry.width,
+                                  entry.height,
+                                  a.perimeterMode
+                                );
+                                const rowTotal = roundTo(
+                                  single * a.multiplier * usage.activeQty,
+                                  2
+                                );
+                                return (
+                                  <div
+                                    key={a.id}
+                                    className={`h-6 leading-6 flex items-center justify-end font-bold tabular-nums ${
+                                      a.perimeterMode === 'area_cai'
+                                        ? 'text-amber-300'
+                                        : 'text-sky-300'
+                                    }`}
+                                  >
+                                    {rowTotal.toLocaleString()} {ALLOC_UNIT[a.perimeterMode]}
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
                         </td>
-                      </tr>
-
-                      {/* 展開抽屜：掛載項目公式設定 */}
-                      {isOpen && (
-                        <tr className="bg-slate-900/95">
-                          <td colSpan={5} className="p-0 border-t border-cyan-500/30">
-                            <div
-                              className="sticky left-0 max-w-[calc(100vw-2rem)] sm:max-w-none px-3.5 py-3.5 space-y-2.5 bg-slate-900/95 select-none"
-                              style={NO_SELECT_STYLE}
-                              onContextMenu={(e) => e.preventDefault()}
-                            >
-                              <div className="text-[11px] font-bold text-slate-300">
-                                掛載項目公式設定
-                              </div>
-                              {allocs.length === 0 ? (
-                                <div className="rounded-lg border border-dashed border-slate-700 px-3 py-3 text-[11px] text-slate-500">
-                                  此門窗尚未掛載任何請款工項
-                                </div>
-                              ) : (
-                                allocs.map((a) => {
-                                  const isEd =
-                                    editingAlloc?.code === entry.code &&
-                                    editingAlloc.allocId === a.id;
-                                  const single = computeSingleAllocationMeasure(
-                                    entry.width,
-                                    entry.height,
-                                    a.perimeterMode
-                                  );
-                                  const totalAlloc = roundTo(
-                                    single * a.multiplier * usage.activeQty,
-                                    2
-                                  );
-                                  return (
-                                    <div
-                                      key={a.id}
-                                      className={`rounded-xl border transition-colors ${
-                                        isEd
-                                          ? 'border-cyan-400/60 bg-slate-950'
-                                          : 'border-slate-800 bg-slate-950/70'
-                                      }`}
-                                    >
-                                      <div
-                                        role="button"
-                                        tabIndex={0}
-                                        aria-label={`${a.quoteItemName} 公式設定`}
-                                        {...tapProps(() => toggleAllocEdit(entry.code, a))}
-                                        className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer select-none"
-                                      >
-                                        <div className="min-w-0">
-                                          <div className="text-[11px] font-bold text-slate-100 truncate">
-                                            {a.quoteItemName}
-                                          </div>
-                                          <div className="text-[10.5px] text-slate-400 font-mono">
-                                            {PERIMETER_MODE_LABELS[a.perimeterMode]} × {a.multiplier} 次
-                                          </div>
-                                        </div>
-                                        <div className="text-right shrink-0 font-mono text-[11px] tabular-nums">
-                                          <div className="text-slate-500">單樘 {single}</div>
-                                          <div className="font-bold text-emerald-300">
-                                            {totalAlloc.toLocaleString()} {ALLOC_UNIT[a.perimeterMode]}
-                                          </div>
-                                        </div>
-                                      </div>
-
-                                      {isEd && editingAlloc && (
-                                        <div
-                                          className="px-3 pb-3 pt-1 space-y-2 border-t border-slate-800"
-                                          onClick={(e) => e.stopPropagation()}
-                                        >
-                                          <div className="grid grid-cols-1 gap-1">
-                                            {ALLOC_MODES.map((m) => (
-                                              <button
-                                                key={m}
-                                                type="button"
-                                                onClick={() =>
-                                                  setEditingAlloc({ ...editingAlloc, mode: m })
-                                                }
-                                                className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-between transition ${
-                                                  editingAlloc.mode === m
-                                                    ? 'bg-cyan-500/20 border-cyan-400 text-cyan-100'
-                                                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
-                                                }`}
-                                              >
-                                                <span>{PERIMETER_MODE_LABELS[m]}</span>
-                                                <span className="font-mono text-cyan-300 tabular-nums">
-                                                  單次{' '}
-                                                  {computeSingleAllocationMeasure(
-                                                    entry.width,
-                                                    entry.height,
-                                                    m
-                                                  )}
-                                                </span>
-                                              </button>
-                                            ))}
-                                          </div>
-                                          <div className="flex items-center gap-1.5">
-                                            <span className="text-[11px] text-slate-400">施作次數</span>
-                                            {[1, 2].map((n) => (
-                                              <button
-                                                key={n}
-                                                type="button"
-                                                onClick={() =>
-                                                  setEditingAlloc({
-                                                    ...editingAlloc,
-                                                    multDraft: String(n),
-                                                  })
-                                                }
-                                                className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold ${
-                                                  parseFloat(editingAlloc.multDraft) === n
-                                                    ? 'bg-cyan-500 text-slate-950 border-cyan-300'
-                                                    : 'bg-slate-900 text-slate-300 border-slate-800'
-                                                }`}
-                                              >
-                                                ×{n}
-                                              </button>
-                                            ))}
-                                            <input
-                                              type="text"
-                                              inputMode="decimal"
-                                              aria-label="自訂施作次數"
-                                              value={editingAlloc.multDraft}
-                                              onChange={(e) =>
-                                                setEditingAlloc({
-                                                  ...editingAlloc,
-                                                  multDraft: e.target.value,
-                                                })
-                                              }
-                                              className="w-14 h-7 text-center rounded-lg bg-slate-900 border border-slate-700 font-mono text-xs font-bold text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-cyan-400"
-                                            />
-                                          </div>
-                                          <div className="grid grid-cols-2 gap-2">
-                                            <button
-                                              type="button"
-                                              onClick={() => setEditingAlloc(null)}
-                                              className="py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
-                                            >
-                                              取消
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() => applyAllocEdit(entry)}
-                                              className="py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-extrabold"
-                                            >
-                                              套用並即時重算
-                                            </button>
-                                          </div>
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })
-                              )}
-                              <div className="text-[10.5px] text-slate-500">
-                                公式僅套用至編號「{entry.code}」的全部掛載標點（其他編號不受影響；該編號標點的個別客製公式將一併覆蓋）
-                              </div>
-                            </div>
-                          </td>
-                        </tr>
                       )}
-                    </React.Fragment>
+                    </tr>
                   );
                 })}
               </tbody>
@@ -1018,6 +1172,140 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* Compact Formula Editor Modal (Opened on tapping a formula row) */}
+      {editingAlloc && (() => {
+        const targetEntry = findScheduleEntry(scheduleDict, editingAlloc.code)?.entry;
+        if (!targetEntry) return null;
+        const normCode = normalizeCode(targetEntry.code) || targetEntry.code;
+        const activeQty = usageByCode[normCode]?.activeQty ?? 0;
+        const singleVal = computeSingleAllocationMeasure(
+          targetEntry.width,
+          targetEntry.height,
+          editingAlloc.mode
+        );
+        const multNum = parseFloat(editingAlloc.multDraft);
+        const previewTotal =
+          Number.isFinite(multNum) && multNum >= 0
+            ? roundTo(singleVal * multNum * activeQty, 2)
+            : 0;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setEditingAlloc(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-cyan-500/50 shadow-2xl p-4 space-y-3 safe-bottom"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-sm font-extrabold text-white">
+                      {targetEntry.code}
+                    </span>
+                    <span className="text-xs font-bold text-cyan-300">
+                      {editingAlloc.itemName}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 font-mono mt-0.5">
+                    {targetEntry.width.toFixed(2)} × {targetEntry.height.toFixed(2)} m · 實際 {activeQty} 樘
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingAlloc(null)}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
+                  aria-label="關閉公式編輯"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-1">
+                {ALLOC_MODES.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setEditingAlloc({ ...editingAlloc, mode: m })}
+                    className={`w-full px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between transition ${
+                      editingAlloc.mode === m
+                        ? 'bg-cyan-500/20 border-cyan-400 text-cyan-100'
+                        : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <span>{PERIMETER_MODE_LABELS[m]}</span>
+                    <span className="font-mono text-cyan-300 tabular-nums">
+                      單次 {computeSingleAllocationMeasure(targetEntry.width, targetEntry.height, m)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-400">施作次數</span>
+                {[1, 2].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() =>
+                      setEditingAlloc({ ...editingAlloc, multDraft: String(n) })
+                    }
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-bold ${
+                      parseFloat(editingAlloc.multDraft) === n
+                        ? 'bg-cyan-500 text-slate-950 border-cyan-300'
+                        : 'bg-slate-950 text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    ×{n}
+                  </button>
+                ))}
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="自訂施作次數"
+                  value={editingAlloc.multDraft}
+                  onChange={(e) =>
+                    setEditingAlloc({ ...editingAlloc, multDraft: e.target.value })
+                  }
+                  className="w-16 h-8 text-center rounded-lg bg-slate-950 border border-slate-700 font-mono text-xs font-bold text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-cyan-400"
+                />
+              </div>
+
+              <div className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 flex items-center justify-between text-xs font-mono">
+                <span className="text-slate-400">
+                  {singleVal} × {editingAlloc.multDraft || '0'} × {activeQty}樘
+                </span>
+                <span className="font-extrabold text-emerald-300">
+                  ＝ {previewTotal.toLocaleString()} {ALLOC_UNIT[editingAlloc.mode]}
+                </span>
+              </div>
+
+              <div className="text-[10.5px] text-slate-500">
+                公式僅套用至編號「{targetEntry.code}」的全部掛載標點（不影響其他編號）。
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingAlloc(null)}
+                  className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={applyAllocEdit}
+                  className="py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-extrabold"
+                >
+                  套用並即時重算
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Modal: Per-Code Distribution Detail (全案 / 忽略 / 實際總數) */}
       {detailModal && (() => {
