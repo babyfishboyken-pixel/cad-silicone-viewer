@@ -153,6 +153,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <p className="text-xs text-slate-400">
                 {isDemoMode ? '目前為本機 Demo 範例模式' : '已綁定 Google Apps Script 雲端試算表'}
               </p>
+              <p className="text-[11px] font-mono text-slate-500 mt-0.5">
+                版本型號：{__APP_FULL_VERSION__}
+              </p>
             </div>
           </div>
           <button

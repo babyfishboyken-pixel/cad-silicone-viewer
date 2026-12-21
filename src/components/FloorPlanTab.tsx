@@ -10,6 +10,7 @@ import {
   Hand,
   Layers,
   List,
+  Loader2,
   Maximize2,
   Minimize2,
   Minus,
@@ -97,6 +98,22 @@ import {
 } from '../utils/quoteAllocations';
 import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPress';
 import { renderCadBasemapToCanvas } from '../utils/cadCanvasRenderer';
+import { AiAuditDrawer } from './AiAuditDrawer';
+import { runCategoryAuditViaEngine } from '../services/localEngineApi';
+import type {
+  AuditIssue,
+  AuditSeverity,
+  AuditSummary,
+  AuditWhitelistEntry,
+} from '../types/audit';
+import {
+  addAuditWhitelistEntry,
+  buildCategoryAuditItems,
+  filterIssuesByWhitelist,
+  isValidPhysicalCategory,
+  loadAuditWhitelist,
+  removeAuditWhitelistEntry,
+} from '../utils/aiAudit';
 
 type ToolMode = 'browse' | 'rect' | 'polygon' | 'add_marker';
 type SpaceCategoryKey = 'bath' | 'kitchen' | 'living' | 'bedroom' | 'balcony' | 'public';
@@ -163,6 +180,9 @@ interface FloorPlanTabProps {
   initialHighlightCode?: string | null;
   headerBadge?: string;
   onCloseModal?: () => void;
+  projectName?: string;
+  engineBaseUrl?: string;
+  apiSecret?: string;
 }
 
 export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
@@ -188,6 +208,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   initialHighlightCode,
   headerBadge,
   onCloseModal,
+  projectName,
+  engineBaseUrl,
+  apiSecret,
 }) => {
   const [toolMode, setToolMode] = useState<ToolMode>('browse');
   const [displayMode, setDisplayMode] = useState<'code' | 'category'>('code');
@@ -201,6 +224,39 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [layoffMode, setLayoffMode] = useState(false);
   const [layoffUndoStack, setLayoffUndoStack] = useState<string[][]>([]);
   const [pruneModalOpen, setPruneModalOpen] = useState(false);
+
+  // AI Audit state (shared drawer for current & future audit check types)
+  const [auditScopeUnit, setAuditScopeUnit] = useState<'ALL' | string>('ALL');
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
+  const [auditIssues, setAuditIssues] = useState<AuditIssue[]>([]);
+  const [auditSummary, setAuditSummary] = useState<AuditSummary | null>(null);
+  const [auditFilteredWhitelistCount, setAuditFilteredWhitelistCount] = useState(0);
+  const [auditAllMissingNearbyTexts, setAuditAllMissingNearbyTexts] = useState(false);
+  const [auditWhitelist, setAuditWhitelist] = useState<AuditWhitelistEntry[]>(() =>
+    loadAuditWhitelist(projectName)
+  );
+  const [activeAuditIssueId, setActiveAuditIssueId] = useState<string | null>(null);
+  const [auditHighlight, setAuditHighlight] = useState<{
+    targetId: string;
+    bbox: [number, number, number, number];
+    severity: AuditSeverity;
+    code: string;
+  } | null>(null);
+  const auditHighlightTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setAuditWhitelist(loadAuditWhitelist(projectName));
+  }, [projectName]);
+
+  useEffect(() => {
+    return () => {
+      if (auditHighlightTimerRef.current !== null) {
+        window.clearTimeout(auditHighlightTimerRef.current);
+      }
+    };
+  }, []);
   const layoffHitMarkerRef = useRef(false);
   const layoffTapRef = useRef<{
     pointerId: number | null;
@@ -1516,6 +1572,217 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setPan({ x: nextPanX, y: nextPanY });
   };
 
+  const resolveIssueBBox = (
+    issue: AuditIssue
+  ): [number, number, number, number] | null => {
+    const raw = issue.bbox;
+    if (Array.isArray(raw) && raw.length >= 4) {
+      const nums = raw.slice(0, 4).map(Number);
+      if (nums.every((n) => Number.isFinite(n))) {
+        return [
+          Math.min(nums[0], nums[2]),
+          Math.min(nums[1], nums[3]),
+          Math.max(nums[0], nums[2]),
+          Math.max(nums[1], nums[3]),
+        ];
+      }
+    } else if (raw && typeof raw === 'object') {
+      const obj = raw as Record<string, unknown>;
+      if (
+        typeof obj.minX === 'number' &&
+        typeof obj.minY === 'number' &&
+        typeof obj.maxX === 'number' &&
+        typeof obj.maxY === 'number'
+      ) {
+        return [
+          Math.min(obj.minX, obj.maxX),
+          Math.min(obj.minY, obj.maxY),
+          Math.max(obj.minX, obj.maxX),
+          Math.max(obj.minY, obj.maxY),
+        ];
+      }
+      if (typeof obj.x === 'number' && typeof obj.y === 'number') {
+        const r = Math.max(10, Math.max(rawSpanX, rawSpanY) * 0.015);
+        return [obj.x - r, obj.y - r, obj.x + r, obj.y + r];
+      }
+    }
+    const mk = floor.markers.find((m) => m.id === issue.target_id);
+    if (mk) {
+      const r = Math.max(10, Math.max(rawSpanX, rawSpanY) * 0.015);
+      return [mk.x - r, mk.y - r, mk.x + r, mk.y + r];
+    }
+    return null;
+  };
+
+  const focusAuditBbox = (issue: AuditIssue) => {
+    setActiveAuditIssueId(issue.issue_id);
+    const box = resolveIssueBBox(issue);
+    if (box) {
+      const cx = (box[0] + box[2]) / 2;
+      const cy = (box[1] + box[3]) / 2;
+      const targetZoom = Math.min(3.5, Math.max(zoom, 2.2));
+      const svgY = toSvgY(cy);
+      const baseCenterX = paddedBounds.minX + vbWidth / 2;
+      const baseCenterY = paddedBounds.minY + vbHeight / 2;
+      setZoom(targetZoom);
+      setPan({ x: baseCenterX - cx, y: baseCenterY - svgY });
+      setHighlightedCode(issue.code);
+
+      setAuditHighlight({
+        targetId: issue.target_id,
+        bbox: box,
+        severity: issue.severity,
+        code: issue.code,
+      });
+      if (auditHighlightTimerRef.current !== null) {
+        window.clearTimeout(auditHighlightTimerRef.current);
+      }
+      auditHighlightTimerRef.current = window.setTimeout(() => {
+        setAuditHighlight(null);
+      }, 4500);
+    }
+    // Safeguard 3: Auto-collapse drawer on mobile / narrow screens so the blinking highlight is clearly visible
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setAuditDrawerOpen(false);
+    }
+  };
+
+  const handleRunCategoryAudit = async () => {
+    const { items, allMissingNearbyTexts, itemMetaByTargetId } =
+      buildCategoryAuditItems({
+        floor,
+        scheduleDict,
+        scopeUnit: auditScopeUnit,
+      });
+
+    setAuditAllMissingNearbyTexts(allMissingNearbyTexts);
+    setAuditError(null);
+    setAuditDrawerOpen(true);
+
+    if (items.length === 0) {
+      setAuditIssues([]);
+      setAuditSummary({ red: 0, yellow: 0, checked_items: 0, cache_hit: 0 });
+      setAuditFilteredWhitelistCount(0);
+      return;
+    }
+
+    setAuditLoading(true);
+    try {
+      const res = await runCategoryAuditViaEngine(
+        engineBaseUrl || '',
+        apiSecret || '',
+        {
+          items,
+          project_name: projectName,
+          floor_name: floor.name,
+        }
+      );
+      const latestWhitelist = loadAuditWhitelist(projectName);
+      setAuditWhitelist(latestWhitelist);
+      const { visibleIssues, filteredCount } = filterIssuesByWhitelist(
+        res.issues || [],
+        latestWhitelist,
+        itemMetaByTargetId
+      );
+      setAuditIssues(visibleIssues);
+      setAuditSummary(res.summary);
+      setAuditFilteredWhitelistCount(filteredCount);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'AI 健檢發生未知錯誤，請稍後再試。';
+      setAuditError(msg);
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
+  const handleApplyAuditSuggestion = (issue: AuditIssue) => {
+    const toCat = (issue.suggested_action?.to || '').trim();
+    // Safeguard 2: Strictly validate suggested_action.to against the 12 legal physical categories
+    if (!isValidPhysicalCategory(toCat)) {
+      onNotify?.(
+        'error',
+        `AI 建議分類「${toCat || '未知'}」不在十二項標準物理分類內，請手動點選標點調整。`
+      );
+      return;
+    }
+
+    const marker = floor.markers.find((m) => m.id === issue.target_id);
+    if (!marker) {
+      onNotify?.('error', `找不到目標標點（${issue.code}），可能已被移除。`);
+      return;
+    }
+
+    const wet = isMarkerInWetSpace(marker, floor);
+    const nextAllocs = buildDefaultAllocationsForCategory(toCat, billingItems, {
+      isWetZone: wet,
+      codePrefix: `m_${marker.id}`,
+    });
+
+    commitFloorChange((prev) => ({
+      ...prev,
+      markers: prev.markers.map((m) =>
+        m.id === marker.id
+          ? {
+              ...m,
+              override_category: toCat,
+              override_quote_allocations: nextAllocs,
+              raw_category: undefined,
+            }
+          : m
+      ),
+    }));
+
+    setAuditIssues((prev) =>
+      prev.map((it) =>
+        it.issue_id === issue.issue_id ? { ...it, status: 'applied' } : it
+      )
+    );
+    onNotify?.('success', `已將 ${issue.code} 分類改為【${toCat}】並即時重算報價`);
+  };
+
+  const handleIgnoreAuditIssue = (issue: AuditIssue, rememberRule: boolean) => {
+    if (rememberRule) {
+      const nextWl = addAuditWhitelistEntry(projectName, {
+        code: issue.code,
+        layer: issue.layer || '',
+        current_category:
+          issue.current_category || issue.suggested_action?.from || '',
+      });
+      setAuditWhitelist(nextWl);
+    }
+
+    setAuditIssues((prev) =>
+      prev.map((it) =>
+        it.issue_id === issue.issue_id
+          ? { ...it, status: 'ignored', whitelisted: rememberRule }
+          : it
+      )
+    );
+    onNotify?.(
+      'info',
+      rememberRule
+        ? `已忽略 ${issue.code} 並加入本案白名單`
+        : `已忽略 ${issue.code}`
+    );
+  };
+
+  const handleRemoveWhitelistRule = (key: string) => {
+    const nextWl = removeAuditWhitelistEntry(projectName, key);
+    setAuditWhitelist(nextWl);
+  };
+
+  const auditOpenCounts = useMemo(() => {
+    let red = 0;
+    let yellow = 0;
+    for (const iss of auditIssues) {
+      if (iss.status !== 'open') continue;
+      if (iss.severity === 'red') red += 1;
+      else yellow += 1;
+    }
+    return { red, yellow };
+  }, [auditIssues]);
+
   // Compute all unique category__code row keys & category groupings on this floor for Left Rail 👁️ 門窗顯示 popover
   const { allFloorRowKeys, floorDoorCategoryGroups } = useMemo(() => {
     const keys = new Set<string>();
@@ -2578,8 +2845,52 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           )}
         </div>
 
-        {/* Right: Segmented [ 🔢 編號模式 | 🏷️ 分類模式 ] Toggle + Optional Close/Exit */}
-        <div className="flex items-center gap-1.5 ml-auto shrink-0">
+        {/* Right: AI Audit Controls + Segmented [ 🔢 編號模式 | 🏷️ 分類模式 ] Toggle + Optional Close/Exit */}
+        <div className="flex items-center gap-1.5 ml-auto shrink-0 flex-wrap justify-end">
+          <div className="inline-flex items-center rounded-xl bg-slate-950 border border-cyan-500/35 p-0.5 gap-0.5">
+            <select
+              aria-label="AI 健檢範圍"
+              value={auditScopeUnit}
+              onChange={(e) => setAuditScopeUnit(e.target.value)}
+              className="bg-transparent text-[11px] font-bold text-slate-300 pl-2 pr-1 py-1 focus:outline-none cursor-pointer max-w-[92px] truncate"
+            >
+              <option value="ALL" className="bg-slate-900 text-slate-100">
+                目前樓層
+              </option>
+              {prioritizedUnits.map((u) => (
+                <option key={u} value={u} className="bg-slate-900 text-slate-100">
+                  {u}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={auditLoading}
+              onClick={() => {
+                if (auditSummary !== null && !auditDrawerOpen) {
+                  setAuditDrawerOpen(true);
+                } else {
+                  void handleRunCategoryAudit();
+                }
+              }}
+              aria-label="AI 健檢"
+              className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 disabled:opacity-50 text-cyan-200 text-[11px] font-extrabold inline-flex items-center gap-1.5 transition whitespace-nowrap"
+            >
+              {auditLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
+              )}
+              <span>AI 健檢</span>
+              {auditSummary !== null && !auditLoading && (
+                <span className="inline-flex items-center gap-1 font-mono text-[10.5px] pl-1 border-l border-cyan-500/30">
+                  <span className="text-rose-300">🔴 {auditOpenCounts.red}</span>
+                  <span className="text-amber-300">🟡 {auditOpenCounts.yellow}</span>
+                </span>
+              )}
+            </button>
+          </div>
+
           <div
             role="group"
             aria-label="圖面顯示模式切換"
@@ -3354,6 +3665,39 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   </g>
                 );
               })}
+
+              {/* AI Audit Blinking Highlight Box */}
+              {auditHighlight && (() => {
+                const [bx1, by1, bx2, by2] = auditHighlight.bbox;
+                const sy1 = toSvgY(by1);
+                const sy2 = toSvgY(by2);
+                const rx = Math.min(bx1, bx2);
+                const ry = Math.min(sy1, sy2);
+                const rw = Math.max(18 * unitScale, Math.abs(bx2 - bx1));
+                const rh = Math.max(18 * unitScale, Math.abs(sy2 - sy1));
+                const pad = 10 * unitScale;
+                const boxColor =
+                  auditHighlight.severity === 'red' ? '#fb7185' : '#fbbf24';
+                return (
+                  <g
+                    data-audit-highlight={auditHighlight.targetId}
+                    className="pointer-events-none marker-target-pulse"
+                  >
+                    <rect
+                      x={rx - pad}
+                      y={ry - pad}
+                      width={rw + pad * 2}
+                      height={rh + pad * 2}
+                      rx={6 * unitScale}
+                      fill={boxColor}
+                      fillOpacity={0.14}
+                      stroke={boxColor}
+                      strokeWidth={3 * labelScale}
+                      strokeDasharray={`${5 * labelScale} ${3 * labelScale}`}
+                    />
+                  </g>
+                );
+              })()}
               </g>
               </svg>
             </div>
@@ -5966,6 +6310,25 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           </div>
         </div>
       )}
+      {/* Shared AI Audit Drawer */}
+      <AiAuditDrawer
+        open={auditDrawerOpen}
+        loading={auditLoading}
+        error={auditError}
+        scopeLabel={auditScopeUnit === 'ALL' ? '目前樓層' : `分戶 ${auditScopeUnit}`}
+        issues={auditIssues}
+        summary={auditSummary}
+        filteredWhitelistCount={auditFilteredWhitelistCount}
+        allMissingNearbyTexts={auditAllMissingNearbyTexts}
+        whitelist={auditWhitelist}
+        activeIssueId={activeAuditIssueId}
+        onClose={() => setAuditDrawerOpen(false)}
+        onRerun={() => void handleRunCategoryAudit()}
+        onFocusIssue={focusAuditBbox}
+        onApplySuggestion={handleApplyAuditSuggestion}
+        onIgnoreIssue={handleIgnoreAuditIssue}
+        onRemoveWhitelistEntry={handleRemoveWhitelistRule}
+      />
     </div>
   );
 };

@@ -1,3 +1,5 @@
+import type { CategoryCheckRequest, CategoryCheckResponse } from '../types/audit';
+
 export const LOCAL_ENGINE_BASE_URL = 'http://127.0.0.1:8000';
 
 export type EngineProbeState = 'checking' | 'online' | 'offline';
@@ -329,4 +331,73 @@ export async function parseVectorPdfViaEngine(
     throw new Error(String(detail));
   }
   return json as unknown as VectorPdfResult;
+}
+
+/**
+ * Calls engine `POST /api/audit/category-check` with X-API-Secret header.
+ * Never touches Gemini API keys directly from the frontend.
+ */
+export async function runCategoryAuditViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  payload: CategoryCheckRequest
+): Promise<CategoryCheckResponse> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error(
+      '尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址，或確認本機引擎已啟動。'
+    );
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiSecret.trim()) {
+    headers['X-API-Secret'] = apiSecret.trim();
+  }
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 90000);
+
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/api/audit/category-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('AI 健檢連線逾時（超過 90 秒），請確認電腦端網路與 Gemini 服務狀態後再試。');
+    }
+    throw new Error(
+      '無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。'
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  if (res.status === 401) {
+    throw new Error('API Secret 驗證失敗，請確認網頁「⚙️ 設定」與電腦端金鑰是否一致。');
+  }
+
+  const text = await res.text();
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // ignore non-json
+  }
+
+  if (!res.ok) {
+    const detail =
+      (json && (json.detail || json.error || json.message)) ||
+      (res.status === 404
+        ? '電腦端引擎尚未包含 AI 健檢端點 (/api/audit/category-check)，請更新並重啟後端引擎。'
+        : `AI 健檢執行失敗 (HTTP ${res.status})`);
+    throw new Error(String(detail));
+  }
+
+  return json as unknown as CategoryCheckResponse;
 }

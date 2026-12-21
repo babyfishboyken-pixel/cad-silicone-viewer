@@ -1632,6 +1632,13 @@ export function App() {
               <option value="__demo__">🧪 範例案場 — 翡翠森活 15F (Demo)</option>
             </select>
 
+            <span
+              title={`版本型號：${__APP_FULL_VERSION__}`}
+              className="shrink-0 px-1.5 py-0.5 rounded-md bg-slate-900/80 border border-slate-800 text-[10px] font-mono text-slate-400 select-none"
+            >
+              {__APP_VERSION__}
+            </span>
+
             {isDemoMode ? (
               <span className="hidden xl:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-bold text-amber-300">
                 <CloudOff className="w-3 h-3" />
@@ -1955,6 +1962,9 @@ export function App() {
             allCategories={allCategories}
             spaceBases={computed.space_bases}
             initialHighlightCode={jumpHighlightCode}
+            projectName={workspace.project_name}
+            engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
+            apiSecret={gasConfig.secret}
             onUpdateFloor={handleUpdateStandardFloor}
             onUpdateScheduleEntry={handleUpdateScheduleEntry}
             onAddUnit={handleAddUnit}
@@ -2060,6 +2070,9 @@ export function App() {
               allCategories={allCategories}
               spaceBases={computed.space_bases}
               initialHighlightCode={jumpHighlightCode}
+              projectName={workspace.project_name}
+              engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
+              apiSecret={gasConfig.secret}
               onUpdateFloor={(updater) =>
                 handleUpdateNonStandardFloor(inspectedFloor.id, updater)
               }
