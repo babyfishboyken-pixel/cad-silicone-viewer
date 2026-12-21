@@ -66,6 +66,7 @@ interface ScheduleTabProps {
   onDeleteCustomCategory: (name: string) => void;
   onToggleMarkerIgnored: (floorId: string, markerId: string, ignored: boolean) => void;
   onJumpToFloor2D: (floorId: string, code: string) => void;
+  onOpenAuditCenter?: () => void;
 }
 
 export const CATEGORY_BADGE_COLORS = DEFAULT_CATEGORY_BADGE_COLORS;
@@ -101,6 +102,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onDeleteCustomCategory,
   onToggleMarkerIgnored,
   onJumpToFloor2D,
+  onOpenAuditCenter,
 }) => {
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'全部' | DoorCategory>('全部');
@@ -394,13 +396,25 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               修改門窗寬高、工項分類或室內側開關，即時連動重算全案米數、才數與請款金額
             </p>
           </div>
-          <button
-            onClick={() => setShowAddForm((v) => !v)}
-            className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-xs font-semibold transition"
-          >
-            <Plus className="w-4 h-4" />
-            新增編號
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenAuditCenter && (
+              <button
+                type="button"
+                onClick={onOpenAuditCenter}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/35 text-xs font-bold transition"
+              >
+                <Sparkles className="w-4 h-4" />
+                AI 尺寸核對
+              </button>
+            )}
+            <button
+              onClick={() => setShowAddForm((v) => !v)}
+              className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-xs font-semibold transition"
+            >
+              <Plus className="w-4 h-4" />
+              新增編號
+            </button>
+          </div>
         </div>
 
         <div className="relative">

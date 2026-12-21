@@ -73,3 +73,119 @@ export interface AuditWhitelistEntry {
   current_category: string;
   createdAt: string;
 }
+
+// ============================================================
+// Door/Window Schedule PDF Assets & Dimension Audit Types
+// ============================================================
+
+export interface DoorWindowPdfStatus {
+  has_pdf_file: boolean;
+  file_names: string[];
+  total_pages: number;
+  pdf_size_kb: number;
+  pdf_sha256: string;
+  uploaded_at: string | null;
+  has_cached_dimensions: boolean;
+  cached_code_count: number;
+  cached_at: string | null;
+}
+
+export interface DimensionAuditItemInput {
+  target_id?: string;
+  code: string;
+  width_m: number;
+  height_m: number;
+  category?: string;
+  unit_count?: number;
+}
+
+export interface DimensionCheckRequest {
+  project_name: string;
+  items: DimensionAuditItemInput[];
+  force_refresh?: boolean;
+  delete_pdf_after_audit?: boolean;
+}
+
+export interface DimensionSuggestedAction {
+  type: 'update_dimension' | string;
+  from_width_m: number;
+  from_height_m: number;
+  to_width_m: number;
+  to_height_m: number;
+}
+
+export interface DimensionPdfCandidate {
+  width_m: number;
+  height_m: number;
+  confidence: string;
+  page: number;
+  tile: string;
+}
+
+export interface DimensionExtractedEntry {
+  code: string;
+  raw_code?: string;
+  width_m: number | null;
+  height_m: number | null;
+  confidence: 'high' | 'medium' | 'low' | 'unreadable' | string;
+  page?: number;
+  tile?: string;
+  note?: string;
+  conflict?: boolean;
+  candidates?: DimensionPdfCandidate[];
+}
+
+export interface DimensionAuditIssue {
+  issue_id: string;
+  check_type: 'dimension_conflict' | string;
+  severity: 'red' | 'yellow';
+  target_id: string;
+  code: string;
+  normalized_code: string;
+  title: string;
+  reason: string;
+  pdf_candidates?: DimensionPdfCandidate[];
+  suggested_action: DimensionSuggestedAction | null;
+  status: 'open' | 'applied' | 'ignored';
+}
+
+export interface DimensionMissingInSystem {
+  code: string;
+  normalized_code: string;
+  width_m: number;
+  height_m: number;
+  confidence: string;
+  page: number;
+}
+
+export interface DimensionNotFoundInPdf {
+  target_id: string;
+  code: string;
+  normalized_code: string;
+  width_m: number;
+  height_m: number;
+}
+
+export interface DimensionCheckSummary {
+  matched_count: number;
+  mismatch_red: number;
+  warning_yellow: number;
+  unreadable_count: number;
+  conflict_count: number;
+  missing_in_system_count: number;
+  not_found_in_pdf_count: number;
+  cache_hit: boolean;
+  pdf_tile_count: number;
+  unreadable_warning: boolean;
+  raw_pdf_retained: boolean;
+  extracted_at: string;
+}
+
+export interface DimensionCheckResponse {
+  audit_id: string;
+  summary: DimensionCheckSummary;
+  issues: DimensionAuditIssue[];
+  missing_in_system: DimensionMissingInSystem[];
+  not_found_in_pdf: DimensionNotFoundInPdf[];
+  extracted_table_preview?: DimensionExtractedEntry[];
+}

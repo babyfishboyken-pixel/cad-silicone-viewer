@@ -183,6 +183,7 @@ interface FloorPlanTabProps {
   projectName?: string;
   engineBaseUrl?: string;
   apiSecret?: string;
+  triggerCategoryAuditNonce?: number;
 }
 
 export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
@@ -211,6 +212,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   projectName,
   engineBaseUrl,
   apiSecret,
+  triggerCategoryAuditNonce,
 }) => {
   const [toolMode, setToolMode] = useState<ToolMode>('browse');
   const [displayMode, setDisplayMode] = useState<'code' | 'category'>('code');
@@ -257,6 +259,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       }
     };
   }, []);
+
+  const lastAuditNonceRef = useRef(0);
+  useEffect(() => {
+    if (
+      triggerCategoryAuditNonce &&
+      triggerCategoryAuditNonce > lastAuditNonceRef.current
+    ) {
+      lastAuditNonceRef.current = triggerCategoryAuditNonce;
+      void handleRunCategoryAudit();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [triggerCategoryAuditNonce]);
   const layoffHitMarkerRef = useRef(false);
   const layoffTapRef = useRef<{
     pointerId: number | null;

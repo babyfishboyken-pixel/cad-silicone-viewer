@@ -9,15 +9,16 @@ import {
   Cloud,
   CloudOff,
   Download,
-  Lock,
+  FolderOpen,
   Map as MapIcon,
   RefreshCw,
   Save,
   Settings,
-  Upload,
+  ShieldCheck,
   Wrench,
   X,
 } from 'lucide-react';
+import { AiAuditCenterDrawer } from './components/AiAuditCenterDrawer';
 import { BillingTab, type AllocationRuleUpdateParams } from './components/BillingTab';
 import { DwgImportModal, type DwgBatchImportResult } from './components/DwgImportModal';
 import { mergeParsedDwgIntoProject } from './utils/dwgMerge';
@@ -25,6 +26,7 @@ import { EquipmentTab } from './components/EquipmentTab';
 import { FloorPlanTab } from './components/FloorPlanTab';
 import { FloorsTab } from './components/FloorsTab';
 import { PdfBasemapModal } from './components/PdfBasemapModal';
+import { ProjectAssetsModal } from './components/ProjectAssetsModal';
 import { QuoteTemplateManagerModal } from './components/QuoteTemplateManagerModal';
 import { ScheduleTab } from './components/ScheduleTab';
 import { SettingsModal } from './components/SettingsModal';
@@ -178,6 +180,9 @@ export function App() {
   // UI states
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dwgImportOpen, setDwgImportOpen] = useState(false);
+  const [projectAssetsOpen, setProjectAssetsOpen] = useState(false);
+  const [auditCenterOpen, setAuditCenterOpen] = useState(false);
+  const [categoryAuditNonce, setCategoryAuditNonce] = useState(0);
   const [pdfBasemapOpen, setPdfBasemapOpen] = useState(false);
   const [pdfBackup, setPdfBackup] = useState<{
     cadLayers?: CadLayer[];
@@ -1718,48 +1723,30 @@ export function App() {
               </span>
             </button>
 
-            {/* Import DWG Button (Unlocked blue when 🟢 online; Locked gray when 🟠 offline) */}
+            {/* Unified Project Assets Button & AI Audit Center Button */}
             <button
               type="button"
-              onClick={handleDwgImportClick}
-              aria-label={isEngineOnline ? '匯入 DWG' : '匯入 DWG（電腦離線鎖定）'}
+              onClick={() => setProjectAssetsOpen(true)}
+              aria-label="專案圖資"
               className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
                 isEngineOnline
                   ? 'bg-sky-500 hover:bg-sky-400 text-slate-950 border-sky-300 shadow-md shadow-sky-950/50'
-                  : 'bg-slate-900/70 text-slate-500 border-slate-800 hover:text-slate-300'
+                  : 'bg-slate-900/70 text-slate-300 border-slate-700 hover:text-white'
               }`}
-              title={
-                isEngineOnline
-                  ? '直傳電腦 ODA 引擎匯入 DWG / DXF'
-                  : '家裡電腦目前離線或未啟動引擎'
-              }
+              title="管理平面圖 DWG、門窗詳圖 DWG、PDF 底圖與門窗表 PDF"
             >
-              {isEngineOnline ? (
-                <Upload className="w-4 h-4" />
-              ) : (
-                <Lock className="w-3.5 h-3.5" />
-              )}
-              <span className="hidden sm:inline">匯入 DWG</span>
+              <FolderOpen className="w-4 h-4" />
+              <span className="hidden sm:inline">專案圖資</span>
             </button>
             <button
               type="button"
-              onClick={() => {
-                if (!isEngineOnline) {
-                  showToast('error', '電腦引擎離線，無法解析向量 PDF');
-                  return;
-                }
-                setPdfBasemapOpen(true);
-              }}
-              aria-label="替換 PDF 底圖"
-              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition ${
-                isEngineOnline
-                  ? 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border-cyan-500/40'
-                  : 'bg-slate-900/70 text-slate-500 border-slate-800 hover:text-slate-300'
-              }`}
-              title="用向量 PDF 替換標準層背景底圖（不動標點與報價）"
+              onClick={() => setAuditCenterOpen(true)}
+              aria-label="AI 核對中心"
+              className="px-2.5 sm:px-3 py-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-xs font-bold flex items-center gap-1.5 transition"
+              title="門窗表 PDF 尺寸核對與標準層分類健檢"
             >
-              <MapIcon className="w-4 h-4" />
-              <span className="hidden sm:inline">替換 PDF 底圖</span>
+              <ShieldCheck className="w-4 h-4" />
+              <span className="hidden sm:inline">AI 核對中心</span>
             </button>
             <button
               type="button"
@@ -1965,6 +1952,7 @@ export function App() {
             projectName={workspace.project_name}
             engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
             apiSecret={gasConfig.secret}
+            triggerCategoryAuditNonce={categoryAuditNonce}
             onUpdateFloor={handleUpdateStandardFloor}
             onUpdateScheduleEntry={handleUpdateScheduleEntry}
             onAddUnit={handleAddUnit}
@@ -2017,6 +2005,7 @@ export function App() {
             onDeleteCustomCategory={handleDeleteCustomCategory}
             onToggleMarkerIgnored={handleToggleMarkerIgnored}
             onJumpToFloor2D={handleJumpToFloor2D}
+            onOpenAuditCenter={() => setAuditCenterOpen(true)}
           />
         )}
 
@@ -2112,6 +2101,51 @@ export function App() {
         canAppend={!isDemoMode && Boolean(workspace.project_name)}
         onClose={() => setDwgImportOpen(false)}
         onBatchImported={handleDwgBatchImported}
+      />
+
+      {/* Unified Project Assets Modal (4 Independent Slots) */}
+      <ProjectAssetsModal
+        open={projectAssetsOpen}
+        projectName={workspace.project_name}
+        isDemoMode={isDemoMode}
+        isEngineOnline={isEngineOnline}
+        engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
+        apiSecret={gasConfig.secret}
+        standardFloorName={workspace.standard_floor.name}
+        nonStandardFloorCount={workspace.non_standard_floors.length}
+        scheduleCodeCount={Object.keys(workspace.schedule_dict).length}
+        basemapLayerCount={workspace.standard_floor.cadLayers?.length ?? 0}
+        hasBasemapBackup={pdfBackup !== null}
+        onClose={() => setProjectAssetsOpen(false)}
+        onOpenDwgImport={handleDwgImportClick}
+        onOpenPdfBasemap={() => setPdfBasemapOpen(true)}
+        onRestorePdfBasemap={handleRestorePdfBasemap}
+        onOpenAuditCenter={() => setAuditCenterOpen(true)}
+        onNotify={showToast}
+      />
+
+      {/* AI Audit Center Drawer (Dimension Check + Quick Jump to Category Audit) */}
+      <AiAuditCenterDrawer
+        open={auditCenterOpen}
+        projectName={workspace.project_name}
+        isEngineOnline={isEngineOnline}
+        engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
+        apiSecret={gasConfig.secret}
+        scheduleDict={workspace.schedule_dict}
+        onClose={() => setAuditCenterOpen(false)}
+        onOpenProjectAssets={() => setProjectAssetsOpen(true)}
+        onJumpCategoryAudit={() => {
+          setAuditCenterOpen(false);
+          setActiveTab('map');
+          setCategoryAuditNonce((n) => n + 1);
+        }}
+        onApplyDimension={(code, widthM, heightM) => {
+          handleUpdateScheduleEntry(code, {
+            width: Math.round(widthM * 100) / 100,
+            height: Math.round(heightM * 100) / 100,
+          });
+        }}
+        onNotify={showToast}
       />
 
       {/* Vector PDF basemap replacement (standard floor, background only) */}

@@ -1,4 +1,10 @@
-import type { CategoryCheckRequest, CategoryCheckResponse } from '../types/audit';
+import type {
+  CategoryCheckRequest,
+  CategoryCheckResponse,
+  DimensionCheckRequest,
+  DimensionCheckResponse,
+  DoorWindowPdfStatus,
+} from '../types/audit';
 
 export const LOCAL_ENGINE_BASE_URL = 'http://127.0.0.1:8000';
 
@@ -400,4 +406,188 @@ export async function runCategoryAuditViaEngine(
   }
 
   return json as unknown as CategoryCheckResponse;
+}
+
+async function handleEngineJsonResponse<T>(
+  res: Response,
+  fallbackErrPrefix: string
+): Promise<T> {
+  if (res.status === 401) {
+    throw new Error('API Secret 驗證失敗，請確認網頁「⚙️ 設定」與電腦端金鑰是否一致。');
+  }
+  const text = await res.text();
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // ignore non-json
+  }
+  if (!res.ok) {
+    const detail =
+      (json && (json.detail || json.error || json.message)) ||
+      (res.status === 404
+        ? '電腦端引擎尚未包含門窗表 PDF / 尺寸核對端點，請更新並重啟後端引擎。'
+        : `${fallbackErrPrefix} (HTTP ${res.status})`);
+    throw new Error(String(detail));
+  }
+  return json as unknown as T;
+}
+
+/**
+ * POST /api/assets/door-window-pdf
+ * Upload / merge / page-extract Door/Window Schedule PDFs per project ($0 Gemini cost).
+ */
+export async function uploadDoorWindowPdfViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  params: {
+    projectName: string;
+    files: File[];
+    selectedPages?: string;
+    append?: boolean;
+  }
+): Promise<DoorWindowPdfStatus> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址，請先於右上角「⚙️ 設定」確認連線。');
+  }
+  if (!params.projectName.trim()) {
+    throw new Error('請先選擇或建立一個案場名稱。');
+  }
+  if (params.files.length === 0) {
+    throw new Error('請先選擇至少一份門窗表 PDF 檔案。');
+  }
+
+  const fd = new FormData();
+  fd.append('project_name', params.projectName.trim());
+  for (const f of params.files) {
+    fd.append('files', f);
+  }
+  if (params.selectedPages && params.selectedPages.trim()) {
+    fd.append('selected_pages', params.selectedPages.trim());
+  }
+  fd.append('append', params.append ? 'true' : 'false');
+
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/api/assets/door-window-pdf`, {
+      method: 'POST',
+      headers,
+      body: fd,
+    });
+  } catch {
+    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+  }
+
+  return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '門窗表 PDF 上傳失敗');
+}
+
+/**
+ * GET /api/assets/door-window-pdf/status
+ */
+export async function getDoorWindowPdfStatusViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  projectName: string
+): Promise<DoorWindowPdfStatus> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址，請先於右上角「⚙️ 設定」確認連線。');
+  }
+  if (!projectName.trim()) {
+    throw new Error('請先選擇或建立一個案場名稱。');
+  }
+
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `${baseUrl}/api/assets/door-window-pdf/status?project_name=${encodeURIComponent(projectName.trim())}`,
+      { method: 'GET', headers }
+    );
+  } catch {
+    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+  }
+
+  return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '查詢門窗表 PDF 狀態失敗');
+}
+
+/**
+ * DELETE /api/assets/door-window-pdf?keep_cache=...
+ */
+export async function deleteDoorWindowPdfViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  projectName: string,
+  keepCache: boolean
+): Promise<DoorWindowPdfStatus> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址，請先於右上角「⚙️ 設定」確認連線。');
+  }
+
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `${baseUrl}/api/assets/door-window-pdf?project_name=${encodeURIComponent(
+        projectName.trim()
+      )}&keep_cache=${keepCache ? 'true' : 'false'}`,
+      { method: 'DELETE', headers }
+    );
+  } catch {
+    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+  }
+
+  return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '清除門窗表 PDF 失敗');
+}
+
+/**
+ * POST /api/audit/dimension-check
+ */
+export async function runDimensionAuditViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  payload: DimensionCheckRequest
+): Promise<DimensionCheckResponse> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error(
+      '尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址，或確認本機引擎已啟動。'
+    );
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 180000);
+
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/api/audit/dimension-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('門窗尺寸核對逾時（超過 180 秒），建議縮減頁碼後再試。');
+    }
+    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  return handleEngineJsonResponse<DimensionCheckResponse>(res, '門窗尺寸核對失敗');
 }
