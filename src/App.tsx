@@ -141,6 +141,40 @@ export function App() {
   const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
   hasUnsavedChangesRef.current = hasUnsavedChanges;
 
+  // Debounced Auto-Save & 4-state sync tracking
+  const [dirtySeq, setDirtySeq] = useState(0);
+  const [autoSaveState, setAutoSaveState] = useState<
+    'idle' | 'pending' | 'saving' | 'synced' | 'error'
+  >('idle');
+  const [autoSaveError, setAutoSaveError] = useState<string | null>(null);
+  const [lastCloudSyncDisplay, setLastCloudSyncDisplay] = useState<string>('');
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+  const lastSyncedUpdatedAtRef = useRef(lastSyncedUpdatedAt);
+  lastSyncedUpdatedAtRef.current = lastSyncedUpdatedAt;
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const savingInFlightRef = useRef(false);
+  const inFlightSavePromiseRef = useRef<Promise<boolean> | null>(null);
+  const pendingDirtyRef = useRef(false);
+
+  const clearAutoSaveTimer = useCallback(() => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+  }, []);
+
+  const markWorkspaceDirty = useCallback(() => {
+    setHasUnsavedChanges(true);
+    setDirtySeq((n) => n + 1);
+    setAutoSaveError(null);
+    if (savingInFlightRef.current) {
+      pendingDirtyRef.current = true;
+    } else {
+      setAutoSaveState('pending');
+    }
+  }, []);
+
   // Non-blocking background cloud sync status & dirty-safe cloud newer notice
   const [syncStatus, setSyncStatus] = useState<
     'idle' | 'syncing_list' | 'fetching_project' | 'synced' | 'offline'
@@ -212,16 +246,19 @@ export function App() {
   // Real-time pure frontend mathjs calculation engine
   const computed = useMemo(() => calculateProject(workspace), [workspace]);
 
-  const mutateWorkspace = useCallback((updater: (prev: WorkspaceState) => WorkspaceState) => {
-    setWorkspace((prev) => {
-      const updated = syncCustomCategoriesAndBilling(updater(prev));
-      return {
-        ...updated,
-        updated_at: new Date().toISOString(),
-      };
-    });
-    setHasUnsavedChanges(true);
-  }, []);
+  const mutateWorkspace = useCallback(
+    (updater: (prev: WorkspaceState) => WorkspaceState) => {
+      setWorkspace((prev) => {
+        const updated = syncCustomCategoriesAndBilling(updater(prev));
+        return {
+          ...updated,
+          updated_at: new Date().toISOString(),
+        };
+      });
+      markWorkspaceDirty();
+    },
+    [markWorkspaceDirty]
+  );
 
   const customCategories = useMemo(
     () =>
@@ -735,7 +772,7 @@ export function App() {
         setWorkspace(syncCustomCategoriesAndBilling(finalWs));
         setLastSyncedUpdatedAt('');
         setIsDemoMode(false);
-        setHasUnsavedChanges(true);
+        markWorkspaceDirty();
         setActiveTab('map');
       } else {
         mutateWorkspace(() => finalWs);
@@ -773,11 +810,35 @@ export function App() {
 
   // On-Demand Project Switching: Instant IndexedDB cache hit if version matches, otherwise single `?action=get&id=`
   const handleSelectProject = async (projectName: string) => {
+    if (
+      projectName !== workspaceRef.current.project_name &&
+      !isDemoMode &&
+      gasConfig.url &&
+      (hasUnsavedChangesRef.current || savingInFlightRef.current)
+    ) {
+      clearAutoSaveTimer();
+      if (inFlightSavePromiseRef.current) {
+        await inFlightSavePromiseRef.current;
+      }
+      if (hasUnsavedChangesRef.current || pendingDirtyRef.current) {
+        const ok = await handleSaveToCloud(workspaceRef.current, false, true);
+        if (!ok) {
+          showToast('error', '目前案場尚未成功儲存至雲端，已取消切換案場以避免遺失變更');
+          return;
+        }
+      }
+    }
+
+    clearAutoSaveTimer();
+    pendingDirtyRef.current = false;
+    setAutoSaveError(null);
+
     if (projectName === '__demo__') {
       setWorkspace(createDemoWorkspace());
       setLastSyncedUpdatedAt('');
       setIsDemoMode(true);
       setHasUnsavedChanges(false);
+      setAutoSaveState('idle');
       setCloudNewerNotice(null);
       saveLastActiveProjectId('');
       showToast('info', '已切換至內建範例案場 (Demo Mode)');
@@ -799,6 +860,7 @@ export function App() {
       setIsDemoMode(false);
       setHasUnsavedChanges(false);
       setSyncStatus('synced');
+      setAutoSaveState('synced');
       showToast('success', `⚡ 本機快取秒開：${cached.workspace.project_name}`);
       return;
     }
@@ -815,6 +877,7 @@ export function App() {
       setIsDemoMode(false);
       setHasUnsavedChanges(false);
       setSyncStatus('synced');
+      setAutoSaveState('synced');
       showToast('success', `已載入雲端案場：${ws.project_name}`);
     } catch (err) {
       // If offline but stale cache exists, still let user open the cached copy safely!
@@ -824,9 +887,11 @@ export function App() {
         setIsDemoMode(false);
         setHasUnsavedChanges(false);
         setSyncStatus('offline');
+        setAutoSaveState('idle');
         showToast('info', `雲端無法連線，已開啟本機快取版本：${cached.workspace.project_name}`);
       } else {
         setSyncStatus('offline');
+        setAutoSaveState('idle');
         showToast('error', err instanceof Error ? err.message : '讀取案場失敗');
       }
     } finally {
@@ -910,10 +975,24 @@ export function App() {
     }
   };
 
-  // Build exact GAS v2.0 compatible save_project payload & POST (with CONFLICT overwrite guard)
+  // Build exact GAS v2.0 compatible save_project payload & POST (with CONFLICT overwrite guard & concurrency queue)
   const handleSaveToCloud = useCallback(
-    async (overrideState?: WorkspaceState, forceOverwrite = false) => {
-      const targetState = overrideState ?? workspace;
+    async (
+      overrideState?: WorkspaceState,
+      forceOverwrite = false,
+      silent = false
+    ): Promise<boolean> => {
+      clearAutoSaveTimer();
+
+      if (savingInFlightRef.current) {
+        pendingDirtyRef.current = true;
+        if (inFlightSavePromiseRef.current) {
+          return inFlightSavePromiseRef.current;
+        }
+        return false;
+      }
+
+      const targetState = overrideState ?? workspaceRef.current;
       const freshComputed = calculateProject(targetState);
       const payload = buildGasSavePayload(targetState, freshComputed);
 
@@ -922,81 +1001,156 @@ export function App() {
 
       if (isDemoMode || !gasConfig.url) {
         setHasUnsavedChanges(false);
-        showToast(
-          'info',
-          `Demo 模式已重算並暫存本機（未稅總計 $${freshComputed.summary.self_total.toLocaleString()}）；綁定 GAS 後即即時寫回試算表`
-        );
-        return;
+        setAutoSaveState('idle');
+        if (!silent) {
+          showToast(
+            'info',
+            `Demo 模式已重算並暫存本機（未稅總計 $${freshComputed.summary.self_total.toLocaleString()}）；綁定 GAS 後即即時寫回試算表`
+          );
+        }
+        return true;
       }
 
-      setSavingCloud(true);
-      try {
-        const res = await saveProjectToCloud(gasConfig, payload, {
-          expected_updated_at: forceOverwrite ? undefined : lastSyncedUpdatedAt,
-          force_overwrite: forceOverwrite,
-        });
-        const newTs = String(res.updatedAt || res.updated_at || new Date().toISOString()).trim();
-        if (newTs) {
-          setLastSyncedUpdatedAt(newTs);
-        }
-        setSaveConflict(null);
-        setCloudNewerNotice(null);
-        setHasUnsavedChanges(false);
-        setSyncStatus('synced');
-
-        // Immediately sync IndexedDB cache + localStorage lightweight metadata with server ISO updatedAt
-        const syncedWorkspace: WorkspaceState = {
-          ...targetState,
-          updated_at: newTs,
-        };
-        await putCachedProject(targetState.project_name, syncedWorkspace, newTs);
-        saveLastActiveProjectId(targetState.project_name);
-
-        // Ensure newly imported local project is reflected in project dropdown & localStorage meta
-        setProjects((prev) => {
-          const exists = prev.some((p) => p.project_name === targetState.project_name);
-          const nextList = exists
-            ? prev.map((p) =>
-                p.project_name === targetState.project_name
-                  ? {
-                      ...p,
-                      updated_at: newTs,
-                      confirmed_total: freshComputed.summary.self_total,
-                    }
-                  : p
-              )
-            : [
-                {
-                  project_name: targetState.project_name,
-                  updated_at: newTs,
-                  confirmed_total: freshComputed.summary.self_total,
-                },
-                ...prev,
-              ];
-          saveCachedProjectListMeta(nextList);
-          return nextList;
-        });
-        showToast(
-          'success',
-          res.message || '✅ 已同步寫回 Google 試算表（含三張分頁與完整快照）'
-        );
-      } catch (err) {
-        if (err instanceof SaveConflictError) {
-          setSaveConflict({
-            cloud_updated_at: err.cloud_updated_at,
-            cloud_source: err.cloud_source,
-            message: err.message,
-            pendingState: targetState,
+      const runSave = async (): Promise<boolean> => {
+        savingInFlightRef.current = true;
+        pendingDirtyRef.current = false;
+        setSavingCloud(true);
+        setAutoSaveState('saving');
+        setAutoSaveError(null);
+        try {
+          const res = await saveProjectToCloud(gasConfig, payload, {
+            expected_updated_at: forceOverwrite ? undefined : lastSyncedUpdatedAtRef.current,
+            force_overwrite: forceOverwrite,
           });
-        } else {
-          showToast('error', err instanceof Error ? err.message : '儲存至雲端失敗');
+          const newTs = String(res.updatedAt || res.updated_at || new Date().toISOString()).trim();
+          if (newTs) {
+            lastSyncedUpdatedAtRef.current = newTs;
+            setLastSyncedUpdatedAt(newTs);
+          }
+          setLastCloudSyncDisplay(new Date().toLocaleTimeString('zh-TW', { hour12: false }));
+          setSaveConflict(null);
+          setCloudNewerNotice(null);
+          if (!pendingDirtyRef.current) {
+            setHasUnsavedChanges(false);
+            setSyncStatus('synced');
+            setAutoSaveState('synced');
+          }
+
+          // Immediately sync IndexedDB cache + localStorage lightweight metadata with server ISO updatedAt
+          const syncedWorkspace: WorkspaceState = {
+            ...targetState,
+            updated_at: newTs,
+          };
+          await putCachedProject(targetState.project_name, syncedWorkspace, newTs);
+          saveLastActiveProjectId(targetState.project_name);
+
+          // Ensure newly imported local project is reflected in project dropdown & localStorage meta
+          setProjects((prev) => {
+            const exists = prev.some((p) => p.project_name === targetState.project_name);
+            const nextList = exists
+              ? prev.map((p) =>
+                  p.project_name === targetState.project_name
+                    ? {
+                        ...p,
+                        updated_at: newTs,
+                        confirmed_total: freshComputed.summary.self_total,
+                      }
+                    : p
+                )
+              : [
+                  {
+                    project_name: targetState.project_name,
+                    updated_at: newTs,
+                    confirmed_total: freshComputed.summary.self_total,
+                  },
+                  ...prev,
+                ];
+            saveCachedProjectListMeta(nextList);
+            return nextList;
+          });
+          if (!silent) {
+            showToast(
+              'success',
+              res.message || '✅ 已同步寫回 Google 試算表（含三張分頁與完整快照）'
+            );
+          }
+          return true;
+        } catch (err) {
+          if (err instanceof SaveConflictError) {
+            setSaveConflict({
+              cloud_updated_at: err.cloud_updated_at,
+              cloud_source: err.cloud_source,
+              message: err.message,
+              pendingState: targetState,
+            });
+            setAutoSaveState('error');
+            setAutoSaveError('雲端已有較新版本，請確認是否覆蓋');
+          } else {
+            const msg = err instanceof Error ? err.message : '儲存至雲端失敗';
+            setAutoSaveState('error');
+            setAutoSaveError(msg);
+            showToast('error', msg);
+          }
+          return false;
+        } finally {
+          savingInFlightRef.current = false;
+          inFlightSavePromiseRef.current = null;
+          setSavingCloud(false);
+          if (pendingDirtyRef.current) {
+            pendingDirtyRef.current = false;
+            window.setTimeout(() => {
+              void handleSaveToCloud(workspaceRef.current, false, true);
+            }, 50);
+          }
         }
-      } finally {
-        setSavingCloud(false);
-      }
+      };
+
+      const p = runSave();
+      inFlightSavePromiseRef.current = p;
+      return p;
     },
-    [workspace, isDemoMode, gasConfig, lastSyncedUpdatedAt, showToast]
+    [clearAutoSaveTimer, isDemoMode, gasConfig, showToast]
   );
+
+  // 3-second debounced auto-save whenever user edits occur
+  useEffect(() => {
+    if (dirtySeq === 0 || !hasUnsavedChanges || isDemoMode || !gasConfig.url) {
+      return;
+    }
+    clearAutoSaveTimer();
+    if (savingInFlightRef.current) {
+      pendingDirtyRef.current = true;
+      return;
+    }
+    setAutoSaveState('pending');
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      void handleSaveToCloud(workspaceRef.current, false, true);
+    }, 3000);
+
+    return () => {
+      clearAutoSaveTimer();
+    };
+  }, [dirtySeq, hasUnsavedChanges, isDemoMode, gasConfig.url, clearAutoSaveTimer, handleSaveToCloud]);
+
+  // Warn user before closing/refreshing tab while changes are pending or syncing
+  useEffect(() => {
+    const shouldWarn =
+      !isDemoMode &&
+      Boolean(gasConfig.url) &&
+      (hasUnsavedChanges ||
+        savingCloud ||
+        autoSaveState === 'pending' ||
+        autoSaveState === 'saving');
+    if (!shouldWarn) return;
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDemoMode, gasConfig.url, hasUnsavedChanges, savingCloud, autoSaveState]);
 
   const handleExportExcel = async () => {
     setExportingExcel(true);
@@ -1425,7 +1579,7 @@ export function App() {
       ),
     };
     setWorkspace(nextWorkspace);
-    setHasUnsavedChanges(true);
+    markWorkspaceDirty();
 
     if (saveCloudImmediately) {
       void handleSaveToCloud(nextWorkspace);
@@ -1650,40 +1804,74 @@ export function App() {
                 Demo
               </span>
             ) : (
-              syncStatus !== 'idle' && (
+              Boolean(gasConfig.url) &&
+              (syncStatus === 'syncing_list' ? (
                 <span
-                  aria-label="雲端快取同步狀態"
-                  className={`hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap ${
-                    syncStatus === 'syncing_list' || syncStatus === 'fetching_project'
-                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
-                      : syncStatus === 'offline'
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                        : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                  }`}
+                  aria-label="雲端同步清單中"
+                  className="hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-sky-500/15 border-sky-500/40 text-sky-300"
                 >
-                  {syncStatus === 'syncing_list' ? (
-                    <>
-                      <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                      同步清單中...
-                    </>
-                  ) : syncStatus === 'fetching_project' ? (
-                    <>
-                      <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-                      載入案場中...
-                    </>
-                  ) : syncStatus === 'offline' ? (
-                    <>
-                      <CloudOff className="w-2.5 h-2.5" />
-                      本機快取
-                    </>
-                  ) : (
-                    <>
-                      <Cloud className="w-2.5 h-2.5" />
-                      雲端已同步
-                    </>
-                  )}
+                  <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                  同步清單中...
                 </span>
-              )
+              ) : syncStatus === 'fetching_project' ? (
+                <span
+                  aria-label="載入案場中"
+                  className="hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-sky-500/15 border-sky-500/40 text-sky-300"
+                >
+                  <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                  載入案場中...
+                </span>
+              ) : savingCloud || autoSaveState === 'saving' ? (
+                <span
+                  aria-label="雲端同步中"
+                  className="hidden sm:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-sky-500/15 border-sky-500/45 text-sky-300"
+                >
+                  <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                  雲端同步中…
+                </span>
+              ) : autoSaveState === 'error' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleSaveToCloud(undefined, false, false)}
+                  title={autoSaveError || '雲端同步失敗，點擊立即重試'}
+                  aria-label="同步失敗，點此重試"
+                  className="inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/50 text-rose-300 transition"
+                >
+                  <AlertCircle className="w-2.5 h-2.5" />
+                  同步失敗，點此重試
+                </button>
+              ) : hasUnsavedChanges || autoSaveState === 'pending' ? (
+                <span
+                  aria-label="有變更，3秒後自動儲存"
+                  className="hidden sm:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-amber-500/15 border-amber-500/45 text-amber-300"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                  有變更（3秒後自動儲存…）
+                </span>
+              ) : syncStatus === 'offline' ? (
+                <span
+                  aria-label="本機快取"
+                  className="hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-amber-500/15 border-amber-500/40 text-amber-300"
+                >
+                  <CloudOff className="w-2.5 h-2.5" />
+                  本機快取
+                </span>
+              ) : (
+                <span
+                  aria-label="雲端已同步"
+                  title={
+                    lastCloudSyncDisplay
+                      ? `最後同步時間：${lastCloudSyncDisplay}`
+                      : lastSyncedUpdatedAt
+                        ? `最後同步：${lastSyncedUpdatedAt}`
+                        : '雲端已同步'
+                  }
+                  className="hidden md:inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold whitespace-nowrap bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                >
+                  <Cloud className="w-2.5 h-2.5" />
+                  雲端已同步
+                </span>
+              ))
             )}
           </div>
 
@@ -2299,6 +2487,10 @@ export function App() {
           setGasConfig({ url: '', secret: '', engineUrl: '' });
           setProjects([]);
           setCloudNewerNotice(null);
+          clearAutoSaveTimer();
+          pendingDirtyRef.current = false;
+          setAutoSaveState('idle');
+          setAutoSaveError(null);
           setSyncStatus('idle');
           setIsDemoMode(true);
           void runSingleEngineProbe('', false);
