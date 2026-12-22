@@ -290,6 +290,7 @@ interface PdfBasemapModalProps {
   engineBaseUrl: string;
   apiSecret: string;
   hasBackup: boolean;
+  initialFile?: File | null;
   onClose: () => void;
   onApply: (layers: CadLayer[]) => void;
   onRestore: () => void;
@@ -301,6 +302,7 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
   engineBaseUrl,
   apiSecret,
   hasBackup,
+  initialFile,
   onClose,
   onApply,
   onRestore,
@@ -311,6 +313,15 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<VectorPdfResult | null>(null);
+
+  useEffect(() => {
+    if (open && initialFile) {
+      setFile(initialFile);
+      setStep('upload');
+      setResult(null);
+      setError('');
+    }
+  }, [open, initialFile]);
 
   const [groupMode, setGroupMode] = useState<GroupMode>('layer');
   const [selected, setSelected] = useState<Set<string>>(new Set());

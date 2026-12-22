@@ -21,7 +21,10 @@ import { AiAuditCenterDrawer } from './components/AiAuditCenterDrawer';
 import { BillingTab, type AllocationRuleUpdateParams } from './components/BillingTab';
 import type { HotspotAllocationToggleParams } from './components/BillingHotspotDrawer';
 import { DwgImportModal, type DwgBatchImportResult } from './components/DwgImportModal';
-import { mergeParsedDwgIntoProject } from './utils/dwgMerge';
+import {
+  detectDwgMergeConflicts,
+  mergeParsedDwgIntoProject,
+} from './utils/dwgMerge';
 import { EquipmentTab } from './components/EquipmentTab';
 import { FloorPlanTab } from './components/FloorPlanTab';
 import { FloorsTab } from './components/FloorsTab';
@@ -225,6 +228,12 @@ export function App() {
   const [categoryAuditNonce, setCategoryAuditNonce] = useState(0);
   const lastEngineProbeAtRef = useRef(0);
   const [pdfBasemapOpen, setPdfBasemapOpen] = useState(false);
+  const [pendingPdfBasemapFile, setPendingPdfBasemapFile] = useState<File | null>(null);
+  const [pendingAppendConflict, setPendingAppendConflict] = useState<{
+    result: DwgBatchImportResult;
+    duplicateFloorNames: string[];
+    conflictingCodes: Array<{ code: string; existingSize: string; incomingSize: string }>;
+  } | null>(null);
   const [pdfBackup, setPdfBackup] = useState<{
     cadLayers?: CadLayer[];
     hiddenLayers?: string[];
@@ -781,12 +790,45 @@ export function App() {
   };
 
   // Unified multi-DWG batch import: 建立新案場（1～N 份）或 ➕ 追加至目前案場（1～N 份）
-  const handleDwgBatchImported = (result: DwgBatchImportResult): boolean => {
+  const handleDwgBatchImported = (
+    result: DwgBatchImportResult,
+    conflictOverride?: {
+      floorConflictPolicy: 'rename' | 'skip';
+      codeConflictPolicy: 'split' | 'skip';
+    }
+  ): boolean => {
     const okItems = result.items.filter((it) => it.payload);
     const failedItems = result.items.filter((it) => !it.payload);
     if (okItems.length === 0) return false;
 
     try {
+      if (result.mode === 'append' && !conflictOverride) {
+        const dupFloors = new Set<string>();
+        const conflictCodeMap = new Map<
+          string,
+          { code: string; existingSize: string; incomingSize: string }
+        >();
+        for (const item of okItems) {
+          const incoming = adaptCloudPayloadToWorkspace(
+            item.payload as Record<string, unknown>,
+            item.fileName.replace(/\.(dwg|dxf)$/i, '')
+          );
+          const report = detectDwgMergeConflicts(workspace, incoming);
+          for (const fn of report.duplicateFloorNames) dupFloors.add(fn);
+          for (const cc of report.conflictingCodes) {
+            if (!conflictCodeMap.has(cc.code)) conflictCodeMap.set(cc.code, cc);
+          }
+        }
+        if (dupFloors.size > 0 || conflictCodeMap.size > 0) {
+          setPendingAppendConflict({
+            result,
+            duplicateFloorNames: Array.from(dupFloors),
+            conflictingCodes: Array.from(conflictCodeMap.values()),
+          });
+          return true;
+        }
+      }
+
       let baseWs: WorkspaceState;
       let appliedTplName = '';
       let mainFallbackNote = '';
@@ -824,6 +866,8 @@ export function App() {
           sectionLabel: item.sectionLabel,
           appendIndex: appendIdx,
           forceSplit: result.forceSplit,
+          floorConflictPolicy: conflictOverride?.floorConflictPolicy,
+          codeConflictPolicy: conflictOverride?.codeConflictPolicy,
         });
         baseWs = merged.workspace;
         totalFloors += merged.addedFloorCount;
@@ -2703,7 +2747,7 @@ export function App() {
         onBatchImported={handleDwgBatchImported}
       />
 
-      {/* Unified Project Assets Modal (4 Independent Slots) */}
+      {/* Unified Project Assets Modal (Dual-Path: 新建案 / 追加至既有案場 + 4-Slot Drag & Drop) */}
       <ProjectAssetsModal
         open={projectAssetsOpen}
         projectName={workspace.project_name}
@@ -2716,9 +2760,21 @@ export function App() {
         scheduleCodeCount={Object.keys(workspace.schedule_dict).length}
         basemapLayerCount={workspace.standard_floor.cadLayers?.length ?? 0}
         hasBasemapBackup={pdfBackup !== null}
+        projects={projects}
+        quoteTemplates={quoteTemplates}
+        defaultQuoteTemplateId={workspace.active_quote_template_id ?? null}
+        activeBillingItemCount={workspace.billing_items.filter((b) => b.enabled).length}
+        activeQuoteTemplateName={
+          quoteTemplates.find((t) => t.id === workspace.active_quote_template_id)?.name
+        }
+        onSelectProject={handleSelectProject}
+        onBatchImported={(res) => handleDwgBatchImported(res)}
         onClose={() => setProjectAssetsOpen(false)}
         onOpenDwgImport={handleDwgImportClick}
-        onOpenPdfBasemap={() => setPdfBasemapOpen(true)}
+        onOpenPdfBasemapWithFile={(file) => {
+          setPendingPdfBasemapFile(file ?? null);
+          setPdfBasemapOpen(true);
+        }}
         onRestorePdfBasemap={handleRestorePdfBasemap}
         onOpenAuditCenter={() => setAuditCenterOpen(true)}
         onNotify={showToast}
@@ -2763,10 +2819,109 @@ export function App() {
         engineBaseUrl={engineInfo.activeUrl || ''}
         apiSecret={gasConfig.secret}
         hasBackup={pdfBackup !== null}
-        onClose={() => setPdfBasemapOpen(false)}
+        initialFile={pendingPdfBasemapFile}
+        onClose={() => {
+          setPdfBasemapOpen(false);
+          setPendingPdfBasemapFile(null);
+        }}
         onApply={handleApplyPdfBasemap}
         onRestore={handleRestorePdfBasemap}
       />
+
+      {/* Append Conflict Resolution Modal (略過 / 建立新層) */}
+      {pendingAppendConflict && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          onClick={() => setPendingAppendConflict(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-slate-900 border border-amber-500/50 shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                <h3 className="text-sm font-extrabold text-white">
+                  偵測到同名樓層或門窗編號衝突
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingAppendConflict(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs text-slate-300">
+              {pendingAppendConflict.duplicateFloorNames.length > 0 && (
+                <div className="rounded-xl bg-slate-950 border border-slate-800 p-2.5 space-y-1">
+                  <div className="font-bold text-amber-300">
+                    同名樓層（{pendingAppendConflict.duplicateFloorNames.length} 個）：
+                  </div>
+                  <div className="text-[11px] text-slate-300">
+                    {pendingAppendConflict.duplicateFloorNames.join('、')}
+                  </div>
+                </div>
+              )}
+              {pendingAppendConflict.conflictingCodes.length > 0 && (
+                <div className="rounded-xl bg-slate-950 border border-slate-800 p-2.5 space-y-1 max-h-36 overflow-y-auto">
+                  <div className="font-bold text-amber-300">
+                    同名但尺寸不同編號（{pendingAppendConflict.conflictingCodes.length} 個）：
+                  </div>
+                  {pendingAppendConflict.conflictingCodes.map((c) => (
+                    <div key={c.code} className="text-[11px] font-mono text-slate-300">
+                      • {c.code}：既有 {c.existingSize} vs 新檔 {c.incomingSize}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <p className="text-[11px] text-slate-400">
+                追加不會覆寫既有請款單價與停用狀態。請選擇如何處理上述衝突項目：
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingAppendConflict(null)}
+                className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pending = pendingAppendConflict;
+                  setPendingAppendConflict(null);
+                  handleDwgBatchImported(pending.result, {
+                    floorConflictPolicy: 'skip',
+                    codeConflictPolicy: 'skip',
+                  });
+                }}
+                className="py-2 px-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-xs font-extrabold"
+              >
+                略過重複項目
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pending = pendingAppendConflict;
+                  setPendingAppendConflict(null);
+                  handleDwgBatchImported(pending.result, {
+                    floorConflictPolicy: 'rename',
+                    codeConflictPolicy: 'split',
+                  });
+                }}
+                className="py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold"
+              >
+                建立新層並拆分
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Builder Quote Template Library Manager & PDF Import Modal */}
       <QuoteTemplateManagerModal

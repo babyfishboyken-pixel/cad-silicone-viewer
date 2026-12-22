@@ -11,6 +11,67 @@ export interface MergeParsedDwgOptions {
   appendIndex: number;
   /** Force split same-name codes even if dimensions match */
   forceSplit: boolean;
+  /** How to handle incoming floor names that already exist on target */
+  floorConflictPolicy?: 'rename' | 'skip';
+  /** How to handle incoming codes whose dimensions differ from existing target codes */
+  codeConflictPolicy?: 'split' | 'skip';
+}
+
+export interface DwgMergeConflictReport {
+  duplicateFloorNames: string[];
+  conflictingCodes: Array<{
+    code: string;
+    existingSize: string;
+    incomingSize: string;
+  }>;
+}
+
+export function detectDwgMergeConflicts(
+  target: WorkspaceState,
+  incoming: WorkspaceState
+): DwgMergeConflictReport {
+  const existingFloorNames = new Set<string>(
+    [target.standard_floor, ...target.non_standard_floors]
+      .map((f) => String(f?.name || '').trim())
+      .filter(Boolean)
+  );
+  const incomingFloors: FloorPlanData[] = [
+    incoming.standard_floor,
+    ...incoming.non_standard_floors,
+  ].filter(
+    (f): f is FloorPlanData =>
+      Boolean(f) &&
+      (f.markers?.length || 0) + (f.walls?.length || 0) + (f.cadLayers?.length || 0) > 0
+  );
+
+  const duplicateFloorNames: string[] = [];
+  for (const f of incomingFloors) {
+    const nm = String(f.name || '').trim();
+    if (nm && existingFloorNames.has(nm) && !duplicateFloorNames.includes(nm)) {
+      duplicateFloorNames.push(nm);
+    }
+  }
+
+  const conflictingCodes: DwgMergeConflictReport['conflictingCodes'] = [];
+  const seenNorm = new Set<string>();
+  for (const [inKey, inEntry] of Object.entries(incoming.schedule_dict || {})) {
+    if (!inEntry) continue;
+    const rawCode = String(inEntry.code || inKey).trim();
+    const norm = normalizeCode(rawCode);
+    if (!norm || seenNorm.has(norm)) continue;
+    seenNorm.add(norm);
+
+    const existing = findScheduleEntry(target.schedule_dict, rawCode);
+    if (existing && !sameSize(existing.entry, inEntry)) {
+      conflictingCodes.push({
+        code: rawCode,
+        existingSize: `${Number(existing.entry.width).toFixed(2)}×${Number(existing.entry.height).toFixed(2)}m`,
+        incomingSize: `${Number(inEntry.width).toFixed(2)}×${Number(inEntry.height).toFixed(2)}m`,
+      });
+    }
+  }
+
+  return { duplicateFloorNames, conflictingCodes };
 }
 
 export interface MergeParsedDwgResult {
@@ -102,6 +163,12 @@ export function mergeParsedDwgIntoProject(
       continue;
     }
 
+    if (opts.codeConflictPolicy === 'skip') {
+      renameMap.set(norm, existing.entry.code || existing.key);
+      mergedCodes.push(existing.entry.code || existing.key);
+      continue;
+    }
+
     // Split: allocate unique suffixed code
     let candidate = `${rawCode}-${codeSuffix}`;
     let n = 2;
@@ -133,6 +200,11 @@ export function mergeParsedDwgIntoProject(
 
   const appendedFloors: FloorPlanData[] = incomingFloors
     .filter((f) => (f.markers?.length || 0) + (f.walls?.length || 0) + (f.cadLayers?.length || 0) > 0)
+    .filter((f) => {
+      if (opts.floorConflictPolicy !== 'skip') return true;
+      const nm = String(f.name || '').trim();
+      return !nm || !takenFloorNames.has(nm);
+    })
     .map((f, idx) => {
       const name = uniqueFloorName(f.name, takenFloorNames, labelSuffix, appendIndex);
       takenFloorNames.add(name);
