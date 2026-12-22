@@ -153,14 +153,8 @@ function classifySpaceLabel(name: string): SpaceCategoryKey {
 const TAN_1_DEG = Math.tan(Math.PI / 180); // ~0.017455
 
 export interface FloorPlanHotspotConfig {
-  markerStates: Record<
-    string,
-    {
-      isMounted: boolean;
-      anomaly: 'missed' | 'mis_mounted' | null;
-    }
-  >;
-  filterMode: 'all' | 'anomaly';
+  /** Map of marker.id -> true if mounted on the active billing item */
+  mountedMarkerIds: Record<string, boolean>;
   onClickMarker: (marker: FloorMarker, clientX: number, clientY: number) => void;
 }
 
@@ -371,6 +365,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     startY: number;
     startTime: number;
     maxTouches: number;
+  } | null>(null);
+  const hotspotTapRef = useRef<{
+    markerId: string;
+    startX: number;
+    startY: number;
+    moved: boolean;
   } | null>(null);
   type StampUndoEntry =
     | { kind: 'single' }
@@ -1193,6 +1193,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       );
       layoffTapRef.current.pointerId = null;
       stampTapRef.current = null;
+      if (hotspotTapRef.current) hotspotTapRef.current.moved = true;
       setRectDraft(null);
     }
   };
@@ -1230,6 +1231,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       );
       layoffTapRef.current.pointerId = null;
       stampTapRef.current = null;
+      if (hotspotTapRef.current) hotspotTapRef.current.moved = true;
 
       const pts = Array.from(pointersRef.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -3581,19 +3583,19 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 const shortCatLabel = getCategoryShortLabel(spec.category);
                 const shortCharLen = Array.from(shortCatLabel).length;
 
-                const hs = hotspotConfig
-                  ? hotspotConfig.markerStates[m.id] ?? { isMounted: false, anomaly: null }
-                  : null;
-                const baseRadius = hs
-                  ? hs.isMounted
-                    ? 7.4
-                    : 6.4
+                const isHotspotMounted = hotspotConfig
+                  ? Boolean(hotspotConfig.mountedMarkerIds[m.id])
+                  : false;
+                const baseRadius = isHotspotMode
+                  ? isHotspotMounted
+                    ? 7.2
+                    : 6.2
                   : isCatMode
                     ? 12.2
                     : 10.5;
-                const activeRadius = hs ? baseRadius : isCatMode ? 14.5 : 13.5;
+                const activeRadius = isHotspotMode ? baseRadius : isCatMode ? 14.5 : 13.5;
                 const r =
-                  (!hs && (isSelected || isPressing || isCodeHighlighted || isDraftGlow)
+                  (!isHotspotMode && (isSelected || isPressing || isCodeHighlighted || isDraftGlow)
                     ? activeRadius
                     : baseRadius) * labelScale;
 
@@ -3615,8 +3617,45 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         }
                       : {};
 
+                const hotspotHandlers = hotspotConfig
+                  ? {
+                      onPointerDown: (e: React.PointerEvent) => {
+                        if (e.pointerType === 'mouse' && e.button !== 0) return;
+                        hotspotTapRef.current = {
+                          markerId: m.id,
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          moved: false,
+                        };
+                      },
+                      onPointerMove: (e: React.PointerEvent) => {
+                        const ht = hotspotTapRef.current;
+                        if (!ht || ht.markerId !== m.id) return;
+                        if (
+                          pointersRef.current.size >= 2 ||
+                          Math.hypot(e.clientX - ht.startX, e.clientY - ht.startY) >= 8
+                        ) {
+                          ht.moved = true;
+                        }
+                      },
+                      onClick: (e: React.MouseEvent) => {
+                        e.stopPropagation();
+                        const ht = hotspotTapRef.current;
+                        hotspotTapRef.current = null;
+                        if (
+                          gestureRef.current.moved ||
+                          gestureRef.current.type === 'pinch' ||
+                          (ht && ht.markerId === m.id && ht.moved)
+                        ) {
+                          return;
+                        }
+                        hotspotConfig.onClickMarker(m, e.clientX, e.clientY);
+                      },
+                    }
+                  : {};
+
                 const stampHandlers =
-                  isHotspotMode || isStamping || toolMode === 'delete_marker'
+                  !isHotspotMode && (isStamping || toolMode === 'delete_marker')
                     ? {
                         onPointerDown: (e: React.PointerEvent) => {
                           if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -3657,10 +3696,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                             dist < 8 &&
                             elapsed < 400
                           ) {
+                            pointersRef.current.delete(e.pointerId);
                             e.stopPropagation();
-                            if (hotspotConfig) {
-                              hotspotConfig.onClickMarker(m, e.clientX, e.clientY);
-                            } else if (toolMode === 'delete_marker') {
+                            if (toolMode === 'delete_marker') {
                               handleDeleteMarkerOnMap(m);
                             } else {
                               handleStampMarker(m);
@@ -3670,8 +3708,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       }
                     : {};
 
-                const circleFill = hs
-                  ? hs.isMounted
+                const circleFill = isHotspotMode
+                  ? isHotspotMounted
                     ? '#10b981'
                     : '#1e293b'
                   : m.ignored
@@ -3679,14 +3717,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     : isCatMode
                       ? catPalette.fill
                       : '#0f172a';
-                const circleStroke = hs
-                  ? hs.anomaly === 'missed'
-                    ? '#f59e0b'
-                    : hs.anomaly === 'mis_mounted'
-                      ? '#f43f5e'
-                      : hs.isMounted
-                        ? '#a7f3d0'
-                        : '#64748b'
+                const circleStroke = isHotspotMode
+                  ? isHotspotMounted
+                    ? '#a7f3d0'
+                    : '#64748b'
                   : isSelected
                     ? '#ffffff'
                     : isDraftGlow
@@ -3694,20 +3728,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       : isCatMode
                         ? catPalette.stroke
                         : unitCol;
-                const labelText = hs ? m.code : isCatMode ? shortCatLabel : m.code;
-                const labelFontSize = hs
-                  ? (hs.isMounted ? 6.6 : 5.9) * labelScale
+                const labelText = isHotspotMode ? m.code : isCatMode ? shortCatLabel : m.code;
+                const labelFontSize = isHotspotMode
+                  ? (isHotspotMounted ? 6.4 : 5.8) * labelScale
                   : isCatMode
                     ? (shortCharLen <= 1 ? 10.6 : shortCharLen === 2 ? 8.6 : 6.7) * labelScale
                     : 8.2 * labelScale;
-                const markerOpacity = hs
+                const markerOpacity = isHotspotMode
                   ? m.ignored
                     ? 0.2
-                    : hotspotConfig?.filterMode === 'anomaly' && !hs.anomaly
-                      ? 0.25
-                      : hs.isMounted
-                        ? 1
-                        : 0.65
+                    : isHotspotMounted
+                      ? 1
+                      : 0.65
                   : m.ignored
                     ? 0.38
                     : 1;
@@ -3720,6 +3752,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     data-marker-category={spec.category}
                     transform={`translate(${px}, ${py})`}
                     {...lpHandlers}
+                    {...hotspotHandlers}
                     {...stampHandlers}
                     className={`no-select-touch ${
                       isHotspotMode || toolMode === 'browse' || toolMode === 'delete_marker'
@@ -3732,25 +3765,16 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       r={Math.max(r * 1.25, (18 * unitScale) / Math.max(zoom, MIN_ZOOM))}
                       fill="transparent"
                     />
-                    {hs && hs.isMounted && (
+                    {isHotspotMode && isHotspotMounted && (
                       <circle
-                        r={r * 1.32}
+                        r={r * 1.28}
                         fill="#10b981"
-                        fillOpacity={0.18}
+                        fillOpacity={0.16}
                         stroke="#34d399"
-                        strokeWidth={1.0 * labelScale}
+                        strokeWidth={0.9 * labelScale}
                       />
                     )}
-                    {hs && hs.anomaly && (
-                      <circle
-                        r={r * 1.45}
-                        fill="none"
-                        stroke={hs.anomaly === 'missed' ? '#f59e0b' : '#f43f5e'}
-                        strokeWidth={1.6 * labelScale}
-                        strokeDasharray={`${2.6 * labelScale} ${1.8 * labelScale}`}
-                      />
-                    )}
-                    {!hs && (isCodeHighlighted || isDraftGlow || isSelected || isPressing) && (
+                    {!isHotspotMode && (isCodeHighlighted || isDraftGlow || isSelected || isPressing) && (
                       <circle
                         r={r * (isSelected ? 2.15 : isPressing ? 1.95 : 1.65)}
                         fill={isDraftGlow ? '#fde047' : '#38bdf8'}
@@ -3765,10 +3789,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       fill={circleFill}
                       stroke={circleStroke}
                       strokeWidth={
-                        (hs
-                          ? hs.isMounted || hs.anomaly
-                            ? 1.8
-                            : 1.2
+                        (isHotspotMode
+                          ? isHotspotMounted
+                            ? 1.6
+                            : 1.1
                           : isSelected || isDraftGlow
                             ? 2.8
                             : 2.1) * labelScale
@@ -3779,8 +3803,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       textAnchor="middle"
                       dominantBaseline="central"
                       fill={
-                        hs
-                          ? hs.isMounted
+                        isHotspotMode
+                          ? isHotspotMounted
                             ? '#022c22'
                             : '#cbd5e1'
                           : m.ignored

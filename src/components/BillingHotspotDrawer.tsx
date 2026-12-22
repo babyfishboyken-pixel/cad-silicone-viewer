@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -25,7 +24,6 @@ import { getCategoryBadgeClass } from '../utils/categories';
 import { normalizeCode } from '../utils/codeUtils';
 import {
   allocationMatchesBillingItem,
-  buildDefaultAllocationsForCategory,
   getEffectiveMarkerAllocations,
   inferDefaultPerimeterModeForBillingItem,
   PERIMETER_MODE_SHORT_LABELS,
@@ -34,7 +32,12 @@ import { FloorPlanTab, type FloorPlanHotspotConfig } from './FloorPlanTab';
 
 export interface HotspotAllocationToggleParams {
   action: 'mount' | 'unmount';
-  scope: 'code' | 'single';
+  /** Strictly bounded to `floorId`:
+   * - 'floor_code': all markers with matching code on this floor
+   * - 'floor_slot': this specific marker slot across standard floor layers
+   * - 'single': this single marker on a non-standard floor
+   */
+  scope: 'floor_code' | 'floor_slot' | 'single';
   floorId: string;
   markerId: string;
   code: string;
@@ -60,8 +63,6 @@ interface BillingHotspotDrawerProps {
   onToggleAllocation: (params: HotspotAllocationToggleParams) => void;
 }
 
-type AnomalyKind = 'missed' | 'mis_mounted' | null;
-
 interface AnalyzedMarker {
   marker: FloorMarker;
   normCode: string;
@@ -71,18 +72,15 @@ interface AnalyzedMarker {
   height: number;
   isMounted: boolean;
   matchedAlloc: QuoteAllocation | null;
-  isLocalOverride: boolean;
-  anomaly: AnomalyKind;
 }
 
 interface FloorAnalysis {
   floor: FloorPlanData;
   effectiveMult: number;
-  markerStates: FloorPlanHotspotConfig['markerStates'];
+  mountedMarkerIds: Record<string, boolean>;
   analyzedByMarkerId: Record<string, AnalyzedMarker>;
+  codeMarkerCountOnFloor: Record<string, number>;
   mountedCount: number;
-  unmountedCount: number;
-  anomalyCount: number;
   mountedTotalQty: number;
   mountedCodeChips: Array<{ code: string; perFloor: number; total: number }>;
 }
@@ -102,17 +100,19 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
   onUpdateFloor,
   onToggleAllocation,
 }) => {
-  const [filterMode, setFilterMode] = useState<'all' | 'anomaly'>('all');
   const [activeFloorId, setActiveFloorId] = useState<string>(standardFloor.id);
   const [chipsExpanded, setChipsExpanded] = useState(false);
   const [selectedMarkerPop, setSelectedMarkerPop] = useState<{
     floorId: string;
     floorName: string;
+    isStandard: boolean;
+    effectiveMult: number;
+    sameCodeCountOnFloor: number;
     am: AnalyzedMarker;
     top: number;
     left: number;
   } | null>(null);
-  const [popScope, setPopScope] = useState<'code' | 'single'>('code');
+  const [popScope, setPopScope] = useState<'floor_code' | 'floor_slot' | 'single'>('floor_code');
   const [popMode, setPopMode] = useState<PerimeterMode>(() =>
     inferDefaultPerimeterModeForBillingItem(billingItem)
   );
@@ -138,82 +138,41 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, selectedMarkerPop, onClose]);
 
-  const { floorAnalyses, totalMountedMarkers, totalAnomalies } = useMemo(() => {
+  const { floorAnalyses, totalMountedMarkers } = useMemo(() => {
     const allFloors = [standardFloor, ...nonStandardFloors];
     const matchesItem = (a: QuoteAllocation) =>
       allocationMatchesBillingItem(a, billingItem);
 
-    const mountedCodesSet = new Set<string>();
-    const unmountedCodesSet = new Set<string>();
-    const mountedCategoriesSet = new Set<string>();
-
-    for (const fl of allFloors) {
-      for (const m of fl.markers) {
-        if (m.ignored) continue;
-        const norm = normalizeCode(m.code) || m.code;
-        const spec = getEffectiveMarkerSchedule(m, scheduleDict);
-        const effAllocs = getEffectiveMarkerAllocations(m, scheduleDict).allocations;
-        if (effAllocs.some(matchesItem)) {
-          mountedCodesSet.add(norm);
-          mountedCategoriesSet.add(spec.category);
-        } else {
-          unmountedCodesSet.add(norm);
-        }
-      }
-    }
-
     let totalMounted = 0;
-    let totalAnom = 0;
 
     const analyses: FloorAnalysis[] = allFloors.map((fl) => {
       const effectiveMult = fl.is_standard
         ? Math.max(1, computed.space_bases.standard_floors || 1)
         : Math.max(1, fl.multiplier || 1);
       const chipCounts = new Map<string, number>();
+      const codeMarkerCountOnFloor: Record<string, number> = {};
       let mountedCount = 0;
-      let unmountedCount = 0;
-      let anomalyCount = 0;
 
-      const markerStates: FloorPlanHotspotConfig['markerStates'] = {};
+      const mountedMarkerIds: Record<string, boolean> = {};
       const analyzedByMarkerId: Record<string, AnalyzedMarker> = {};
 
       for (const m of fl.markers) {
         if (m.ignored) continue;
         const normCode = normalizeCode(m.code) || m.code;
+        codeMarkerCountOnFloor[normCode] = (codeMarkerCountOnFloor[normCode] || 0) + 1;
+
         const spec = getEffectiveMarkerSchedule(m, scheduleDict);
         const effUnit = getEffectiveMarkerUnit(m, fl.zones);
         const effRes = getEffectiveMarkerAllocations(m, scheduleDict);
         const matchedAlloc = effRes.allocations.find(matchesItem) ?? null;
         const isMounted = Boolean(matchedAlloc);
-        const isLocalOverride = Array.isArray(m.override_quote_allocations);
 
-        let anomaly: AnomalyKind = null;
-        if (!isMounted) {
-          const defaultHasItem = buildDefaultAllocationsForCategory(
-            spec.category,
-            billingItems
-          ).some(matchesItem);
-          if (
-            mountedCodesSet.has(normCode) ||
-            mountedCategoriesSet.has(spec.category) ||
-            defaultHasItem
-          ) {
-            anomaly = 'missed';
-          }
-          unmountedCount += 1;
-        } else {
-          const dictEntry = scheduleDict[normCode];
-          const dictMounted = Boolean(dictEntry?.quoteAllocations?.some(matchesItem));
-          if ((isLocalOverride && !dictMounted) || unmountedCodesSet.has(normCode)) {
-            anomaly = 'mis_mounted';
-          }
+        if (isMounted) {
           mountedCount += 1;
           chipCounts.set(normCode, (chipCounts.get(normCode) || 0) + 1);
         }
 
-        if (anomaly !== null) anomalyCount += 1;
-
-        markerStates[m.id] = { isMounted, anomaly };
+        mountedMarkerIds[m.id] = isMounted;
         analyzedByMarkerId[m.id] = {
           marker: m,
           normCode,
@@ -223,13 +182,10 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
           height: spec.height,
           isMounted,
           matchedAlloc,
-          isLocalOverride,
-          anomaly,
         };
       }
 
       totalMounted += mountedCount * effectiveMult;
-      totalAnom += anomalyCount;
 
       const mountedCodeChips = Array.from(chipCounts.entries())
         .sort((a, b) => a[0].localeCompare(b[0], 'zh-Hant', { numeric: true }))
@@ -242,11 +198,10 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
       return {
         floor: fl,
         effectiveMult,
-        markerStates,
+        mountedMarkerIds,
         analyzedByMarkerId,
+        codeMarkerCountOnFloor,
         mountedCount,
-        unmountedCount,
-        anomalyCount,
         mountedTotalQty: mountedCount * effectiveMult,
         mountedCodeChips,
       };
@@ -255,14 +210,12 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
     return {
       floorAnalyses: analyses,
       totalMountedMarkers: totalMounted,
-      totalAnomalies: totalAnom,
     };
   }, [
     standardFloor,
     nonStandardFloors,
     scheduleDict,
     billingItem,
-    billingItems,
     computed.space_bases.standard_floors,
   ]);
 
@@ -274,24 +227,21 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
     [floorAnalyses, activeFloorId]
   );
 
-  const switcherAnalyses = useMemo(() => {
-    if (filterMode === 'all') return floorAnalyses;
-    const filtered = floorAnalyses.filter(
-      (a) => a.anomalyCount > 0 || a.mountedCount === 0
-    );
-    return filtered.length > 0 ? filtered : floorAnalyses;
-  }, [floorAnalyses, filterMode]);
+  // Reset scope when switching floors so previous floor's scope state never leaks
+  useEffect(() => {
+    setPopScope('floor_code');
+    setSelectedMarkerPop(null);
+  }, [activeFloorId]);
 
   const hotspotConfig = useMemo<FloorPlanHotspotConfig | undefined>(() => {
     if (!activeAnalysis) return undefined;
     return {
-      markerStates: activeAnalysis.markerStates,
-      filterMode,
+      mountedMarkerIds: activeAnalysis.mountedMarkerIds,
       onClickMarker: (marker, clientX, clientY) => {
         const am = activeAnalysis.analyzedByMarkerId[marker.id];
         if (!am) return;
-        const popW = 280;
-        const popH = 290;
+        const popW = 296;
+        const popH = 330;
         const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
         const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
         const left = Math.max(8, Math.min(clientX - popW / 2, vw - popW - 8));
@@ -299,7 +249,9 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
           clientY + 12 + popH > vh
             ? Math.max(8, clientY - popH - 12)
             : clientY + 12;
-        setPopScope(am.isLocalOverride ? 'single' : 'code');
+        const sameCodeCountOnFloor =
+          activeAnalysis.codeMarkerCountOnFloor[am.normCode] || 1;
+        setPopScope('floor_code');
         setPopMode(
           am.matchedAlloc?.perimeterMode ??
             inferDefaultPerimeterModeForBillingItem(billingItem)
@@ -308,13 +260,16 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
         setSelectedMarkerPop({
           floorId: activeAnalysis.floor.id,
           floorName: activeAnalysis.floor.name,
+          isStandard: activeAnalysis.floor.is_standard,
+          effectiveMult: activeAnalysis.effectiveMult,
+          sameCodeCountOnFloor,
           am,
           top,
           left,
         });
       },
     };
-  }, [activeAnalysis, filterMode, billingItem]);
+  }, [activeAnalysis, billingItem]);
 
   if (!open) return null;
 
@@ -357,67 +312,33 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
           </button>
         </div>
 
-        {/* Filter, Legend & Floor Switcher */}
+        {/* Binary Legend & Floor Switcher */}
         <div className="px-3 sm:px-4 py-2 border-b border-slate-800/80 bg-slate-900/95 space-y-2 shrink-0">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="inline-flex rounded-xl bg-slate-950 border border-slate-800 p-0.5">
-              <button
-                type="button"
-                onClick={() => setFilterMode('all')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition ${
-                  filterMode === 'all'
-                    ? 'bg-sky-500 text-slate-950'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                全部樓層 ({floorAnalyses.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setFilterMode('anomaly')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition inline-flex items-center gap-1 ${
-                  filterMode === 'anomaly'
-                    ? 'bg-amber-400 text-slate-950'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <AlertTriangle className="w-3.5 h-3.5" />
-                僅異常（{totalAnomalies}）
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2.5 flex-wrap text-[10.5px] text-slate-300">
-              <span className="inline-flex items-center gap-1">
+            <div className="flex items-center gap-3 text-[11px] text-slate-300">
+              <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-emerald-200" />
-                已掛載
+                已掛載（點擊可移除）
               </span>
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-full bg-slate-800 border border-slate-500" />
-                未掛載（灰暗）
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="w-2.5 h-2.5 rounded-full border-2 border-dashed border-amber-400" />
-                疑似漏掛
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="w-2.5 h-2.5 rounded-full border-2 border-dashed border-rose-400" />
-                局部／不一致
+                未掛載灰暗（點擊可掛載）
               </span>
             </div>
+            <span className="text-[10.5px] text-slate-400">
+              可雙指縮放與拖曳平移 · 修改僅作用於目前切換的圖面
+            </span>
           </div>
 
           {/* Horizontal Floor Switcher (All floors always listed) */}
           <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            {switcherAnalyses.map((a) => {
+            {floorAnalyses.map((a) => {
               const isActive = activeAnalysis?.floor.id === a.floor.id;
               return (
                 <button
                   key={a.floor.id}
                   type="button"
-                  onClick={() => {
-                    setActiveFloorId(a.floor.id);
-                    setSelectedMarkerPop(null);
-                  }}
+                  onClick={() => setActiveFloorId(a.floor.id)}
                   className={`shrink-0 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition flex items-center gap-1.5 ${
                     isActive
                       ? 'bg-emerald-500/20 border-emerald-400 text-white shadow'
@@ -435,11 +356,6 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
                   ) : (
                     <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9.5px] font-mono">
                       {a.mountedCount}點
-                    </span>
-                  )}
-                  {a.anomalyCount > 0 && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9.5px] font-mono">
-                      異常{a.anomalyCount}
                     </span>
                   )}
                 </button>
@@ -521,189 +437,232 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
         </div>
       </aside>
 
-      {/* Portal Popover: Bidirectional Mount / Unmount */}
+      {/* Portal Popover: Bidirectional Mount / Unmount (Strictly Bounded to Current Floor) */}
       {selectedMarkerPop &&
         typeof document !== 'undefined' &&
-        createPortal(
-          <>
-            <div
-              className="fixed inset-0 z-[70]"
-              onClick={() => setSelectedMarkerPop(null)}
-            />
-            <div
-              style={{ top: selectedMarkerPop.top, left: selectedMarkerPop.left }}
-              onClick={(e) => e.stopPropagation()}
-              className="fixed z-[80] w-[280px] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3.5 space-y-3 text-xs"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="font-mono text-sm font-extrabold text-white">
-                      {selectedMarkerPop.am.normCode}
-                    </span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                        selectedMarkerPop.am.isMounted
-                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/45'
-                          : 'bg-slate-800 text-slate-300 border-slate-600'
-                      }`}
-                    >
-                      {selectedMarkerPop.am.isMounted ? '已掛載' : '未掛載'}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 flex items-center gap-1.5 flex-wrap">
-                    <span className="inline-flex items-center gap-0.5">
-                      <MapPin className="w-3 h-3" />
-                      {selectedMarkerPop.floorName} · {selectedMarkerPop.am.effUnit}
-                    </span>
-                    <span className="font-mono">
-                      {selectedMarkerPop.am.width.toFixed(2)}×{selectedMarkerPop.am.height.toFixed(2)}m
-                    </span>
-                  </div>
-                  <span
-                    className={`inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded-full border ${getCategoryBadgeClass(
-                      selectedMarkerPop.am.category,
-                      customCategories
-                    )}`}
-                  >
-                    {selectedMarkerPop.am.category}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedMarkerPop(null)}
-                  className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
+        (() => {
+          const {
+            floorId,
+            floorName,
+            isStandard,
+            effectiveMult,
+            sameCodeCountOnFloor,
+            am,
+            top,
+            left,
+          } = selectedMarkerPop;
+          const isStdMulti = isStandard && effectiveMult > 1;
+          const floorCodeAffected = sameCodeCountOnFloor * effectiveMult;
+          const activeScope: 'floor_code' | 'floor_slot' | 'single' =
+            isStdMulti
+              ? popScope === 'floor_slot'
+                ? 'floor_slot'
+                : 'floor_code'
+              : popScope === 'single'
+                ? 'single'
+                : 'floor_code';
 
-              {/* Scope Toggle */}
-              <div className="rounded-xl bg-slate-950 border border-slate-800 p-0.5 grid grid-cols-2 gap-1">
-                <button
-                  type="button"
-                  onClick={() => setPopScope('code')}
-                  className={`py-1.5 px-2 rounded-lg text-[10.5px] font-extrabold transition ${
-                    popScope === 'code'
-                      ? 'bg-sky-500 text-slate-950'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  🌐 套用全案
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPopScope('single')}
-                  className={`py-1.5 px-2 rounded-lg text-[10.5px] font-extrabold transition ${
-                    popScope === 'single'
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  📍 僅此標點
-                </button>
-              </div>
+          const scopeSummaryText =
+            activeScope === 'floor_code'
+              ? isStdMulti
+                ? `將套用至標準層內所有 ${am.normCode}（${sameCodeCountOnFloor} 處 × ${effectiveMult} 層 = ${floorCodeAffected} 個），不影響非標準層。`
+                : `將套用至「${floorName}」內所有 ${am.normCode}（共 ${floorCodeAffected} 個），不影響其他樓層。`
+              : activeScope === 'floor_slot'
+                ? `僅套用至標準層「${am.effUnit}」此點位（對應 ${effectiveMult} 層），不影響同層其他 ${am.normCode} 與非標準層。`
+                : `僅修改「${floorName}」此單一標點（${am.effUnit}，1 個）。`;
 
-              {!selectedMarkerPop.am.isMounted ? (
-                <>
-                  <div className="space-y-1.5">
-                    <div className="text-[10.5px] text-slate-400 font-semibold">
-                      掛載計算公式與次數
-                    </div>
-                    <div className="grid grid-cols-2 gap-1">
-                      {(['four_sides', 'three_sides', 'area_cai', 'count'] as PerimeterMode[]).map(
-                        (mode) => (
-                          <button
-                            key={mode}
-                            type="button"
-                            onClick={() => setPopMode(mode)}
-                            className={`py-1 px-2 rounded-lg border text-[10.5px] font-bold transition ${
-                              popMode === mode
-                                ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                                : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                            }`}
-                          >
-                            {PERIMETER_MODE_SHORT_LABELS[mode]}
-                          </button>
-                        )
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[10.5px] text-slate-400">次數：</span>
-                      {[1, 2].map((mult) => (
-                        <button
-                          key={mult}
-                          type="button"
-                          onClick={() => setPopMult(mult)}
-                          className={`px-2.5 py-0.5 rounded-lg border text-[11px] font-mono font-bold transition ${
-                            popMult === mult
-                              ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
-                              : 'bg-slate-950 border-slate-800 text-slate-400'
-                          }`}
-                        >
-                          ×{mult}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onToggleAllocation({
-                        action: 'mount',
-                        scope: popScope,
-                        floorId: selectedMarkerPop.floorId,
-                        markerId: selectedMarkerPop.am.marker.id,
-                        code: selectedMarkerPop.am.marker.code,
-                        billingItemId: billingItem.id,
-                        billingItemName: billingItem.name,
-                        perimeterMode: popMode,
-                        multiplier: popMult,
-                      });
-                      setSelectedMarkerPop(null);
-                    }}
-                    className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-1 transition"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    掛載至此請款項目（{popScope === 'code' ? '套用全案' : '僅此標點'}）
-                  </button>
-                </>
-              ) : (
-                <>
-                  {selectedMarkerPop.am.matchedAlloc && (
-                    <div className="rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-300 flex items-center justify-between">
-                      <span>目前公式</span>
-                      <span className="font-mono font-bold text-emerald-300">
-                        {PERIMETER_MODE_SHORT_LABELS[selectedMarkerPop.am.matchedAlloc.perimeterMode]} ×
-                        {selectedMarkerPop.am.matchedAlloc.multiplier}
+          return createPortal(
+            <>
+              <div
+                className="fixed inset-0 z-[70]"
+                onPointerDown={() => setSelectedMarkerPop(null)}
+              />
+              <div
+                style={{ top, left }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                className="fixed z-[80] w-[296px] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3.5 space-y-3 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-mono text-sm font-extrabold text-white">
+                        {am.normCode}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                          am.isMounted
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/45'
+                            : 'bg-slate-800 text-slate-300 border-slate-600'
+                        }`}
+                      >
+                        {am.isMounted ? '已掛載' : '未掛載'}
                       </span>
                     </div>
-                  )}
+                    <div className="text-[11px] text-slate-400 flex items-center gap-1.5 flex-wrap">
+                      <span className="inline-flex items-center gap-0.5">
+                        <MapPin className="w-3 h-3" />
+                        {floorName} · {am.effUnit}
+                      </span>
+                      <span className="font-mono">
+                        {am.width.toFixed(2)}×{am.height.toFixed(2)}m
+                      </span>
+                    </div>
+                    <span
+                      className={`inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded-full border ${getCategoryBadgeClass(
+                        am.category,
+                        customCategories
+                      )}`}
+                    >
+                      {am.category}
+                    </span>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      onToggleAllocation({
-                        action: 'unmount',
-                        scope: popScope,
-                        floorId: selectedMarkerPop.floorId,
-                        markerId: selectedMarkerPop.am.marker.id,
-                        code: selectedMarkerPop.am.marker.code,
-                        billingItemId: billingItem.id,
-                        billingItemName: billingItem.name,
-                      });
-                      setSelectedMarkerPop(null);
-                    }}
-                    className="w-full py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/50 text-rose-200 font-extrabold text-xs inline-flex items-center justify-center gap-1 transition"
+                    onClick={() => setSelectedMarkerPop(null)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 shrink-0"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    從此請款項目移除（{popScope === 'code' ? '套用全案' : '僅此標點'}）
+                    <X className="w-3.5 h-3.5" />
                   </button>
-                </>
-              )}
-            </div>
-          </>,
-          document.body
-        )}
+                </div>
+
+                {/* Per-Floor Dynamic Scope Selector */}
+                <div className="space-y-1.5">
+                  <div className="text-[10.5px] text-slate-400 font-semibold">
+                    套用範圍（限目前圖層）
+                  </div>
+                  <div className="rounded-xl bg-slate-950 border border-slate-800 p-0.5 grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setPopScope('floor_code')}
+                      className={`py-1.5 px-2 rounded-lg text-[10.5px] font-extrabold transition ${
+                        activeScope === 'floor_code'
+                          ? 'bg-sky-500 text-slate-950'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {isStdMulti ? '套用本圖層' : '套用本層'}（{floorCodeAffected} 個）
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPopScope(isStdMulti ? 'floor_slot' : 'single')}
+                      className={`py-1.5 px-2 rounded-lg text-[10.5px] font-extrabold transition ${
+                        activeScope !== 'floor_code'
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {isStdMulti
+                        ? `套用至該點位（${effectiveMult} 個）`
+                        : '僅此單點（1 個）'}
+                    </button>
+                  </div>
+                  <div className="text-[10.5px] text-slate-300 bg-slate-950/75 border border-slate-800/80 rounded-lg px-2.5 py-1.5 leading-relaxed">
+                    {scopeSummaryText}
+                  </div>
+                </div>
+
+                {!am.isMounted ? (
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="text-[10.5px] text-slate-400 font-semibold">
+                        掛載計算公式與次數
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        {(['four_sides', 'three_sides', 'area_cai', 'count'] as PerimeterMode[]).map(
+                          (mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => setPopMode(mode)}
+                              className={`py-1 px-2 rounded-lg border text-[10.5px] font-bold transition ${
+                                popMode === mode
+                                  ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {PERIMETER_MODE_SHORT_LABELS[mode]}
+                            </button>
+                          )
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[10.5px] text-slate-400">次數：</span>
+                        {[1, 2].map((mult) => (
+                          <button
+                            key={mult}
+                            type="button"
+                            onClick={() => setPopMult(mult)}
+                            className={`px-2.5 py-0.5 rounded-lg border text-[11px] font-mono font-bold transition ${
+                              popMult === mult
+                                ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                                : 'bg-slate-950 border-slate-800 text-slate-400'
+                            }`}
+                          >
+                            ×{mult}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleAllocation({
+                          action: 'mount',
+                          scope: activeScope,
+                          floorId,
+                          markerId: am.marker.id,
+                          code: am.marker.code,
+                          billingItemId: billingItem.id,
+                          billingItemName: billingItem.name,
+                          perimeterMode: popMode,
+                          multiplier: popMult,
+                        });
+                        setSelectedMarkerPop(null);
+                      }}
+                      className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-1 transition"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      掛載至此工項
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {am.matchedAlloc && (
+                      <div className="rounded-xl bg-slate-950 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-300 flex items-center justify-between">
+                        <span>目前公式</span>
+                        <span className="font-mono font-bold text-emerald-300">
+                          {PERIMETER_MODE_SHORT_LABELS[am.matchedAlloc.perimeterMode]} ×
+                          {am.matchedAlloc.multiplier}
+                        </span>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleAllocation({
+                          action: 'unmount',
+                          scope: activeScope,
+                          floorId,
+                          markerId: am.marker.id,
+                          code: am.marker.code,
+                          billingItemId: billingItem.id,
+                          billingItemName: billingItem.name,
+                        });
+                        setSelectedMarkerPop(null);
+                      }}
+                      className="w-full py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/50 text-rose-200 font-extrabold text-xs inline-flex items-center justify-center gap-1 transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      從此工項移除（取消掛載）
+                    </button>
+                  </>
+                )}
+              </div>
+            </>,
+            document.body
+          );
+        })()}
     </div>
   );
 };
