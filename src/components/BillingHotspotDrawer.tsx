@@ -138,8 +138,13 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, selectedMarkerPop, onClose]);
 
+  const enabledNonStandardFloors = useMemo(
+    () => nonStandardFloors.filter((fl) => fl.enabled),
+    [nonStandardFloors]
+  );
+
   const { floorAnalyses, totalMountedMarkers } = useMemo(() => {
-    const allFloors = [standardFloor, ...nonStandardFloors];
+    const allFloors = [standardFloor, ...enabledNonStandardFloors];
     const matchesItem = (a: QuoteAllocation) =>
       allocationMatchesBillingItem(a, billingItem);
 
@@ -213,7 +218,7 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
     };
   }, [
     standardFloor,
-    nonStandardFloors,
+    enabledNonStandardFloors,
     scheduleDict,
     billingItem,
     computed.space_bases.standard_floors,
@@ -371,7 +376,7 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
               <FloorPlanTab
                 key={activeAnalysis.floor.id}
                 floor={activeAnalysis.floor}
-                allFloors={[standardFloor, ...nonStandardFloors]}
+                allFloors={[standardFloor, ...enabledNonStandardFloors]}
                 unitsList={unitsList}
                 scheduleDict={scheduleDict}
                 billingItems={billingItems}

@@ -3587,9 +3587,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   ? Boolean(hotspotConfig.mountedMarkerIds[m.id])
                   : false;
                 const baseRadius = isHotspotMode
-                  ? isHotspotMounted
-                    ? 7.2
-                    : 6.2
+                  ? 10.5
                   : isCatMode
                     ? 12.2
                     : 10.5;
@@ -3730,7 +3728,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         : unitCol;
                 const labelText = isHotspotMode ? m.code : isCatMode ? shortCatLabel : m.code;
                 const labelFontSize = isHotspotMode
-                  ? (isHotspotMounted ? 6.4 : 5.8) * labelScale
+                  ? 8.2 * labelScale
                   : isCatMode
                     ? (shortCharLen <= 1 ? 10.6 : shortCharLen === 2 ? 8.6 : 6.7) * labelScale
                     : 8.2 * labelScale;
@@ -3739,7 +3737,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     ? 0.2
                     : isHotspotMounted
                       ? 1
-                      : 0.65
+                      : 0.58
                   : m.ignored
                     ? 0.38
                     : 1;
