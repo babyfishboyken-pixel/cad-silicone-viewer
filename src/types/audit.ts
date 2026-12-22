@@ -136,6 +136,11 @@ export interface DimensionExtractedEntry {
   note?: string;
   conflict?: boolean;
   candidates?: DimensionPdfCandidate[];
+  crop_image_url?: string | null;
+  crop_url?: string | null;
+  crop_base64?: string | null;
+  crop_image?: string | null;
+  tile_image_url?: string | null;
 }
 
 export interface DimensionAuditIssue {
@@ -150,6 +155,11 @@ export interface DimensionAuditIssue {
   pdf_candidates?: DimensionPdfCandidate[];
   suggested_action: DimensionSuggestedAction | null;
   status: 'open' | 'applied' | 'ignored';
+  crop_image_url?: string | null;
+  crop_url?: string | null;
+  crop_base64?: string | null;
+  crop_image?: string | null;
+  tile_image_url?: string | null;
 }
 
 export interface DimensionMissingInSystem {

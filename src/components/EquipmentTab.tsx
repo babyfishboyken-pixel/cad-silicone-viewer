@@ -20,6 +20,7 @@ import type {
   SpaceBaseOverrides,
 } from '../types/project';
 import { evaluateBillingItem } from '../utils/calcEngine';
+import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import { BUILTIN_BLOCKS, createBlockBillingItem } from '../utils/demoData';
 import { isPublicUnit } from '../utils/geometry';
 
@@ -51,6 +52,11 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
   const [basesExpanded, setBasesExpanded] = useState(true);
   const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
   const [showLibraryDrawer, setShowLibraryDrawer] = useState(false);
+  const [pendingDeleteItem, setPendingDeleteItem] = useState<{
+    item: BillingItemConfig;
+    qty: number;
+    amount: number;
+  } | null>(null);
 
   // Custom new equipment item form
   const [showNewForm, setShowNewForm] = useState(false);
@@ -474,7 +480,13 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                           {item.kind === 'block' && (
                             <button
                               type="button"
-                              onClick={() => onDeleteBillingItem(item.id)}
+                              onClick={() =>
+                                setPendingDeleteItem({
+                                  item,
+                                  qty: preview.raw_qty,
+                                  amount: preview.amount,
+                                })
+                              }
                               aria-label={`刪除 ${item.name}`}
                               className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 transition"
                               title="移除此設備品項"
@@ -972,6 +984,33 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
           </div>
         </div>
       )}
+      <ConfirmDeleteModal
+        open={Boolean(pendingDeleteItem)}
+        title={`刪除「${pendingDeleteItem?.item.name || ''}」？`}
+        description={
+          pendingDeleteItem ? (
+            <>
+              確定要刪除「<strong className="text-white">{pendingDeleteItem.item.name}</strong>」
+              （<span className="font-mono font-bold text-amber-300">
+                {pendingDeleteItem.qty.toLocaleString()} {pendingDeleteItem.item.unit}
+              </span>{' '}
+              /{' '}
+              <span className="font-mono font-bold text-emerald-300">
+                ${pendingDeleteItem.amount.toLocaleString()}
+              </span>
+              ）？
+            </>
+          ) : null
+        }
+        impactNote="刪除後將立即從「設備與其他」及「請款報價台」移除，並重新計算總計（可於頂部點「復原」還原）。"
+        onCancel={() => setPendingDeleteItem(null)}
+        onConfirm={() => {
+          if (!pendingDeleteItem) return;
+          const id = pendingDeleteItem.item.id;
+          setPendingDeleteItem(null);
+          onDeleteBillingItem(id);
+        }}
+      />
     </div>
   );
 };

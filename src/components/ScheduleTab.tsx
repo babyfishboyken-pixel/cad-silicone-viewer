@@ -21,6 +21,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { DimensionCheckResponse } from '../types/audit';
+import { AuditCropPreview, resolveCropImageSrc } from './AuditCropPreview';
+import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import type {
   AiAuditDecision,
   ComputedSpaceBases,
@@ -94,6 +96,7 @@ interface ScheduleTabProps {
   onToggleHideCode?: (code: string, hide: boolean) => void;
   onRestoreAllHiddenCodes?: () => void;
   onDeleteEntry?: (code: string) => void;
+  engineBaseUrl?: string;
 }
 
 export const CATEGORY_BADGE_COLORS = DEFAULT_CATEGORY_BADGE_COLORS;
@@ -158,6 +161,7 @@ interface AiAuditCellInfo {
   sourceTile?: string;
   note?: string;
   canApply?: boolean;
+  cropImageUrl?: string | null;
 }
 
 export const ScheduleTab: React.FC<ScheduleTabProps> = ({
@@ -185,6 +189,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onToggleHideCode,
   onRestoreAllHiddenCodes,
   onDeleteEntry,
+  engineBaseUrl = '',
 }) => {
   const [search, setSearch] = useState('');
   const [showSearch, setShowSearch] = useState(false);
@@ -577,6 +582,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           sourceTile: prev?.tile ?? cand?.tile,
           note: iss.reason || iss.title,
           canApply: Boolean(iss.suggested_action && pdfW && pdfH),
+          cropImageUrl:
+            resolveCropImageSrc(engineBaseUrl, iss) ||
+            resolveCropImageSrc(engineBaseUrl, prev),
         };
         continue;
       }
@@ -586,6 +594,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           status: 'red',
           label: 'PDF 缺漏',
           note: '門窗表 PDF 中未找到此編號',
+          cropImageUrl: null,
         };
         continue;
       }
@@ -600,11 +609,12 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           sourceTile: prev.tile,
           note: prev.note || '門窗表尺寸與系統一致',
           canApply: Boolean(prev.width_m && prev.height_m),
+          cropImageUrl: resolveCropImageSrc(engineBaseUrl, prev),
         };
       }
     }
     return map;
-  }, [dimensionAuditResult, scheduleDict]);
+  }, [dimensionAuditResult, scheduleDict, engineBaseUrl]);
 
   useEffect(() => {
     if (!aiAuditPopover && !codeMenu) return;
@@ -2390,6 +2400,14 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   </div>
                 )}
 
+                <AuditCropPreview
+                  compact
+                  code={aiAuditPopover.code}
+                  imageUrl={aiAuditPopover.info.cropImageUrl ?? null}
+                  page={aiAuditPopover.info.sourcePage}
+                  tile={aiAuditPopover.info.sourceTile}
+                />
+
                 <div className="flex items-center gap-1.5">
                   {canApplyDim && (
                     <button
@@ -2506,66 +2524,33 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
         )}
 
       {/* Modal: 刪除編號二次確認與平面圖殘留標點檢查 */}
-      {deleteConfirm && (
-        <div
-          className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-          onClick={() => setDeleteConfirm(null)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-2xl bg-slate-900 border border-rose-500/50 shadow-2xl p-5 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-extrabold text-rose-300 flex items-center gap-2">
-                <Trash2 className="w-4 h-4 text-rose-400" />
-                確認刪除編號「{deleteConfirm.entry.code}」？
-              </h3>
-              <button
-                type="button"
-                onClick={() => setDeleteConfirm(null)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="rounded-xl bg-rose-950/30 border border-rose-500/35 p-3 text-xs text-rose-100 space-y-1.5">
-              {deleteConfirm.markerCount > 0 ? (
-                <p>
-                  平面圖目前仍有{' '}
-                  <strong className="font-mono text-rose-300">
-                    {deleteConfirm.markerCount}
-                  </strong>{' '}
-                  處殘留標點（確認刪除後將一併清理圖面標點並即時觸發同步）。
-                </p>
-              ) : (
-                <p>平面圖目前無殘留標點，刪除後將立即從細項清單移除並同步。</p>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDeleteConfirm(null)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 transition"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const targetCode = deleteConfirm.entry.code;
-                  setDeleteConfirm(null);
-                  onDeleteEntry?.(targetCode);
-                }}
-                className="px-4 py-2 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-extrabold text-xs transition"
-              >
-                確認刪除
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDeleteModal
+        open={Boolean(deleteConfirm)}
+        title={`確認刪除編號「${deleteConfirm?.entry.code || ''}」？`}
+        description={
+          deleteConfirm ? (
+            deleteConfirm.markerCount > 0 ? (
+              <>
+                平面圖目前仍有{' '}
+                <strong className="font-mono text-rose-300">
+                  {deleteConfirm.markerCount}
+                </strong>{' '}
+                處殘留標點，確認刪除後將一併清理圖面標點。
+              </>
+            ) : (
+              '平面圖目前無殘留標點，刪除後將立即從細項清單移除。'
+            )
+          ) : null
+        }
+        impactNote="刪除後將立即重算全案米數與報價總計（可於頂部點「復原」還原）。"
+        onCancel={() => setDeleteConfirm(null)}
+        onConfirm={() => {
+          if (!deleteConfirm) return;
+          const targetCode = deleteConfirm.entry.code;
+          setDeleteConfirm(null);
+          onDeleteEntry?.(targetCode);
+        }}
+      />
     </div>
   );
 };

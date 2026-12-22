@@ -100,6 +100,7 @@ import {
 import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPress';
 import { renderCadBasemapToCanvas } from '../utils/cadCanvasRenderer';
 import { AiAuditDrawer } from './AiAuditDrawer';
+import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import { runCategoryAuditViaEngine } from '../services/localEngineApi';
 import type {
   AuditIssue,
@@ -239,6 +240,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [layoffMode, setLayoffMode] = useState(false);
   const [layoffUndoStack, setLayoffUndoStack] = useState<string[][]>([]);
   const [pruneModalOpen, setPruneModalOpen] = useState(false);
+  const [pendingDeleteMarker, setPendingDeleteMarker] = useState<FloorMarker | null>(null);
 
   // AI Audit state (shared drawer for current & future audit check types)
   const [auditScopeUnit, setAuditScopeUnit] = useState<'ALL' | string>('ALL');
@@ -1898,6 +1900,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   };
 
   const handleDeleteMarkerOnMap = (marker: FloorMarker) => {
+    setPendingDeleteMarker(marker);
+  };
+
+  const confirmDeleteMarkerOnMap = (marker: FloorMarker) => {
     const norm = normalizeCode(marker.code) || marker.code;
     const delKey = `${norm}@${Math.round(marker.x)},${Math.round(marker.y)}`;
     commitFloorChange((prev) => ({
@@ -6527,6 +6533,31 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           </div>
         </div>
       )}
+      <ConfirmDeleteModal
+        open={Boolean(pendingDeleteMarker)}
+        title={`移除「${pendingDeleteMarker ? normalizeCode(pendingDeleteMarker.code) || pendingDeleteMarker.code : ''}」圖面標點？`}
+        description={
+          pendingDeleteMarker ? (
+            <>
+              確定要移除「<strong className="text-white">{floor.name}</strong>」的標點「
+              <strong className="font-mono text-rose-300">
+                {normalizeCode(pendingDeleteMarker.code) || pendingDeleteMarker.code}
+              </strong>
+              」（{getEffectiveMarkerUnit(pendingDeleteMarker, floor.zones)}）？
+            </>
+          ) : null
+        }
+        impactNote="僅移除圖面標點與本層明細，保留「鋁門窗細項」資料（刪除後可點頂部「復原」還原）。"
+        confirmText="確認移除標點"
+        onCancel={() => setPendingDeleteMarker(null)}
+        onConfirm={() => {
+          if (!pendingDeleteMarker) return;
+          const target = pendingDeleteMarker;
+          setPendingDeleteMarker(null);
+          confirmDeleteMarkerOnMap(target);
+        }}
+      />
+
       {/* Shared AI Audit Drawer */}
       <AiAuditDrawer
         open={auditDrawerOpen}

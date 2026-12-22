@@ -47,6 +47,7 @@ import {
   PERIMETER_MODE_SHORT_LABELS,
 } from '../utils/quoteAllocations';
 import { AnchoredSpeechBubble } from './AnchoredSpeechBubble';
+import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import {
   BillingHotspotDrawer,
   type HotspotAllocationToggleParams,
@@ -124,6 +125,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   const [showDisabledItems, setShowDisabledItems] = useState(false);
   const [pendingSwitchTemplate, setPendingSwitchTemplate] = useState<QuoteTemplate | null>(null);
   const [syncingPriceToTemplate, setSyncingPriceToTemplate] = useState(false);
+  const [pendingDeleteItem, setPendingDeleteItem] = useState<BillingItemConfig | null>(null);
 
   // Long-press Multiplier & Formula Anchored Speech-Bubble State (for CAD detail sheet rows)
   const [ruleModal, setRuleModal] = useState<{
@@ -1745,10 +1747,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                   <div className="flex justify-end">
                     <button
                       type="button"
-                      onClick={() => {
-                        onDeleteBillingItem(editingItem.id);
-                        setEditingItem(null);
-                      }}
+                      onClick={() => setPendingDeleteItem(editingItem)}
                       className="inline-flex items-center gap-1.5 text-xs text-rose-400 hover:text-rose-300"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -2042,6 +2041,42 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             onToggleAllocation={onToggleHotspotAllocation}
           />
         )}
+      <ConfirmDeleteModal
+        open={Boolean(pendingDeleteItem)}
+        title={`刪除「${pendingDeleteItem?.name || ''}」？`}
+        description={
+          pendingDeleteItem ? (() => {
+            const sheet = computed.item_sheets[pendingDeleteItem.id];
+            return (
+              <>
+                確定要永久移除「<strong className="text-white">{pendingDeleteItem.name}</strong>」
+                {sheet && (
+                  <>
+                    （<span className="font-mono font-bold text-amber-300">
+                      {sheet.effectiveQty.toLocaleString()} {sheet.unit}
+                    </span>{' '}
+                    /{' '}
+                    <span className="font-mono font-bold text-emerald-300">
+                      ${sheet.amount.toLocaleString()}
+                    </span>
+                    ）
+                  </>
+                )}
+                ？
+              </>
+            );
+          })() : null
+        }
+        impactNote="移除後將立即重算報價總計（可於頂部點「復原」還原）。"
+        onCancel={() => setPendingDeleteItem(null)}
+        onConfirm={() => {
+          if (!pendingDeleteItem) return;
+          const id = pendingDeleteItem.id;
+          setPendingDeleteItem(null);
+          setEditingItem(null);
+          onDeleteBillingItem(id);
+        }}
+      />
     </div>
   );
 };

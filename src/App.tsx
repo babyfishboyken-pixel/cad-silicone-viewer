@@ -13,6 +13,7 @@ import {
   Save,
   Settings,
   ShieldCheck,
+  Undo2,
   Wrench,
   X,
 } from 'lucide-react';
@@ -252,8 +253,18 @@ export function App() {
   // Real-time pure frontend mathjs calculation engine
   const computed = useMemo(() => calculateProject(workspace), [workspace]);
 
+  // Global in-memory Undo Stack (max 3 steps; cleared ONLY when switching projects)
+  const MAX_GLOBAL_UNDO = 3;
+  const [undoStack, setUndoStack] = useState<WorkspaceState[]>([]);
+
+  useEffect(() => {
+    setUndoStack([]);
+  }, [workspace.project_id]);
+
   const mutateWorkspace = useCallback(
     (updater: (prev: WorkspaceState) => WorkspaceState) => {
+      const prevSnapshot = workspaceRef.current;
+      setUndoStack((stack) => [...stack.slice(-(MAX_GLOBAL_UNDO - 1)), prevSnapshot]);
       setWorkspace((prev) => {
         const updated = syncCustomCategoriesAndBilling(updater(prev));
         return {
@@ -265,6 +276,24 @@ export function App() {
     },
     [markWorkspaceDirty]
   );
+
+  const handleGlobalUndo = useCallback(() => {
+    setUndoStack((stack) => {
+      if (stack.length === 0) return stack;
+      const targetSnapshot = stack[stack.length - 1];
+      const remaining = stack.length - 1;
+      setWorkspace({
+        ...targetSnapshot,
+        updated_at: new Date().toISOString(),
+      });
+      markWorkspaceDirty();
+      showToast(
+        'info',
+        remaining > 0 ? `↩️ 已復原上一動（剩餘 ${remaining} 步）` : '↩️ 已復原上一動'
+      );
+      return stack.slice(0, -1);
+    });
+  }, [markWorkspaceDirty, showToast]);
 
   const customCategories = useMemo(
     () =>
@@ -2238,6 +2267,21 @@ export function App() {
             })()}
             <button
               type="button"
+              onClick={handleGlobalUndo}
+              disabled={undoStack.length === 0}
+              aria-label="復原上一動"
+              className="px-2 sm:px-2.5 py-1.5 rounded-xl border border-slate-700/90 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 disabled:hover:bg-slate-900 text-slate-200 text-xs font-bold flex items-center gap-1 transition whitespace-nowrap"
+              title={
+                undoStack.length > 0
+                  ? `復原上一動（最多 3 動，目前可復原 ${undoStack.length} 步）`
+                  : '目前無可復原的操作'
+              }
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              <span>復原{undoStack.length > 0 ? ` (${undoStack.length})` : ''}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setAuditCenterOpen(true)}
               aria-label="AI 核對中心"
               className="px-2.5 sm:px-3 py-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap"
@@ -2549,6 +2593,7 @@ export function App() {
             onToggleHideCode={handleToggleHideScheduleCode}
             onRestoreAllHiddenCodes={handleRestoreAllHiddenScheduleCodes}
             onDeleteEntry={handleDeleteScheduleEntry}
+            engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
           />
         )}
 

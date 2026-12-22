@@ -28,6 +28,7 @@ import type {
   DoorWindowPdfStatus,
 } from '../types/audit';
 import type { AiAuditDecision, ScheduleEntry } from '../types/project';
+import { AuditCropPreview, resolveCropImageSrc } from './AuditCropPreview';
 
 const DIM_IGNORED_PREFIX = 'cad_silicone_dim_ignored_v1::';
 
@@ -812,6 +813,16 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
                             ))}
                           </div>
                         )}
+
+                        <AuditCropPreview
+                          code={iss.code}
+                          imageUrl={
+                            resolveCropImageSrc(engineBaseUrl, iss) ||
+                            resolveCropImageSrc(engineBaseUrl, preview)
+                          }
+                          page={preview?.page ?? iss.pdf_candidates?.[0]?.page}
+                          tile={preview?.tile ?? iss.pdf_candidates?.[0]?.tile}
+                        />
 
                         <div className="flex items-center gap-2 pt-1">
                           {act ? (
