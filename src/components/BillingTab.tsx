@@ -5,9 +5,12 @@ import {
   Check,
   ChevronRight,
   Download,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Settings,
   Table2,
   Trash2,
@@ -97,6 +100,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
 }) => {
   const [activeSheetTab, setActiveSheetTab] = useState<'summary' | string>('summary');
   const [editingItem, setEditingItem] = useState<BillingItemConfig | null>(null);
+  const [showDisabledItems, setShowDisabledItems] = useState(false);
   const [pendingSwitchTemplate, setPendingSwitchTemplate] = useState<QuoteTemplate | null>(null);
   const [syncingPriceToTemplate, setSyncingPriceToTemplate] = useState(false);
 
@@ -147,6 +151,11 @@ export const BillingTab: React.FC<BillingTabProps> = ({
 
   const enabledItems = useMemo(
     () => billingItems.filter((item) => item.enabled),
+    [billingItems]
+  );
+
+  const disabledItems = useMemo(
+    () => billingItems.filter((item) => !item.enabled),
     [billingItems]
   );
 
@@ -623,6 +632,91 @@ export const BillingTab: React.FC<BillingTabProps> = ({
               目前尚未啟用任何請款工項
             </div>
           )}
+
+          {/* Disabled Billing Items Toggle & Re-Enable Section */}
+          {disabledItems.length > 0 && (
+            <div className="rounded-2xl border border-slate-800/90 bg-slate-900/60 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowDisabledItems((prev) => !prev)}
+                aria-expanded={showDisabledItems}
+                className="w-full px-4 py-3 flex items-center justify-between gap-2 text-xs font-bold text-slate-300 hover:bg-slate-800/60 transition"
+              >
+                <span className="inline-flex items-center gap-2">
+                  {showDisabledItems ? (
+                    <EyeOff className="w-4 h-4 text-amber-400" />
+                  ) : (
+                    <Eye className="w-4 h-4 text-slate-400" />
+                  )}
+                  <span>
+                    {showDisabledItems ? '隱藏已停用工項' : '顯示已停用工項'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono text-[11px]">
+                    {disabledItems.length}
+                  </span>
+                </span>
+                <span className="text-[11px] text-slate-500 font-normal">
+                  {showDisabledItems ? '點擊收合' : '點擊檢視或重新啟用'}
+                </span>
+              </button>
+
+              {showDisabledItems && (
+                <div className="border-t border-slate-800/80 divide-y divide-slate-800/70 bg-slate-950/65">
+                  {disabledItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 opacity-85 hover:opacity-100 transition"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs sm:text-[13px] font-bold text-slate-300 line-through decoration-slate-500">
+                            {item.name}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                            {item.category_group}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                            已停用
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-mono flex items-center gap-2 flex-wrap">
+                          <span>
+                            單價 ${item.unit_price.toLocaleString()} / {item.unit}
+                          </span>
+                          {item.note && (
+                            <span className="font-sans text-slate-400 truncate max-w-[260px]">
+                              · {item.note}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openEditor(item)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          編輯
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateBillingItem({ ...item, enabled: true }, false)
+                          }
+                          className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/45 text-emerald-300 text-[11px] font-extrabold inline-flex items-center gap-1 transition"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          重新啟用
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
 
@@ -1040,18 +1134,31 @@ export const BillingTab: React.FC<BillingTabProps> = ({
 
             {/* Live Preview Banner */}
             <div className="px-5 py-3 bg-slate-950/90 border-b border-slate-800 flex items-center justify-between gap-2">
-              <div className="text-xs text-slate-400">
-                實作數量：
-                <strong className="text-white font-mono text-sm ml-1">
-                  {draftPreview.effective_qty.toLocaleString()} {editingItem.unit}
-                </strong>
-                {editingItem.loss_factor !== 1 && (
-                  <span className="ml-1.5 text-[11px] text-slate-500">
-                    (淨量 {draftPreview.raw_qty} × {editingItem.loss_factor})
+              <div className="text-xs text-slate-400 flex items-center gap-2 flex-wrap">
+                <span>
+                  實作數量：
+                  <strong className="text-white font-mono text-sm ml-1">
+                    {draftPreview.effective_qty.toLocaleString()} {editingItem.unit}
+                  </strong>
+                  {editingItem.loss_factor !== 1 && (
+                    <span className="ml-1.5 text-[11px] text-slate-500">
+                      (淨量 {draftPreview.raw_qty} × {editingItem.loss_factor})
+                    </span>
+                  )}
+                </span>
+                {!editingItem.enabled && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10.5px] font-bold">
+                    已停用・不計入總計
                   </span>
                 )}
               </div>
-              <div className="font-mono text-xl font-extrabold text-emerald-300">
+              <div
+                className={`font-mono text-xl font-extrabold ${
+                  editingItem.enabled
+                    ? 'text-emerald-300'
+                    : 'text-slate-500 line-through'
+                }`}
+              >
                 ${draftPreview.amount.toLocaleString()}
               </div>
             </div>
@@ -1558,30 +1665,63 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                 </div>
               )}
 
-              {/* Disable / Delete actions */}
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onUpdateBillingItem({ ...editingItem, enabled: false }, false);
-                    setEditingItem(null);
-                  }}
-                  className="text-xs text-slate-400 hover:text-amber-300 transition"
+              {/* Enable / Disable Bidirectional Toggle & Delete actions */}
+              <div className="space-y-2.5 pt-1">
+                <label
+                  className={`flex items-start justify-between gap-3 rounded-2xl border p-3.5 cursor-pointer transition ${
+                    !editingItem.enabled
+                      ? 'bg-amber-500/15 border-amber-500/50'
+                      : 'bg-emerald-500/10 border-emerald-500/35 hover:border-emerald-400/60'
+                  }`}
                 >
-                  停用此工項（暫不計入報價）
-                </button>
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={!editingItem.enabled}
+                      onChange={(e) =>
+                        setEditingItem({
+                          ...editingItem,
+                          enabled: !e.target.checked,
+                        })
+                      }
+                      className="mt-0.5 rounded border-slate-600 bg-slate-950 text-amber-400 focus:ring-amber-400 shrink-0"
+                    />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-xs font-extrabold text-white flex items-center gap-2 flex-wrap">
+                        <span>停用此工項（暫不計入報價）</span>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded-full border font-bold ${
+                            editingItem.enabled
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : 'bg-amber-500/25 text-amber-200 border-amber-400/50'
+                          }`}
+                        >
+                          {editingItem.enabled ? '計入報價（啟用中）' : '已停用'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-slate-300">
+                        {editingItem.enabled
+                          ? '此工項目前啟用中，計入報價總計。勾選後可暫時停用。'
+                          : '已停用（暫不計入報價）— 取消勾選或點擊下方儲存即可重新啟用並重算總計。'}
+                      </p>
+                    </div>
+                  </div>
+                </label>
+
                 {editingItem.kind === 'block' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onDeleteBillingItem(editingItem.id);
-                      setEditingItem(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 text-xs text-rose-400 hover:text-rose-300"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    永久移除此積木
-                  </button>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteBillingItem(editingItem.id);
+                        setEditingItem(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 text-xs text-rose-400 hover:text-rose-300"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      永久移除此積木
+                    </button>
+                  </div>
                 )}
               </div>
             </div>

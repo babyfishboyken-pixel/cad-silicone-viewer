@@ -1881,6 +1881,7 @@ export function App() {
       ),
     };
     setWorkspace(nextWorkspace);
+    workspaceRef.current = nextWorkspace;
     markWorkspaceDirty();
 
     if (saveCloudImmediately) {
