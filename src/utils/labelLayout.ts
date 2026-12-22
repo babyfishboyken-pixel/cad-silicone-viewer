@@ -39,7 +39,9 @@ export interface MarkerLayoutResult {
  */
 export function computeAdaptiveLabelScale(unitScale: number, zoom: number): number {
   if (zoom <= 1) return unitScale;
-  const dampened = Math.min(Math.pow(zoom, 0.78), 3.8);
+  const gentle = Math.pow(zoom, 0.78);
+  const minDampenedForCap = zoom / 1.45;
+  const dampened = Math.max(gentle, minDampenedForCap);
   return unitScale / dampened;
 }
 

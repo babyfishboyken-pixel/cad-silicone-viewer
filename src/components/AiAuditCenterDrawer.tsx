@@ -27,7 +27,7 @@ import type {
   DimensionExtractedEntry,
   DoorWindowPdfStatus,
 } from '../types/audit';
-import type { ScheduleEntry } from '../types/project';
+import type { AiAuditDecision, ScheduleEntry } from '../types/project';
 
 const DIM_IGNORED_PREFIX = 'cad_silicone_dim_ignored_v1::';
 
@@ -65,6 +65,8 @@ interface AiAuditCenterDrawerProps {
   onOpenProjectAssets: () => void;
   onJumpCategoryAudit: () => void;
   onApplyDimension: (code: string, widthM: number, heightM: number) => void;
+  aiAuditDecisions?: Record<string, AiAuditDecision>;
+  onSkipDimension?: (code: string, aiWidthM?: number | null, aiHeightM?: number | null) => void;
   onNotify?: (type: 'success' | 'error' | 'info', text: string) => void;
   backendVersion?: string;
   geminiModel?: string;
@@ -84,6 +86,8 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
   onOpenProjectAssets,
   onJumpCategoryAudit,
   onApplyDimension,
+  aiAuditDecisions,
+  onSkipDimension,
   onNotify,
   backendVersion,
   geminiModel,
@@ -149,12 +153,18 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
     const currentIgnored = loadIgnoredCodes(projectName);
     setIgnoredCodes(currentIgnored);
     setIssues(
-      (result.issues || []).map((iss) => ({
-        ...iss,
-        status: currentIgnored.has(iss.normalized_code) ? 'ignored' : 'open',
-      }))
+      (result.issues || []).map((iss) => {
+        const dec = aiAuditDecisions?.[iss.normalized_code];
+        const status =
+          dec?.status === 'applied'
+            ? 'applied'
+            : dec?.status === 'skipped' || currentIgnored.has(iss.normalized_code)
+              ? 'ignored'
+              : 'open';
+        return { ...iss, status };
+      })
     );
-  }, [result, projectName]);
+  }, [result, projectName, aiAuditDecisions]);
 
   useEffect(() => {
     if (!open) {
@@ -388,12 +398,17 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
     nextIgnored.add(iss.normalized_code);
     saveIgnoredCodes(projectName, nextIgnored);
     setIgnoredCodes(nextIgnored);
-    setIssues((prev) =>
-      prev.map((it) =>
+    const prev = previewMap.get(iss.normalized_code);
+    const cand = iss.pdf_candidates?.[0];
+    const pdfW = iss.suggested_action?.to_width_m ?? prev?.width_m ?? cand?.width_m ?? null;
+    const pdfH = iss.suggested_action?.to_height_m ?? prev?.height_m ?? cand?.height_m ?? null;
+    onSkipDimension?.(iss.code, pdfW, pdfH);
+    setIssues((prevList) =>
+      prevList.map((it) =>
         it.issue_id === iss.issue_id ? { ...it, status: 'ignored' } : it
       )
     );
-    onNotify?.('info', `已忽略 ${iss.code}，後續核對將自動收進已忽略清單`);
+    onNotify?.('info', `已略過 ${iss.code}，若 AI 尺寸未變動將保留略過狀態`);
   };
 
   const handleRestoreIgnored = (iss: DimensionAuditIssue) => {
@@ -806,7 +821,7 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
                               className="flex-1 py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold inline-flex items-center justify-center gap-1 transition"
                             >
                               <Check className="w-3.5 h-3.5" />
-                              套用圖表尺寸
+                              套用
                             </button>
                           ) : (
                             <div className="flex-1 py-2 px-2.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-[10.5px] text-amber-200 text-center font-semibold">
@@ -819,7 +834,7 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
                             className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold inline-flex items-center justify-center gap-1 shrink-0 transition"
                           >
                             <EyeOff className="w-3.5 h-3.5" />
-                            忽略（無誤）
+                            略過
                           </button>
                         </div>
                       </div>

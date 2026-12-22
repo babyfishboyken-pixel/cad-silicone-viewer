@@ -118,6 +118,17 @@ export interface ZoneShape {
   points: Point2D[]; // 4 corners for rect, N vertices for polygon
 }
 
+export type AiAuditActionStatus = 'pending' | 'applied' | 'skipped';
+
+export interface AiAuditDecision {
+  status: AiAuditActionStatus;
+  aiWidthM?: number | null;
+  aiHeightM?: number | null;
+  appliedWidthM?: number | null;
+  appliedHeightM?: number | null;
+  updatedAt?: string;
+}
+
 export interface FloorPlanData {
   id: string;
   name: string;
@@ -145,6 +156,7 @@ export interface FloorPlanData {
   markers: FloorMarker[];
   bathrooms: BathroomMarker[];
   zones: ZoneShape[];
+  deleted_marker_keys?: string[];
 }
 
 export type ResponsibilityStatus = 'self' | 'other' | 'pending';
@@ -256,6 +268,8 @@ export interface WorkspaceState {
   custom_categories?: string[];
   active_quote_template_id?: string | null;
   deletedUnits?: string[];
+  ai_audit_decisions?: Record<string, AiAuditDecision>;
+  hidden_schedule_codes?: string[];
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;
   standard_floor: FloorPlanData;

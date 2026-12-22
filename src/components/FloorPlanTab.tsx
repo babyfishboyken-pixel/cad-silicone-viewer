@@ -116,7 +116,10 @@ import {
   removeAuditWhitelistEntry,
 } from '../utils/aiAudit';
 
-type ToolMode = 'browse' | 'rect' | 'polygon' | 'add_marker';
+const MIN_ZOOM = 0.7;
+const MAX_ZOOM = 12;
+
+type ToolMode = 'browse' | 'rect' | 'polygon' | 'add_marker' | 'delete_marker';
 type SpaceCategoryKey = 'bath' | 'kitchen' | 'living' | 'bedroom' | 'balcony' | 'public';
 
 interface SpaceVisibilityState {
@@ -1318,7 +1321,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       const mx0 = gestureRef.current.startCenter.x;
       const my0 = gestureRef.current.startCenter.y;
       const ratio = dist / gestureRef.current.startDist;
-      const nextZoom = Math.min(5, Math.max(0.7, gestureRef.current.startZoom * ratio));
+      const rawNext = gestureRef.current.startZoom * ratio;
+      const curZ = liveViewRef.current.zoom;
+      const stepClamped = Math.min(curZ * 1.35, Math.max(curZ / 1.35, rawNext));
+      const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, stepClamped));
 
       const baseScale = Math.min(rect.width / vbWidth, rect.height / vbHeight);
       const s0 = gestureRef.current.startZoom * baseScale;
@@ -1531,7 +1537,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.15 : 0.87;
-      const nextZoom = Math.min(5, Math.max(0.7, roundTo(liveViewRef.current.zoom * factor, 2)));
+      const nextZoom = Math.min(
+        MAX_ZOOM,
+        Math.max(MIN_ZOOM, roundTo(liveViewRef.current.zoom * factor, 2))
+      );
       applyLiveGpuTransform(nextZoom, liveViewRef.current.pan);
       if (wheelSettleTimerRef.current !== null) {
         window.clearTimeout(wheelSettleTimerRef.current);
@@ -1869,6 +1878,25 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       ...prev,
       markers: prev.markers.map((m) => (m.id === markerId ? { ...m, ...patch } : m)),
     }));
+  };
+
+  const handleDeleteMarkerOnMap = (marker: FloorMarker) => {
+    const norm = normalizeCode(marker.code) || marker.code;
+    const delKey = `${norm}@${Math.round(marker.x)},${Math.round(marker.y)}`;
+    commitFloorChange((prev) => ({
+      ...prev,
+      markers: prev.markers.filter((m) => m.id !== marker.id),
+      deleted_marker_keys: Array.from(
+        new Set([...(prev.deleted_marker_keys || []), delKey, `id:${marker.id}`])
+      ),
+    }));
+    if (selectedMarkerId === marker.id) {
+      setSelectedMarkerId(null);
+    }
+    if (highlightedCode && normalizeCode(highlightedCode) === norm) {
+      setHighlightedCode(null);
+    }
+    onNotify?.('info', '已移除圖面標點（細項資料保留）');
   };
 
   const updateBath = (bathId: string, patch: Partial<BathroomMarker>) => {
@@ -3557,53 +3585,58 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         }
                       : {};
 
-                const stampHandlers = isStamping
-                  ? {
-                      onPointerDown: (e: React.PointerEvent) => {
-                        if (e.pointerType === 'mouse' && e.button !== 0) return;
-                        if (pointersRef.current.size >= 1) {
+                const stampHandlers =
+                  isStamping || toolMode === 'delete_marker'
+                    ? {
+                        onPointerDown: (e: React.PointerEvent) => {
+                          if (e.pointerType === 'mouse' && e.button !== 0) return;
+                          if (pointersRef.current.size >= 1) {
+                            stampTapRef.current = null;
+                            return;
+                          }
+                          stampTapRef.current = {
+                            markerId: m.id,
+                            pointerId: e.pointerId,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            startTime: performance.now(),
+                            maxTouches: 1,
+                          };
+                        },
+                        onPointerMove: (e: React.PointerEvent) => {
+                          const st = stampTapRef.current;
+                          if (!st || st.pointerId !== e.pointerId) return;
+                          if (
+                            pointersRef.current.size >= 2 ||
+                            Math.hypot(e.clientX - st.startX, e.clientY - st.startY) >= 8
+                          ) {
+                            stampTapRef.current = null;
+                          }
+                        },
+                        onPointerUp: (e: React.PointerEvent) => {
+                          const st = stampTapRef.current;
                           stampTapRef.current = null;
-                          return;
-                        }
-                        stampTapRef.current = {
-                          markerId: m.id,
-                          pointerId: e.pointerId,
-                          startX: e.clientX,
-                          startY: e.clientY,
-                          startTime: performance.now(),
-                          maxTouches: 1,
-                        };
-                      },
-                      onPointerMove: (e: React.PointerEvent) => {
-                        const st = stampTapRef.current;
-                        if (!st || st.pointerId !== e.pointerId) return;
-                        if (
-                          pointersRef.current.size >= 2 ||
-                          Math.hypot(e.clientX - st.startX, e.clientY - st.startY) >= 8
-                        ) {
-                          stampTapRef.current = null;
-                        }
-                      },
-                      onPointerUp: (e: React.PointerEvent) => {
-                        const st = stampTapRef.current;
-                        stampTapRef.current = null;
-                        if (!st || st.markerId !== m.id || st.pointerId !== e.pointerId) return;
-                        const dist = Math.hypot(e.clientX - st.startX, e.clientY - st.startY);
-                        const elapsed = performance.now() - st.startTime;
-                        if (
-                          !gestureRef.current.moved &&
-                          gestureRef.current.type !== 'pinch' &&
-                          st.maxTouches === 1 &&
-                          pointersRef.current.size <= 1 &&
-                          dist < 8 &&
-                          elapsed < 350
-                        ) {
-                          e.stopPropagation();
-                          handleStampMarker(m);
-                        }
-                      },
-                    }
-                  : {};
+                          if (!st || st.markerId !== m.id || st.pointerId !== e.pointerId) return;
+                          const dist = Math.hypot(e.clientX - st.startX, e.clientY - st.startY);
+                          const elapsed = performance.now() - st.startTime;
+                          if (
+                            !gestureRef.current.moved &&
+                            gestureRef.current.type !== 'pinch' &&
+                            st.maxTouches === 1 &&
+                            pointersRef.current.size <= 1 &&
+                            dist < 8 &&
+                            elapsed < 400
+                          ) {
+                            e.stopPropagation();
+                            if (toolMode === 'delete_marker') {
+                              handleDeleteMarkerOnMap(m);
+                            } else {
+                              handleStampMarker(m);
+                            }
+                          }
+                        },
+                      }
+                    : {};
 
                 const circleFill = m.ignored
                   ? '#334155'
@@ -3632,10 +3665,16 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     {...lpHandlers}
                     {...stampHandlers}
                     className={`no-select-touch ${
-                      toolMode === 'browse' ? 'cursor-pointer' : 'pointer-events-none'
+                      toolMode === 'browse' || toolMode === 'delete_marker'
+                        ? 'cursor-pointer'
+                        : 'pointer-events-none'
                     }`}
                     opacity={m.ignored ? 0.38 : 1}
                   >
+                    <circle
+                      r={Math.max(r * 1.15, (18 * unitScale) / Math.max(zoom, MIN_ZOOM))}
+                      fill="transparent"
+                    />
                     {(isCodeHighlighted || isDraftGlow || isSelected || isPressing) && (
                       <circle
                         r={r * (isSelected ? 2.15 : isPressing ? 1.95 : 1.65)}
@@ -4684,7 +4723,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   }}
                   aria-pressed={toolMode === 'add_marker'}
                   aria-label="手動補點"
-                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition ${
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition select-none ${
                     toolMode === 'add_marker'
                       ? 'bg-violet-400 text-slate-950 border-violet-200 shadow'
                       : 'bg-slate-900/70 border-transparent text-violet-300 hover:text-white hover:bg-slate-800/80'
@@ -4692,6 +4732,33 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 >
                   <PlusCircle className="w-4 h-4" />
                   <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">手動補點</span>
+                </button>
+
+                {/* 4b. 🗑️ 手動刪點 */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode((prev) => (prev === 'delete_marker' ? 'browse' : 'delete_marker'));
+                    setStampCategory(null);
+                    setLayoffMode(false);
+                    setRectDraft(null);
+                    setPolyPoints([]);
+                    setHighlightBaths(false);
+                    setSelectedMarkerId(null);
+                    setSelectedBathId(null);
+                    setSelectedZoneId(null);
+                  }}
+                  aria-pressed={toolMode === 'delete_marker'}
+                  aria-label="手動刪點"
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition select-none ${
+                    toolMode === 'delete_marker'
+                      ? 'bg-rose-500 text-white border-rose-200 shadow'
+                      : 'bg-slate-900/70 border-transparent text-rose-300 hover:text-white hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">手動刪點</span>
                 </button>
 
                 <div className="w-8 h-px bg-slate-700/80 my-0.5" />
@@ -4891,7 +4958,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     ? '🚽 點擊亮黃浴廁可忽略誤判或改戶別'
                     : toolMode === 'add_marker'
                       ? '⊕ 手動補點：單擊圖面門窗位置即可補標'
-                      : toolMode === 'browse'
+                      : toolMode === 'delete_marker'
+                        ? '🗑️ 手動刪點：點擊圖面標點即可移除（保留細項資料）'
+                        : toolMode === 'browse'
                         ? displayMode === 'category'
                           ? '🏷️ 分類模式 · 點右側分類表進入蓋章 · 長按標點編輯'
                           : '🖐️ 單指平移 · 雙指縮放 · 長按標點(或雙擊)編輯'

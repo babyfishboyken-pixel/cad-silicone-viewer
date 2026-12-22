@@ -56,6 +56,7 @@ import {
 } from './services/localEngineApi';
 import type { DimensionCheckResponse } from './types/audit';
 import type {
+  AiAuditDecision,
   BillingItemConfig,
   BlockDefinition,
   BuilderTemplate,
@@ -1244,6 +1245,29 @@ export function App() {
       const shouldClearInteriorOv =
         patch.need_interior_caulk !== undefined || patch.category !== undefined;
 
+      // Anti-flicker: if user manually edits width/height after previously applying AI dimension, revert decision to pending
+      let nextDecisions = prev.ai_audit_decisions;
+      if (
+        (patch.width !== undefined || patch.height !== undefined) &&
+        prev.ai_audit_decisions?.[targetNorm]?.status === 'applied'
+      ) {
+        const prevDec = prev.ai_audit_decisions[targetNorm];
+        const diffW =
+          prevDec.appliedWidthM == null || Math.abs(nextEntry.width - prevDec.appliedWidthM) >= 0.005;
+        const diffH =
+          prevDec.appliedHeightM == null || Math.abs(nextEntry.height - prevDec.appliedHeightM) >= 0.005;
+        if (diffW || diffH) {
+          nextDecisions = {
+            ...prev.ai_audit_decisions,
+            [targetNorm]: {
+              ...prevDec,
+              status: 'pending',
+              updatedAt: new Date().toISOString(),
+            },
+          };
+        }
+      }
+
       const syncFloorMarkers = (fl: FloorPlanData): FloorPlanData => {
         if (!shouldClearCategoryOv && !shouldClearAllocsOv && !shouldClearInteriorOv) {
           return fl;
@@ -1268,10 +1292,254 @@ export function App() {
           ...prev.schedule_dict,
           [entryKey]: nextEntry,
         },
+        ...(nextDecisions !== prev.ai_audit_decisions
+          ? { ai_audit_decisions: nextDecisions }
+          : {}),
         standard_floor: syncFloorMarkers(prev.standard_floor),
         non_standard_floors: prev.non_standard_floors.map(syncFloorMarkers),
       };
     });
+  };
+
+  const handleApplyAiDimension = (
+    code: string,
+    widthM: number,
+    heightM: number,
+    aiWidthM?: number | null,
+    aiHeightM?: number | null
+  ) => {
+    const targetNorm = normalizeCode(code);
+    if (!targetNorm) return;
+    const w = Math.round(widthM * 100) / 100;
+    const h = Math.round(heightM * 100) / 100;
+    const nowIso = new Date().toISOString();
+
+    mutateWorkspace((prev) => {
+      const found = findScheduleEntry(prev.schedule_dict, code);
+      const entryKey = found?.key || targetNorm;
+      const existing = found?.entry;
+      const nextEntry: ScheduleEntry = {
+        code: existing?.code || entryKey,
+        label: existing?.label,
+        category: existing?.category ?? '落地窗、房間窗',
+        need_interior_caulk: existing?.need_interior_caulk ?? false,
+        ...existing,
+        width: w,
+        height: h,
+      };
+      return {
+        ...prev,
+        schedule_dict: {
+          ...prev.schedule_dict,
+          [entryKey]: nextEntry,
+        },
+        ai_audit_decisions: {
+          ...(prev.ai_audit_decisions || {}),
+          [targetNorm]: {
+            status: 'applied',
+            aiWidthM: aiWidthM ?? w,
+            aiHeightM: aiHeightM ?? h,
+            appliedWidthM: w,
+            appliedHeightM: h,
+            updatedAt: nowIso,
+          },
+        },
+      };
+    });
+  };
+
+  const handleSkipAiDimension = (
+    code: string,
+    aiWidthM?: number | null,
+    aiHeightM?: number | null
+  ) => {
+    const targetNorm = normalizeCode(code);
+    if (!targetNorm) return;
+    const nowIso = new Date().toISOString();
+    mutateWorkspace((prev) => ({
+      ...prev,
+      ai_audit_decisions: {
+        ...(prev.ai_audit_decisions || {}),
+        [targetNorm]: {
+          status: 'skipped',
+          aiWidthM: aiWidthM ?? null,
+          aiHeightM: aiHeightM ?? null,
+          updatedAt: nowIso,
+        },
+      },
+    }));
+  };
+
+  const handleResetAiDimensionDecision = (code: string) => {
+    const targetNorm = normalizeCode(code);
+    if (!targetNorm) return;
+    const nowIso = new Date().toISOString();
+    mutateWorkspace((prev) => {
+      const cur = prev.ai_audit_decisions?.[targetNorm];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        ai_audit_decisions: {
+          ...(prev.ai_audit_decisions || {}),
+          [targetNorm]: {
+            ...cur,
+            status: 'pending',
+            updatedAt: nowIso,
+          },
+        },
+      };
+    });
+  };
+
+  const handleDimensionAuditResultChange = (res: DimensionCheckResponse | null) => {
+    setDimensionAuditResult(res);
+    if (!res) return;
+
+    const newAiDims = new Map<string, { w: number | null; h: number | null }>();
+    for (const ent of res.extracted_table_preview || []) {
+      const norm = normalizeCode(ent.code);
+      if (norm && !newAiDims.has(norm)) {
+        newAiDims.set(norm, { w: ent.width_m ?? null, h: ent.height_m ?? null });
+      }
+    }
+    for (const iss of res.issues || []) {
+      const norm = normalizeCode(iss.normalized_code || iss.code);
+      if (!norm) continue;
+      const cand = iss.pdf_candidates?.[0];
+      const w = iss.suggested_action?.to_width_m ?? cand?.width_m ?? null;
+      const h = iss.suggested_action?.to_height_m ?? cand?.height_m ?? null;
+      if (w != null && h != null) {
+        newAiDims.set(norm, { w, h });
+      } else if (!newAiDims.has(norm)) {
+        newAiDims.set(norm, { w: null, h: null });
+      }
+    }
+
+    const sameDim = (a: number | null | undefined, b: number | null | undefined) => {
+      if (a == null && b == null) return true;
+      if (a == null || b == null) return false;
+      return Math.abs(a - b) < 0.005;
+    };
+
+    mutateWorkspace((prev) => {
+      const existing = prev.ai_audit_decisions;
+      if (!existing || Object.keys(existing).length === 0) return prev;
+      let changed = false;
+      const next: Record<string, AiAuditDecision> = { ...existing };
+      const nowIso = new Date().toISOString();
+
+      for (const [normCode, dec] of Object.entries(existing)) {
+        const aiDim = newAiDims.get(normCode);
+        if (!aiDim) continue;
+        if (dec.status === 'skipped') {
+          if (!sameDim(aiDim.w, dec.aiWidthM) || !sameDim(aiDim.h, dec.aiHeightM)) {
+            next[normCode] = {
+              ...dec,
+              status: 'pending',
+              aiWidthM: aiDim.w,
+              aiHeightM: aiDim.h,
+              updatedAt: nowIso,
+            };
+            changed = true;
+          }
+        } else if (dec.status === 'applied') {
+          if (
+            aiDim.w != null &&
+            aiDim.h != null &&
+            (!sameDim(aiDim.w, dec.appliedWidthM) || !sameDim(aiDim.h, dec.appliedHeightM))
+          ) {
+            next[normCode] = {
+              ...dec,
+              status: 'pending',
+              aiWidthM: aiDim.w,
+              aiHeightM: aiDim.h,
+              updatedAt: nowIso,
+            };
+            changed = true;
+          }
+        }
+      }
+
+      return changed ? { ...prev, ai_audit_decisions: next } : prev;
+    });
+  };
+
+  const handleToggleHideScheduleCode = (code: string, hide: boolean) => {
+    const targetNorm = normalizeCode(code);
+    if (!targetNorm) return;
+    mutateWorkspace((prev) => {
+      const cur = new Set((prev.hidden_schedule_codes || []).map((c) => normalizeCode(c)));
+      if (hide) cur.add(targetNorm);
+      else cur.delete(targetNorm);
+      return {
+        ...prev,
+        hidden_schedule_codes: Array.from(cur),
+      };
+    });
+    showToast('info', hide ? `已隱藏編號 ${targetNorm}` : `已顯示編號 ${targetNorm}`);
+  };
+
+  const handleRestoreAllHiddenScheduleCodes = () => {
+    mutateWorkspace((prev) => ({
+      ...prev,
+      hidden_schedule_codes: [],
+    }));
+    showToast('success', '已恢復顯示所有隱藏編號');
+  };
+
+  const handleDeleteScheduleEntry = (code: string) => {
+    const targetNorm = normalizeCode(code);
+    if (!targetNorm) return;
+    mutateWorkspace((prev) => {
+      const nextDict = { ...prev.schedule_dict };
+      for (const [k, v] of Object.entries(nextDict)) {
+        if (normalizeCode(k) === targetNorm || (v && normalizeCode(v.code) === targetNorm)) {
+          delete nextDict[k];
+        }
+      }
+
+      const nextHidden = (prev.hidden_schedule_codes || []).filter(
+        (c) => normalizeCode(c) !== targetNorm
+      );
+
+      let nextDecisions = prev.ai_audit_decisions;
+      if (nextDecisions && nextDecisions[targetNorm]) {
+        nextDecisions = { ...nextDecisions };
+        delete nextDecisions[targetNorm];
+      }
+
+      const stripFloorMarkers = (fl: FloorPlanData): FloorPlanData => {
+        const removedKeys: string[] = [];
+        const remaining = fl.markers.filter((m) => {
+          if (normalizeCode(m.code) === targetNorm) {
+            removedKeys.push(
+              `${targetNorm}@${Math.round(m.x)},${Math.round(m.y)}`,
+              `id:${m.id}`
+            );
+            return false;
+          }
+          return true;
+        });
+        if (removedKeys.length === 0) return fl;
+        return {
+          ...fl,
+          markers: remaining,
+          deleted_marker_keys: Array.from(
+            new Set([...(fl.deleted_marker_keys || []), ...removedKeys])
+          ),
+        };
+      };
+
+      return {
+        ...prev,
+        schedule_dict: nextDict,
+        hidden_schedule_codes: nextHidden,
+        ai_audit_decisions: nextDecisions,
+        standard_floor: stripFloorMarkers(prev.standard_floor),
+        non_standard_floors: prev.non_standard_floors.map(stripFloorMarkers),
+      };
+    });
+    showToast('info', `已刪除編號 ${targetNorm} 並清理平面圖殘留標點`);
   };
 
   const handleAddScheduleEntry = (entry: ScheduleEntry) => {
@@ -2199,6 +2467,14 @@ export function App() {
             onJumpToFloor2D={handleJumpToFloor2D}
             onOpenAuditCenter={() => setAuditCenterOpen(true)}
             dimensionAuditResult={dimensionAuditResult}
+            aiAuditDecisions={workspace.ai_audit_decisions || {}}
+            onApplyAiDimension={handleApplyAiDimension}
+            onSkipAiDimension={handleSkipAiDimension}
+            onResetAiDecision={handleResetAiDimensionDecision}
+            hiddenCodes={workspace.hidden_schedule_codes || []}
+            onToggleHideCode={handleToggleHideScheduleCode}
+            onRestoreAllHiddenCodes={handleRestoreAllHiddenScheduleCodes}
+            onDeleteEntry={handleDeleteScheduleEntry}
           />
         )}
 
@@ -2335,16 +2611,15 @@ export function App() {
           setCategoryAuditNonce((n) => n + 1);
         }}
         onApplyDimension={(code, widthM, heightM) => {
-          handleUpdateScheduleEntry(code, {
-            width: Math.round(widthM * 100) / 100,
-            height: Math.round(heightM * 100) / 100,
-          });
+          handleApplyAiDimension(code, widthM, heightM);
         }}
+        aiAuditDecisions={workspace.ai_audit_decisions || {}}
+        onSkipDimension={handleSkipAiDimension}
         onNotify={showToast}
         backendVersion={engineInfo.backendVersion}
         geminiModel={engineInfo.geminiModel}
         result={dimensionAuditResult}
-        onResultChange={setDimensionAuditResult}
+        onResultChange={handleDimensionAuditResultChange}
         onEngineReachable={() => {
           if (!isEngineOnline) {
             void runSingleEngineProbe(gasConfig.engineUrl, false, true);

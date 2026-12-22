@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { DimensionCheckResponse } from '../types/audit';
 import type {
+  AiAuditDecision,
   ComputedSpaceBases,
   DoorCategory,
   FloorPlanData,
@@ -32,7 +33,7 @@ import type {
 } from '../types/project';
 import { getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
 import { findScheduleEntry, normalizeCode } from '../utils/codeUtils';
-import { clearBrowserSelection } from '../utils/useLongPress';
+import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPress';
 import {
   PERIMETER_MODE_LABELS,
   computeSingleAllocationMeasure,
@@ -75,6 +76,24 @@ interface ScheduleTabProps {
   onJumpToFloor2D: (floorId: string, code: string) => void;
   onOpenAuditCenter?: () => void;
   dimensionAuditResult?: DimensionCheckResponse | null;
+  aiAuditDecisions?: Record<string, AiAuditDecision>;
+  onApplyAiDimension?: (
+    code: string,
+    widthM: number,
+    heightM: number,
+    aiWidthM?: number | null,
+    aiHeightM?: number | null
+  ) => void;
+  onSkipAiDimension?: (
+    code: string,
+    aiWidthM?: number | null,
+    aiHeightM?: number | null
+  ) => void;
+  onResetAiDecision?: (code: string) => void;
+  hiddenCodes?: string[];
+  onToggleHideCode?: (code: string, hide: boolean) => void;
+  onRestoreAllHiddenCodes?: () => void;
+  onDeleteEntry?: (code: string) => void;
 }
 
 export const CATEGORY_BADGE_COLORS = DEFAULT_CATEGORY_BADGE_COLORS;
@@ -158,6 +177,14 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onJumpToFloor2D,
   onOpenAuditCenter,
   dimensionAuditResult,
+  aiAuditDecisions,
+  onApplyAiDimension,
+  onSkipAiDimension,
+  onResetAiDecision,
+  hiddenCodes,
+  onToggleHideCode,
+  onRestoreAllHiddenCodes,
+  onDeleteEntry,
 }) => {
   const [search, setSearch] = useState('');
   const [showSearch, setShowSearch] = useState(false);
@@ -193,6 +220,28 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     height: number;
     info: AiAuditCellInfo;
   } | null>(null);
+  const [codeMenu, setCodeMenu] = useState<{
+    entry: ScheduleEntry;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    entry: ScheduleEntry;
+    markerCount: number;
+  } | null>(null);
+  const { pressingKey: pressingCodeKey, bindLongPress: bindCodeLongPress } =
+    useLongPressManager<ScheduleEntry>(
+      (entry, anchor) => {
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+        const menuW = 148;
+        const menuH = 96;
+        const left = Math.max(8, Math.min(anchor.clientX, vw - menuW - 8));
+        const top = Math.max(8, Math.min(anchor.clientY + 6, vh - menuH - 8));
+        setCodeMenu({ entry, top, left });
+      },
+      { durationMs: 450, moveTolerancePx: 9 }
+    );
   const frozenThRefs = useRef<
     Partial<Record<'code' | 'category' | 'allocItems', HTMLTableCellElement | null>>
   >({});
@@ -558,13 +607,16 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   }, [dimensionAuditResult, scheduleDict]);
 
   useEffect(() => {
-    if (!aiAuditPopover) return;
+    if (!aiAuditPopover && !codeMenu) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAiAuditPopover(null);
+      if (e.key === 'Escape') {
+        setAiAuditPopover(null);
+        setCodeMenu(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [aiAuditPopover]);
+  }, [aiAuditPopover, codeMenu]);
 
   // Unique filter option lists derived from scheduleDict
   const { codeOptions, categoryOptions, allocItemOptions } = useMemo(() => {
@@ -614,9 +666,18 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     setHeaderMenu({ col, top, left });
   };
 
+  const hiddenCodeSet = useMemo(
+    () => new Set((hiddenCodes || []).map((c) => normalizeCode(c)).filter(Boolean)),
+    [hiddenCodes]
+  );
+
   const entries = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = Object.values(scheduleDict).filter((entry) => {
+      const norm = normalizeCode(entry.code) || entry.code;
+      if (hiddenCodeSet.has(norm)) {
+        return false;
+      }
       if (selectedCodes !== null && !selectedCodes.has(entry.code)) {
         return false;
       }
@@ -726,6 +787,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     sortConfig,
     usageByCode,
     aiAuditByCode,
+    hiddenCodeSet,
   ]);
 
   const handleCreateCustomCategoryInline = (e: React.FormEvent) => {
@@ -776,6 +838,17 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               <Ruler className="w-4 h-4 text-sky-400" />
               鋁門窗細項
             </h2>
+            {hiddenCodeSet.size > 0 && (
+              <button
+                type="button"
+                onClick={() => onRestoreAllHiddenCodes?.()}
+                title="點擊恢復顯示所有已隱藏的編號"
+                className="px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-[11px] font-bold text-amber-200 inline-flex items-center gap-1 transition"
+              >
+                <Eye className="w-3 h-3" />
+                已隱藏 {hiddenCodeSet.size} 項
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowSearch((v) => !v)}
@@ -1313,22 +1386,29 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                           : 'hover:bg-slate-900/70'
                       }`}
                     >
-                      {/* 1. 編號 (dynamic sticky freeze) */}
+                      {/* 1. 編號 (dynamic sticky freeze + 0.45s long-press menu) */}
                       {visibleCols.code && (
                         <td
+                          {...bindCodeLongPress(entry.code, entry)}
                           style={{
+                            ...NO_SELECT_STYLE,
                             left: frozenLeftMap.code,
                           }}
-                          className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${
-                            isHot ? 'bg-cyan-950' : 'bg-slate-950'
+                          className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top select-none cursor-pointer ${
+                            pressingCodeKey === entry.code
+                              ? 'bg-amber-500/25'
+                              : isHot
+                                ? 'bg-cyan-950'
+                                : 'bg-slate-950'
                           } ${
                             lastFrozenCol === 'code'
                               ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
                               : 'border-r border-slate-800/70'
                           }`}
+                          title="長按編號可隱藏或刪除"
                         >
                           <div className="h-6 flex items-center">
-                            <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight">
+                            <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight select-none">
                               {entry.code}
                             </span>
                           </div>
@@ -1464,16 +1544,58 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         </td>
                       )}
 
-                      {/* 4b. AI 核對 */}
+                      {/* 4b. AI 核對 (分離比對結果與套用/略過狀態) */}
                       {visibleCols.aiAudit && (() => {
                         const auditInfo: AiAuditCellInfo = aiAuditByCode[normEntryCode] ?? {
                           status: 'none',
                           label: '尚未核對',
                         };
+                        const decision = aiAuditDecisions?.[normEntryCode];
+                        const actionStatus = decision?.status ?? 'pending';
+                        const openPopover = (e: React.MouseEvent<HTMLButtonElement>) => {
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const popW = 272;
+                          const popH = 240;
+                          const left = Math.min(
+                            Math.max(8, rect.left - popW / 2 + rect.width / 2),
+                            window.innerWidth - popW - 8
+                          );
+                          const top =
+                            rect.bottom + 6 + popH > window.innerHeight
+                              ? Math.max(8, rect.top - popH - 6)
+                              : rect.bottom + 6;
+                          setAiAuditPopover({
+                            code: entry.code,
+                            top,
+                            left,
+                            width: entry.width,
+                            height: entry.height,
+                            info: auditInfo,
+                          });
+                        };
                         return (
                           <td className="px-1.5 py-1.5 whitespace-nowrap align-top text-center">
                             <div className="h-6 flex items-center justify-center">
-                              {auditInfo.status === 'none' ? (
+                              {actionStatus === 'applied' ? (
+                                <button
+                                  type="button"
+                                  onClick={openPopover}
+                                  title="已套用 AI 尺寸（點擊檢視或重設）"
+                                  className="px-2 py-0.5 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/50 text-emerald-300 text-[10.5px] font-extrabold transition"
+                                >
+                                  套用
+                                </button>
+                              ) : actionStatus === 'skipped' ? (
+                                <button
+                                  type="button"
+                                  onClick={openPopover}
+                                  title="已略過此項（點擊檢視或重設）"
+                                  className="px-2 py-0.5 rounded-full bg-slate-800 hover:bg-slate-700 border border-slate-600/80 text-slate-300 text-[10.5px] font-bold transition"
+                                >
+                                  略過
+                                </button>
+                              ) : auditInfo.status === 'none' ? (
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -1488,29 +1610,8 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                               ) : (
                                 <button
                                   type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const rect = e.currentTarget.getBoundingClientRect();
-                                    const popW = 264;
-                                    const popH = 196;
-                                    const left = Math.min(
-                                      Math.max(8, rect.left - popW / 2 + rect.width / 2),
-                                      window.innerWidth - popW - 8
-                                    );
-                                    const top =
-                                      rect.bottom + 6 + popH > window.innerHeight
-                                        ? Math.max(8, rect.top - popH - 6)
-                                        : rect.bottom + 6;
-                                    setAiAuditPopover({
-                                      code: entry.code,
-                                      top,
-                                      left,
-                                      width: entry.width,
-                                      height: entry.height,
-                                      info: auditInfo,
-                                    });
-                                  }}
-                                  title={`${auditInfo.label}（點擊檢視詳情）`}
+                                  onClick={openPopover}
+                                  title={`${auditInfo.label}（點擊檢視詳情或套用/略過）`}
                                   className={`inline-flex items-center justify-center w-6 h-6 rounded-full border transition ${
                                     auditInfo.status === 'green'
                                       ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25'
@@ -2201,98 +2302,270 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </form>
         </div>
       )}
-      {/* Portal Popover: AI 核對詳情與套用尺寸 */}
+      {/* Portal Popover: AI 核對詳情與套用／略過 */}
       {aiAuditPopover &&
+        typeof document !== 'undefined' &&
+        (() => {
+          const normCode = normalizeCode(aiAuditPopover.code) || aiAuditPopover.code;
+          const decStatus = aiAuditDecisions?.[normCode]?.status ?? 'pending';
+          const canApplyDim = Boolean(
+            aiAuditPopover.info.pdfWidthM &&
+              aiAuditPopover.info.pdfHeightM &&
+              aiAuditPopover.info.canApply
+          );
+          return createPortal(
+            <>
+              <div
+                className="fixed inset-0 z-[70]"
+                onClick={() => setAiAuditPopover(null)}
+              />
+              <div
+                style={{ top: aiAuditPopover.top, left: aiAuditPopover.left }}
+                onClick={(e) => e.stopPropagation()}
+                className="fixed z-[80] w-[272px] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3 space-y-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                    <span className="font-mono font-extrabold text-white">
+                      {aiAuditPopover.code}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                        aiAuditPopover.info.status === 'green'
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                          : aiAuditPopover.info.status === 'yellow'
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                            : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                      }`}
+                    >
+                      {aiAuditPopover.info.label}
+                    </span>
+                    {decStatus !== 'pending' && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                          decStatus === 'applied'
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'
+                            : 'bg-slate-800 text-slate-300 border-slate-600'
+                        }`}
+                      >
+                        {decStatus === 'applied' ? '套用' : '略過'}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAiAuditPopover(null)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-2 space-y-1 text-[11px]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">目前尺寸</span>
+                    <span className="font-mono font-bold text-slate-200 tabular-nums">
+                      {aiAuditPopover.width.toFixed(2)} × {aiAuditPopover.height.toFixed(2)} m
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">AI 辨識尺寸</span>
+                    <span className="font-mono font-bold text-cyan-300 tabular-nums">
+                      {aiAuditPopover.info.pdfWidthM && aiAuditPopover.info.pdfHeightM
+                        ? `${aiAuditPopover.info.pdfWidthM.toFixed(2)} × ${aiAuditPopover.info.pdfHeightM.toFixed(2)} m`
+                        : '未辨識／缺漏'}
+                    </span>
+                  </div>
+                </div>
+
+                {(aiAuditPopover.info.sourcePage || aiAuditPopover.info.note) && (
+                  <div className="text-[10.5px] text-slate-400 leading-relaxed">
+                    {aiAuditPopover.info.sourcePage && (
+                      <span className="text-slate-300 font-semibold mr-1">
+                        第 {aiAuditPopover.info.sourcePage} 頁
+                        {aiAuditPopover.info.sourceTile ? ` (${aiAuditPopover.info.sourceTile})` : ''}：
+                      </span>
+                    )}
+                    <span>{aiAuditPopover.info.note}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  {canApplyDim && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const w = roundTo(aiAuditPopover.info.pdfWidthM!, 2);
+                        const h = roundTo(aiAuditPopover.info.pdfHeightM!, 2);
+                        if (onApplyAiDimension) {
+                          onApplyAiDimension(
+                            aiAuditPopover.code,
+                            w,
+                            h,
+                            aiAuditPopover.info.pdfWidthM,
+                            aiAuditPopover.info.pdfHeightM
+                          );
+                        } else {
+                          onUpdateEntry(aiAuditPopover.code, { width: w, height: h });
+                        }
+                        setAiAuditPopover(null);
+                      }}
+                      className="flex-1 py-1.5 px-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-[11px] transition"
+                    >
+                      套用
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSkipAiDimension?.(
+                        aiAuditPopover.code,
+                        aiAuditPopover.info.pdfWidthM,
+                        aiAuditPopover.info.pdfHeightM
+                      );
+                      setAiAuditPopover(null);
+                    }}
+                    className="flex-1 py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-bold text-[11px] transition"
+                  >
+                    略過
+                  </button>
+                </div>
+
+                {decStatus !== 'pending' && onResetAiDecision && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onResetAiDecision(aiAuditPopover.code);
+                      setAiAuditPopover(null);
+                    }}
+                    className="w-full py-1 rounded-lg text-[10.5px] text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition"
+                  >
+                    重設為待確認
+                  </button>
+                )}
+              </div>
+            </>,
+            document.body
+          );
+        })()}
+
+      {/* Portal Menu: 編號欄長按選單（隱藏 / 刪除） */}
+      {codeMenu &&
         typeof document !== 'undefined' &&
         createPortal(
           <>
             <div
               className="fixed inset-0 z-[70]"
-              onClick={() => setAiAuditPopover(null)}
+              onClick={() => setCodeMenu(null)}
             />
             <div
-              style={{ top: aiAuditPopover.top, left: aiAuditPopover.left }}
+              style={{ top: codeMenu.top, left: codeMenu.left }}
               onClick={(e) => e.stopPropagation()}
-              className="fixed z-[80] w-[264px] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-3 space-y-2.5 text-xs"
+              className="fixed z-[80] w-[148px] rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-1.5 space-y-1 text-xs"
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="font-mono font-extrabold text-white">
-                    {aiAuditPopover.code}
-                  </span>
-                  <span
-                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                      aiAuditPopover.info.status === 'green'
-                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                        : aiAuditPopover.info.status === 'yellow'
-                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                          : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
-                    }`}
-                  >
-                    {aiAuditPopover.info.label}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setAiAuditPopover(null)}
-                  className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+              <div className="px-2 py-1 text-[10.5px] font-mono font-bold text-slate-400 border-b border-slate-800">
+                {codeMenu.entry.code}
               </div>
-
-              <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-2 space-y-1 text-[11px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">目前尺寸</span>
-                  <span className="font-mono font-bold text-slate-200 tabular-nums">
-                    {aiAuditPopover.width.toFixed(2)} × {aiAuditPopover.height.toFixed(2)} m
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">AI 辨識尺寸</span>
-                  <span className="font-mono font-bold text-cyan-300 tabular-nums">
-                    {aiAuditPopover.info.pdfWidthM && aiAuditPopover.info.pdfHeightM
-                      ? `${aiAuditPopover.info.pdfWidthM.toFixed(2)} × ${aiAuditPopover.info.pdfHeightM.toFixed(2)} m`
-                      : '未辨識／缺漏'}
-                  </span>
-                </div>
-              </div>
-
-              {(aiAuditPopover.info.sourcePage || aiAuditPopover.info.note) && (
-                <div className="text-[10.5px] text-slate-400 leading-relaxed">
-                  {aiAuditPopover.info.sourcePage && (
-                    <span className="text-slate-300 font-semibold mr-1">
-                      第 {aiAuditPopover.info.sourcePage} 頁
-                      {aiAuditPopover.info.sourceTile ? ` (${aiAuditPopover.info.sourceTile})` : ''}：
-                    </span>
-                  )}
-                  <span>{aiAuditPopover.info.note}</span>
-                </div>
-              )}
-
-              {aiAuditPopover.info.pdfWidthM &&
-                aiAuditPopover.info.pdfHeightM &&
-                aiAuditPopover.info.canApply &&
-                (Math.abs(aiAuditPopover.info.pdfWidthM - aiAuditPopover.width) >= 0.005 ||
-                  Math.abs(aiAuditPopover.info.pdfHeightM - aiAuditPopover.height) >= 0.005) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const w = roundTo(aiAuditPopover.info.pdfWidthM!, 2);
-                      const h = roundTo(aiAuditPopover.info.pdfHeightM!, 2);
-                      onUpdateEntry(aiAuditPopover.code, { width: w, height: h });
-                      setAiAuditPopover(null);
-                    }}
-                    className="w-full py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-[11px] transition"
-                  >
-                    套用圖表尺寸 ({aiAuditPopover.info.pdfWidthM.toFixed(2)} ×{' '}
-                    {aiAuditPopover.info.pdfHeightM.toFixed(2)} m)
-                  </button>
-                )}
+              <button
+                type="button"
+                onClick={() => {
+                  const target = codeMenu.entry;
+                  setCodeMenu(null);
+                  onToggleHideCode?.(target.code, true);
+                }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-slate-200 font-semibold flex items-center gap-2 transition text-left"
+              >
+                <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                隱藏
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = codeMenu.entry;
+                  const targetNorm = normalizeCode(target.code) || target.code;
+                  const allFls = [standardFloor, ...nonStandardFloors];
+                  let count = 0;
+                  for (const fl of allFls) {
+                    for (const m of fl.markers) {
+                      if ((normalizeCode(m.code) || m.code) === targetNorm) {
+                        count += 1;
+                      }
+                    }
+                  }
+                  setCodeMenu(null);
+                  setDeleteConfirm({ entry: target, markerCount: count });
+                }}
+                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-rose-500/20 text-rose-300 font-bold flex items-center gap-2 transition text-left"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                刪除
+              </button>
             </div>
           </>,
           document.body
         )}
+
+      {/* Modal: 刪除編號二次確認與平面圖殘留標點檢查 */}
+      {deleteConfirm && (
+        <div
+          className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          onClick={() => setDeleteConfirm(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl bg-slate-900 border border-rose-500/50 shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-rose-300 flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-rose-400" />
+                確認刪除編號「{deleteConfirm.entry.code}」？
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeleteConfirm(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-rose-950/30 border border-rose-500/35 p-3 text-xs text-rose-100 space-y-1.5">
+              {deleteConfirm.markerCount > 0 ? (
+                <p>
+                  平面圖目前仍有{' '}
+                  <strong className="font-mono text-rose-300">
+                    {deleteConfirm.markerCount}
+                  </strong>{' '}
+                  處殘留標點（確認刪除後將一併清理圖面標點並即時觸發同步）。
+                </p>
+              ) : (
+                <p>平面圖目前無殘留標點，刪除後將立即從細項清單移除並同步。</p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirm(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:bg-slate-800 transition"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetCode = deleteConfirm.entry.code;
+                  setDeleteConfirm(null);
+                  onDeleteEntry?.(targetCode);
+                }}
+                className="px-4 py-2 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-extrabold text-xs transition"
+              >
+                確認刪除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,4 +1,6 @@
 import type {
+  AiAuditActionStatus,
+  AiAuditDecision,
   BathroomMarker,
   BillingItemConfig,
   BlockLinkMode,
@@ -584,6 +586,14 @@ function parseFloor(
     }
   }
 
+  const rawDeletedMarkerKeys = Array.isArray(raw.deleted_marker_keys)
+    ? Array.from(
+        new Set(
+          raw.deleted_marker_keys.map((x) => String(x || '').trim()).filter(Boolean)
+        )
+      )
+    : undefined;
+
   return {
     id,
     name,
@@ -611,6 +621,9 @@ function parseFloor(
     walls,
     ...(cadLayers ? { cadLayers } : {}),
     ...(hiddenLayers !== undefined ? { hiddenLayers } : {}),
+    ...(rawDeletedMarkerKeys && rawDeletedMarkerKeys.length > 0
+      ? { deleted_marker_keys: rawDeletedMarkerKeys }
+      : {}),
     spaces,
     ...(unit_markers.length > 0 ? { unit_markers } : {}),
     markers,
@@ -1319,6 +1332,39 @@ export function adaptCloudPayloadToWorkspace(
     allFloors
   );
 
+  const rawAiDecisions = asObj(ws.ai_audit_decisions);
+  let ai_audit_decisions: Record<string, AiAuditDecision> | undefined;
+  if (rawAiDecisions) {
+    const parsedDecisions: Record<string, AiAuditDecision> = {};
+    for (const [k, v] of Object.entries(rawAiDecisions)) {
+      const obj = asObj(v);
+      const normKey = normalizeCode(k);
+      if (!obj || !normKey) continue;
+      const rawStatus = String(obj.status || 'pending');
+      const status: AiAuditActionStatus =
+        rawStatus === 'applied' || rawStatus === 'skipped' ? rawStatus : 'pending';
+      parsedDecisions[normKey] = {
+        status,
+        aiWidthM: typeof obj.aiWidthM === 'number' ? obj.aiWidthM : null,
+        aiHeightM: typeof obj.aiHeightM === 'number' ? obj.aiHeightM : null,
+        appliedWidthM: typeof obj.appliedWidthM === 'number' ? obj.appliedWidthM : null,
+        appliedHeightM: typeof obj.appliedHeightM === 'number' ? obj.appliedHeightM : null,
+        updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : undefined,
+      };
+    }
+    if (Object.keys(parsedDecisions).length > 0) {
+      ai_audit_decisions = parsedDecisions;
+    }
+  }
+
+  const rawHiddenCodes = Array.isArray(ws.hidden_schedule_codes)
+    ? Array.from(
+        new Set(
+          ws.hidden_schedule_codes.map((c) => normalizeCode(String(c || ''))).filter(Boolean)
+        )
+      )
+    : undefined;
+
   const synced = syncCustomCategoriesAndBilling({
     project_id: String(ws.project_id ?? payload.project_id ?? projectName),
     project_name: projectName,
@@ -1331,6 +1377,10 @@ export function adaptCloudPayloadToWorkspace(
         ? ws.active_quote_template_id.trim()
         : null,
     deletedUnits,
+    ...(ai_audit_decisions ? { ai_audit_decisions } : {}),
+    ...(rawHiddenCodes && rawHiddenCodes.length > 0
+      ? { hidden_schedule_codes: rawHiddenCodes }
+      : {}),
     units_list,
     schedule_dict,
     standard_floor: standardFloor,
@@ -1514,6 +1564,9 @@ export function buildGasSavePayload(
         }
       : {}),
     ...(fl.hiddenLayers !== undefined ? { hiddenLayers: fl.hiddenLayers } : {}),
+    ...(fl.deleted_marker_keys && fl.deleted_marker_keys.length > 0
+      ? { deleted_marker_keys: fl.deleted_marker_keys }
+      : {}),
     spaces: (fl.spaces || []).map((s) => ({
       name: s.name,
       x: roundTo(s.x, 1),
@@ -1671,6 +1724,12 @@ export function buildGasSavePayload(
     standard_floors_count: space_bases.standard_floors,
     units_list: state.units_list,
     deletedUnits: state.deletedUnits || [],
+    ...(state.ai_audit_decisions && Object.keys(state.ai_audit_decisions).length > 0
+      ? { ai_audit_decisions: state.ai_audit_decisions }
+      : {}),
+    ...(state.hidden_schedule_codes && state.hidden_schedule_codes.length > 0
+      ? { hidden_schedule_codes: state.hidden_schedule_codes }
+      : {}),
     space_base_overrides: state.space_base_overrides,
     floors: [
       serializeFloor(state.standard_floor),
