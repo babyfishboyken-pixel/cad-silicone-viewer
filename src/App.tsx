@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { AiAuditCenterDrawer } from './components/AiAuditCenterDrawer';
 import { BillingTab, type AllocationRuleUpdateParams } from './components/BillingTab';
+import type { HotspotAllocationToggleParams } from './components/BillingHotspotDrawer';
 import { DwgImportModal, type DwgBatchImportResult } from './components/DwgImportModal';
 import { mergeParsedDwgIntoProject } from './utils/dwgMerge';
 import { EquipmentTab } from './components/EquipmentTab';
@@ -106,6 +107,7 @@ import { exportProjectToExcel } from './utils/excelExporter';
 import {
   applyDefaultAllocationsToWorkspace,
   buildDefaultAllocationsForCategory,
+  getEffectiveMarkerAllocations,
   isScheduleEntryWetZone,
 } from './utils/quoteAllocations';
 import { isPublicUnit } from './utils/geometry';
@@ -1829,6 +1831,110 @@ export function App() {
     );
   };
 
+  const handleToggleHotspotAllocation = (params: HotspotAllocationToggleParams) => {
+    const targetNorm = normalizeCode(params.code);
+    if (!targetNorm) return;
+
+    const matchesItem = (a: { quoteItemId: string; quoteItemName: string }) =>
+      a.quoteItemId === params.billingItemId ||
+      a.quoteItemName.trim() === params.billingItemName.trim();
+
+    mutateWorkspace((prev) => {
+      if (params.scope === 'code') {
+        const found = findScheduleEntry(prev.schedule_dict, params.code);
+        if (!found) return prev;
+        const curAllocs = found.entry.quoteAllocations || [];
+        let nextAllocs = curAllocs;
+        if (params.action === 'mount') {
+          if (!curAllocs.some(matchesItem)) {
+            nextAllocs = [
+              ...curAllocs,
+              {
+                id: `alloc_${found.key}_${params.billingItemId}_${Date.now()}`,
+                quoteItemId: params.billingItemId,
+                quoteItemName: params.billingItemName,
+                perimeterMode: params.perimeterMode || 'four_sides',
+                multiplier: params.multiplier ?? 1,
+              },
+            ];
+          }
+        } else {
+          nextAllocs = curAllocs.filter((a) => !matchesItem(a));
+        }
+
+        const syncFloor = (fl: FloorPlanData): FloorPlanData => {
+          let changed = false;
+          const nextMarkers = fl.markers.map((m) => {
+            if (normalizeCode(m.code) !== targetNorm) return m;
+            const cleaned = clearMarkerLocalOverrides(m, { allocations: true });
+            if (cleaned !== m) changed = true;
+            return cleaned;
+          });
+          return changed ? { ...fl, markers: nextMarkers } : fl;
+        };
+
+        return {
+          ...prev,
+          schedule_dict: {
+            ...prev.schedule_dict,
+            [found.key]: {
+              ...found.entry,
+              quoteAllocations: nextAllocs,
+            },
+          },
+          standard_floor: syncFloor(prev.standard_floor),
+          non_standard_floors: prev.non_standard_floors.map(syncFloor),
+        };
+      }
+
+      // Single marker scope
+      const patchFloor = (fl: FloorPlanData): FloorPlanData => {
+        if (fl.id !== params.floorId) return fl;
+        return {
+          ...fl,
+          markers: fl.markers.map((m) => {
+            if (m.id !== params.markerId) return m;
+            const baseAllocs = getEffectiveMarkerAllocations(m, prev.schedule_dict).allocations;
+            let nextAllocs = baseAllocs;
+            if (params.action === 'mount') {
+              if (!baseAllocs.some(matchesItem)) {
+                nextAllocs = [
+                  ...baseAllocs,
+                  {
+                    id: `m_${m.id}_${params.billingItemId}_${Date.now()}`,
+                    quoteItemId: params.billingItemId,
+                    quoteItemName: params.billingItemName,
+                    perimeterMode: params.perimeterMode || 'four_sides',
+                    multiplier: params.multiplier ?? 1,
+                  },
+                ];
+              }
+            } else {
+              nextAllocs = baseAllocs.filter((a) => !matchesItem(a));
+            }
+            return {
+              ...m,
+              override_quote_allocations: nextAllocs,
+            };
+          }),
+        };
+      };
+
+      return {
+        ...prev,
+        standard_floor: patchFloor(prev.standard_floor),
+        non_standard_floors: prev.non_standard_floors.map(patchFloor),
+      };
+    });
+
+    showToast(
+      'success',
+      params.action === 'mount'
+        ? `已將 ${targetNorm}（${params.scope === 'code' ? '全案' : '此標點'}）掛載至「${params.billingItemName}」並重算`
+        : `已將 ${targetNorm}（${params.scope === 'code' ? '全案' : '此標點'}）從「${params.billingItemName}」移除並重算`
+    );
+  };
+
   const handleToggleMarkerIgnored = (
     floorId: string,
     markerId: string,
@@ -2512,6 +2618,10 @@ export function App() {
             onOpenEquipmentTab={() => setActiveTab('equipment')}
             onExportExcel={() => void handleExportExcel()}
             exportingExcel={exportingExcel}
+            standardFloor={workspace.standard_floor}
+            nonStandardFloors={workspace.non_standard_floors}
+            scheduleDict={workspace.schedule_dict}
+            onToggleHotspotAllocation={handleToggleHotspotAllocation}
           />
         )}
       </main>

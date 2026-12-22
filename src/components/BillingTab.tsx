@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   FileSpreadsheet,
+  Layers,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -24,9 +25,11 @@ import type {
   BlockLinkMode,
   ComputedBillingRow,
   ComputedProjectResult,
+  FloorPlanData,
   PerimeterMode,
   QuoteTemplate,
   SanitaryMode,
+  ScheduleEntry,
 } from '../types/project';
 import {
   getAllBillingSourceOptions,
@@ -43,6 +46,10 @@ import {
   PERIMETER_MODE_SHORT_LABELS,
 } from '../utils/quoteAllocations';
 import { AnchoredSpeechBubble } from './AnchoredSpeechBubble';
+import {
+  BillingHotspotDrawer,
+  type HotspotAllocationToggleParams,
+} from './BillingHotspotDrawer';
 import {
   clearBrowserSelection,
   useLongPressManager,
@@ -78,6 +85,10 @@ interface BillingTabProps {
   onOpenEquipmentTab: () => void;
   onExportExcel?: () => void;
   exportingExcel?: boolean;
+  standardFloor?: FloorPlanData;
+  nonStandardFloors?: FloorPlanData[];
+  scheduleDict?: Record<string, ScheduleEntry>;
+  onToggleHotspotAllocation?: (params: HotspotAllocationToggleParams) => void;
 }
 
 export const BillingTab: React.FC<BillingTabProps> = ({
@@ -97,8 +108,13 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   onOpenEquipmentTab,
   onExportExcel,
   exportingExcel = false,
+  standardFloor,
+  nonStandardFloors = [],
+  scheduleDict = {},
+  onToggleHotspotAllocation,
 }) => {
   const [activeSheetTab, setActiveSheetTab] = useState<'summary' | string>('summary');
+  const [hotspotOpen, setHotspotOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<BillingItemConfig | null>(null);
   const [showDisabledItems, setShowDisabledItems] = useState(false);
   const [pendingSwitchTemplate, setPendingSwitchTemplate] = useState<QuoteTemplate | null>(null);
@@ -751,6 +767,18 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {!activeDetailSheet.isEquipment &&
+                standardFloor &&
+                onToggleHotspotAllocation && (
+                  <button
+                    type="button"
+                    onClick={() => setHotspotOpen(true)}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/45 text-emerald-200 text-xs font-extrabold inline-flex items-center gap-1.5 transition"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    樓層分佈熱點
+                  </button>
+                )}
               {activeDetailSheet.isEquipment && (
                 <button
                   type="button"
@@ -1989,6 +2017,23 @@ export const BillingTab: React.FC<BillingTabProps> = ({
           </div>
         </div>
       )}
+      {hotspotOpen &&
+        activeDetailItem &&
+        standardFloor &&
+        onToggleHotspotAllocation && (
+          <BillingHotspotDrawer
+            open={hotspotOpen}
+            billingItem={activeDetailItem}
+            billingItems={billingItems}
+            computed={computed}
+            standardFloor={standardFloor}
+            nonStandardFloors={nonStandardFloors}
+            scheduleDict={scheduleDict}
+            customCategories={customCategories}
+            onClose={() => setHotspotOpen(false)}
+            onToggleAllocation={onToggleHotspotAllocation}
+          />
+        )}
     </div>
   );
 };
