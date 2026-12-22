@@ -98,6 +98,7 @@ export interface FloorMarker {
   width_m?: number;
   height_m?: number;
   raw_category?: string;
+  aligned_to_standard?: boolean;
 }
 
 export interface BathroomMarker {
@@ -133,6 +134,7 @@ export interface FloorPlanData {
   id: string;
   name: string;
   is_standard: boolean;
+  is_sub_standard?: boolean;
   enabled: boolean;
   multiplier: number;
   is_duplicate_standard?: boolean;

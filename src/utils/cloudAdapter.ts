@@ -360,6 +360,14 @@ function parsePoint(p: unknown): Point2D | null {
   return null;
 }
 
+function cleanRawFloorName(rawName: unknown, fallback: string): string {
+  const s = String(rawName ?? '')
+    .trim()
+    .replace(/\.(dwg|dxf)$/i, '')
+    .trim();
+  return s || fallback;
+}
+
 function parseFloor(
   raw: Record<string, unknown>,
   index: number,
@@ -368,11 +376,15 @@ function parseFloor(
   customCategories?: Set<string>
 ): FloorPlanData {
   const id = String(raw.id ?? raw.frame_id ?? `floor_${index + 1}`);
-  const name = String(raw.name ?? raw.title ?? `樓層 ${index + 1}`);
+  const name = cleanRawFloorName(
+    raw.frame_title ?? raw.floor_label ?? raw.name ?? raw.title,
+    `未命名樓層 #${index + 1}`
+  );
   const is_standard =
     Boolean(raw.is_standard) ||
     Boolean(raw.is_standard_floor) ||
     (standardFloorId !== '' && id === standardFloorId);
+  const is_sub_standard = Boolean(raw.is_sub_standard);
 
   const enabled =
     raw.enabled !== undefined
@@ -488,6 +500,7 @@ function parseFloor(
         width_m: o.width_m !== undefined ? num(o.width_m) : undefined,
         height_m: o.height_m !== undefined ? num(o.height_m) : undefined,
         raw_category: rawCat,
+        ...(o.aligned_to_standard ? { aligned_to_standard: true } : {}),
       };
     })
     .filter((m): m is FloorMarker => m !== null);
@@ -598,6 +611,7 @@ function parseFloor(
     id,
     name,
     is_standard,
+    ...(is_sub_standard ? { is_sub_standard: true } : {}),
     enabled,
     multiplier,
     is_duplicate_standard,
@@ -1165,15 +1179,42 @@ export function adaptCloudPayloadToWorkspace(
       }
       if (stdIdx < 0) stdIdx = 0;
 
+      const seenNames = new Set<string>();
+      const dedupedFloors = parsedFloors.map((fl, idx) => {
+        const clean = fl.name.trim();
+        if (clean && !seenNames.has(clean)) {
+          seenNames.add(clean);
+          return fl;
+        }
+        const hintClean = fl.hint
+          ? fl.hint
+              .replace(/^追加圖檔[：:]\s*/i, '')
+              .replace(/\.(dwg|dxf)$/i, '')
+              .trim()
+          : '';
+        if (hintClean && !seenNames.has(hintClean)) {
+          seenNames.add(hintClean);
+          return { ...fl, name: hintClean };
+        }
+        let seq = idx + 1;
+        let candidate = `未命名樓層 #${seq}`;
+        while (seenNames.has(candidate)) {
+          seq += 1;
+          candidate = `未命名樓層 #${seq}`;
+        }
+        seenNames.add(candidate);
+        return { ...fl, name: candidate };
+      });
+
       standardFloor = {
-        ...parsedFloors[stdIdx],
+        ...dedupedFloors[stdIdx],
         is_standard: true,
         multiplier: Math.max(
           1,
-          num(ws.standard_floors_count ?? parsedFloors[stdIdx].multiplier, 1)
+          num(ws.standard_floors_count ?? dedupedFloors[stdIdx].multiplier, 1)
         ),
       };
-      nonStandardFloors = parsedFloors
+      nonStandardFloors = dedupedFloors
         .filter((_, idx) => idx !== stdIdx)
         .map((f) => ({ ...f, is_standard: false }));
     }
@@ -1518,6 +1559,7 @@ export function buildGasSavePayload(
     id: fl.id,
     name: fl.name,
     is_standard: fl.is_standard,
+    ...(fl.is_sub_standard ? { is_sub_standard: true } : {}),
     is_duplicate_of_standard: Boolean(fl.is_duplicate_standard),
     included: fl.enabled,
     floor_count: fl.is_standard ? space_bases.standard_floors : fl.multiplier,
@@ -1604,6 +1646,7 @@ export function buildGasSavePayload(
         width_m: roundTo(spec.width, 3),
         height_m: roundTo(spec.height, 3),
         ignored: Boolean(m.ignored),
+        ...(m.aligned_to_standard ? { aligned_to_standard: true } : {}),
       };
     }),
     baths: fl.bathrooms.map((b) => ({

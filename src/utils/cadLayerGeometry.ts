@@ -2,6 +2,7 @@ import type {
   CadLayer,
   CadLineTuple,
   FloorPlanData,
+  SpaceLabel,
 } from '../types/project';
 
 export interface LayerBBox {
@@ -280,4 +281,97 @@ export function estimatePruneSavings(
     estimatedKb: targets.length > 0 ? estimatedKb : 0,
     layerNames: targets.map((l) => l.name),
   };
+}
+
+/**
+ * Removes orphan space labels that lie outside the main plan bounding box or
+ * public/corridor labels floating in empty regions with no nearby enclosing walls.
+ */
+export function pruneOrphanSpaceLabels(floor: FloorPlanData): {
+  kept: SpaceLabel[];
+  removedCount: number;
+} {
+  const spaces = floor.spaces || [];
+  if (spaces.length === 0) return { kept: [], removedCount: 0 };
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  const hiddenSet = new Set(floor.hiddenLayers ?? []);
+  const wallPoints: Array<{ x: number; y: number }> = [];
+
+  for (const layer of floor.cadLayers || []) {
+    if (hiddenSet.has(layer.name)) continue;
+    const isWallLike = layer.role === 'wall' || layer.role === 'beam' || /牆|柱|WALL|COL/i.test(layer.name);
+    for (let i = 0; i < layer.lines.length; i++) {
+      const [x1, y1, x2, y2] = layer.lines[i];
+      if (x1 < minX) minX = x1;
+      if (x2 < minX) minX = x2;
+      if (x1 > maxX) maxX = x1;
+      if (x2 > maxX) maxX = x2;
+      if (y1 < minY) minY = y1;
+      if (y2 < minY) minY = y2;
+      if (y1 > maxY) maxY = y1;
+      if (y2 > maxY) maxY = y2;
+      if (isWallLike) {
+        wallPoints.push({ x: (x1 + x2) / 2, y: (y1 + y2) / 2 });
+      }
+    }
+  }
+
+  for (const w of floor.walls || []) {
+    if (w.x1 < minX) minX = w.x1;
+    if (w.x2 < minX) minX = w.x2;
+    if (w.x1 > maxX) maxX = w.x1;
+    if (w.x2 > maxX) maxX = w.x2;
+    if (w.y1 < minY) minY = w.y1;
+    if (w.y2 < minY) minY = w.y2;
+    if (w.y1 > maxY) maxY = w.y1;
+    if (w.y2 > maxY) maxY = w.y2;
+    if (w.layerType !== 'detail') {
+      wallPoints.push({ x: (w.x1 + w.x2) / 2, y: (w.y1 + w.y2) / 2 });
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    minX = floor.bounds.minX;
+    minY = floor.bounds.minY;
+    maxX = floor.bounds.maxX;
+    maxY = floor.bounds.maxY;
+  }
+
+  const span = Math.max(maxX - minX, maxY - minY, 100);
+  const margin = span * 0.08;
+  const nearDist = Math.max(span * 0.06, 350);
+  const nearDistSq = nearDist * nearDist;
+
+  const kept: SpaceLabel[] = [];
+  for (const sp of spaces) {
+    const outOfBounds =
+      sp.x < minX - margin ||
+      sp.x > maxX + margin ||
+      sp.y < minY - margin ||
+      sp.y > maxY + margin;
+    if (outOfBounds) continue;
+
+    const isPublicOrHall = /公設|走廊|梯廳|門廳|大廳|PUBLIC/i.test(sp.name);
+    if (isPublicOrHall && wallPoints.length > 0) {
+      let hasNearWall = false;
+      for (let i = 0; i < wallPoints.length; i++) {
+        const dx = wallPoints[i].x - sp.x;
+        const dy = wallPoints[i].y - sp.y;
+        if (dx * dx + dy * dy <= nearDistSq) {
+          hasNearWall = true;
+          break;
+        }
+      }
+      if (!hasNearWall) continue;
+    }
+
+    kept.push(sp);
+  }
+
+  return { kept, removedCount: spaces.length - kept.length };
 }

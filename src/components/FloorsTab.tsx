@@ -2,12 +2,16 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
+  Check,
   CheckCircle2,
+  Layers,
   Map as MapIcon,
   Minus,
+  Pencil,
   Plus,
   Star,
   Trash2,
+  X,
 } from 'lucide-react';
 import type { FloorPlanData, ScheduleEntry } from '../types/project';
 import { computeFloorBathStats, getEffectiveMarkerSchedule, roundTo } from '../utils/calcEngine';
@@ -23,6 +27,8 @@ interface FloorsTabProps {
   onInspectFloor: (floorId: string) => void;
   onSetAsStandardFloor: (floorId: string) => void;
   onDeleteFloor?: (floorId: string) => void;
+  onRenameFloor?: (floorId: string, nextName: string) => void;
+  onToggleSubStandard?: (floorId: string) => void;
 }
 
 export const FloorsTab: React.FC<FloorsTabProps> = ({
@@ -35,8 +41,12 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
   onInspectFloor,
   onSetAsStandardFloor,
   onDeleteFloor,
+  onRenameFloor,
+  onToggleSubStandard,
 }) => {
   const [confirmDeleteFloor, setConfirmDeleteFloor] = useState<FloorPlanData | null>(null);
+  const [renamingFloorId, setRenamingFloorId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
   const activeCount = floors.filter((f) => f.enabled).length;
   const totalLayers = floors.reduce((sum, f) => sum + (f.enabled ? f.multiplier : 0), 0);
 
@@ -121,9 +131,70 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
             >
               {/* Top Row: Title & Toggle */}
               <div className="flex items-start justify-between gap-2.5">
-                <div className="min-w-0 space-y-0.5">
+                <div className="min-w-0 space-y-0.5 flex-1">
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <h3 className="text-[13px] font-bold text-white leading-snug">{floor.name}</h3>
+                    {renamingFloorId === floor.id ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const trimmed = renameDraft.trim();
+                          if (trimmed && onRenameFloor) {
+                            onRenameFloor(floor.id, trimmed);
+                          }
+                          setRenamingFloorId(null);
+                        }}
+                        className="flex items-center gap-1"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') setRenamingFloorId(null);
+                          }}
+                          className="px-2 py-0.5 rounded-lg bg-slate-950 border border-sky-400 text-xs font-bold text-white focus:outline-none w-36 sm:w-44"
+                        />
+                        <button
+                          type="submit"
+                          className="p-1 rounded-lg bg-sky-500 text-slate-950 hover:bg-sky-400"
+                          title="儲存名稱"
+                        >
+                          <Check className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRenamingFloorId(null)}
+                          className="p-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white"
+                          title="取消"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        <h3 className="text-[13px] font-bold text-white leading-snug">{floor.name}</h3>
+                        {onRenameFloor && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingFloorId(floor.id);
+                              setRenameDraft(floor.name);
+                            }}
+                            title="重新命名此樓層"
+                            className="p-1 rounded-md text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {floor.is_sub_standard && (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">
+                        <Layers className="w-2.5 h-2.5" />
+                        次標準層
+                      </span>
+                    )}
                     {floor.is_duplicate_standard && (
                       <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
                         <AlertTriangle className="w-2.5 h-2.5" />
@@ -201,7 +272,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5 flex-1 sm:flex-initial justify-end">
+                <div className="flex items-center gap-1.5 flex-1 sm:flex-initial justify-end flex-wrap">
                   <button
                     type="button"
                     onClick={() => onSetAsStandardFloor(floor.id)}
@@ -210,6 +281,22 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                     <Star className="w-3 h-3 fill-amber-400/80 shrink-0" />
                     ⭐ 設為標準層
                   </button>
+
+                  {onToggleSubStandard && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleSubStandard(floor.id)}
+                      aria-pressed={Boolean(floor.is_sub_standard)}
+                      className={`inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border whitespace-nowrap transition ${
+                        floor.is_sub_standard
+                          ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200 shadow'
+                          : 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      <Layers className="w-3 h-3 shrink-0" />
+                      次標準層
+                    </button>
+                  )}
 
                   <button
                     type="button"

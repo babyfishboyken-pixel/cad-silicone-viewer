@@ -54,6 +54,7 @@ import {
   getDefaultHiddenLayerNames,
   getInitialHiddenLayerNames,
   getWallOnlyHiddenLayerNames,
+  pruneOrphanSpaceLabels,
 } from '../utils/cadLayerGeometry';
 import {
   computeFloorBathStats,
@@ -120,7 +121,14 @@ import {
 const MIN_ZOOM = 0.7;
 const MAX_ZOOM = 12;
 
-type ToolMode = 'browse' | 'rect' | 'polygon' | 'add_marker' | 'delete_marker';
+type ToolMode =
+  | 'browse'
+  | 'rect'
+  | 'polygon'
+  | 'add_marker'
+  | 'delete_marker'
+  | 'add_space'
+  | 'delete_space';
 type SpaceCategoryKey = 'bath' | 'kitchen' | 'living' | 'bedroom' | 'balcony' | 'public';
 
 interface SpaceVisibilityState {
@@ -196,6 +204,7 @@ interface FloorPlanTabProps {
   apiSecret?: string;
   triggerCategoryAuditNonce?: number;
   hotspotConfig?: FloorPlanHotspotConfig;
+  standardFloorRef?: FloorPlanData;
 }
 
 export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
@@ -226,6 +235,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   apiSecret,
   triggerCategoryAuditNonce,
   hotspotConfig,
+  standardFloorRef,
 }) => {
   const isHotspotMode = Boolean(hotspotConfig);
   const [toolMode, setToolMode] = useState<ToolMode>('browse');
@@ -241,6 +251,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [layoffUndoStack, setLayoffUndoStack] = useState<string[][]>([]);
   const [pruneModalOpen, setPruneModalOpen] = useState(false);
   const [pendingDeleteMarker, setPendingDeleteMarker] = useState<FloorMarker | null>(null);
+  const [addSpaceDraft, setAddSpaceDraft] = useState<{ point: Point2D; name: string } | null>(null);
+  const [pendingDeleteSpace, setPendingDeleteSpace] = useState<{
+    index: number;
+    name: string;
+  } | null>(null);
 
   // AI Audit state (shared drawer for current & future audit check types)
   const [auditScopeUnit, setAuditScopeUnit] = useState<'ALL' | string>('ALL');
@@ -1275,7 +1290,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           multiTouchGuard: false,
         };
       }
-    } else if (toolMode === 'add_marker' || toolMode === 'polygon') {
+    } else if (
+      toolMode === 'add_marker' ||
+      toolMode === 'polygon' ||
+      toolMode === 'add_space'
+    ) {
       // NEVER place a polygon vertex or add-marker on pointerdown!
       // Record single-pointer tap candidate and validate strictly on pointerup.
       if (!tapGuardRef.current.multiTouchGuard) {
@@ -1359,7 +1378,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     }
 
     if (
-      (toolMode === 'polygon' || toolMode === 'add_marker') &&
+      (toolMode === 'polygon' || toolMode === 'add_marker' || toolMode === 'add_space') &&
       tapGuardRef.current.activePointerId === e.pointerId
     ) {
       const moveDist = Math.hypot(
@@ -1435,7 +1454,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       }
       setRectDraft(null);
     } else if (
-      (toolMode === 'polygon' || toolMode === 'add_marker') &&
+      (toolMode === 'polygon' || toolMode === 'add_marker' || toolMode === 'add_space') &&
       pointersRef.current.size === 0
     ) {
       const tg = tapGuardRef.current;
@@ -1457,6 +1476,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         const wPt = clientToWorld(e.clientX, e.clientY);
         if (toolMode === 'polygon') {
           setPolyPoints((prev) => [...prev, wPt]);
+        } else if (toolMode === 'add_space') {
+          setAddSpaceDraft({ point: wPt, name: '客廳' });
         } else if (toolMode === 'add_marker') {
           const detected = detectUnitAtPoint(wPt);
           const defaultCode =
@@ -1920,6 +1941,98 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       setHighlightedCode(null);
     }
     onNotify?.('info', '已移除圖面標點（細項資料保留）');
+  };
+
+  const handlePruneOrphanSpaces = () => {
+    const { kept, removedCount } = pruneOrphanSpaceLabels(floor);
+    if (removedCount === 0) {
+      onNotify?.('info', '目前沒有偵測到孤立或空白區的錯誤空間標籤');
+      return;
+    }
+    commitFloorChange((prev) => ({
+      ...prev,
+      spaces: kept,
+    }));
+    onNotify?.('success', `✓ 已清理 ${removedCount} 個孤立空間標籤`);
+  };
+
+  const handleAlignWithStandardFloor = () => {
+    if (!standardFloorRef || floor.is_standard || !floor.is_sub_standard) return;
+    const stdMarkers = (standardFloorRef.markers || []).filter((sm) => !sm.ignored);
+    if (stdMarkers.length === 0) {
+      onNotify?.('info', '標準層目前沒有可用於對齊的門窗標點');
+      return;
+    }
+
+    const tol = Math.max(Math.max(vbWidth, vbHeight) * 0.04, 320);
+    // Estimate median offset between same-code markers across the two floors (if origins differ)
+    const dxs: number[] = [];
+    const dys: number[] = [];
+    for (const m of floor.markers) {
+      if (m.ignored) continue;
+      const norm = normalizeCode(m.code);
+      let best: FloorMarker | null = null;
+      let bestD = Infinity;
+      for (const sm of stdMarkers) {
+        if (normalizeCode(sm.code) !== norm) continue;
+        const d = Math.hypot(sm.x - m.x, sm.y - m.y);
+        if (d < bestD) {
+          bestD = d;
+          best = sm;
+        }
+      }
+      if (best && bestD <= tol * 3) {
+        dxs.push(best.x - m.x);
+        dys.push(best.y - m.y);
+      }
+    }
+    dxs.sort((a, b) => a - b);
+    dys.sort((a, b) => a - b);
+    const dx = dxs.length > 0 ? dxs[Math.floor(dxs.length / 2)] : 0;
+    const dy = dys.length > 0 ? dys[Math.floor(dys.length / 2)] : 0;
+
+    let alignedCount = 0;
+    let unalignedCount = 0;
+
+    commitFloorChange((prev) => ({
+      ...prev,
+      markers: prev.markers.map((m) => {
+        if (m.ignored) return m;
+        const norm = normalizeCode(m.code);
+        let matched: FloorMarker | null = null;
+        let bestDist = Infinity;
+        for (const sm of stdMarkers) {
+          if (normalizeCode(sm.code) !== norm) continue;
+          const d = Math.hypot(sm.x - (m.x + dx), sm.y - (m.y + dy));
+          if (d <= tol && d < bestDist) {
+            bestDist = d;
+            matched = sm;
+          }
+        }
+        if (matched) {
+          alignedCount += 1;
+          return {
+            ...m,
+            unit: matched.unit,
+            override_unit: matched.override_unit,
+            override_category: matched.override_category,
+            override_interior_caulk: matched.override_interior_caulk,
+            override_quote_allocations: matched.override_quote_allocations,
+            aligned_to_standard: true,
+          };
+        }
+        unalignedCount += 1;
+        return {
+          ...m,
+          aligned_to_standard: false,
+        };
+      }),
+    }));
+
+    onNotify?.(
+      'success',
+      `✓ 已與標準層對齊：${alignedCount} 處相同位置與編號已套用並反灰，${unalignedCount} 處差異標點維持亮色`
+    );
   };
 
   const updateBath = (bathId: string, patch: Partial<BathroomMarker>) => {
@@ -2917,6 +3030,17 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
         {/* Right: AI Audit Controls + Segmented [ 🔢 編號模式 | 🏷️ 分類模式 ] Toggle + Optional Close/Exit */}
         <div className="flex items-center gap-1.5 ml-auto shrink-0 flex-wrap justify-end">
+          {!floor.is_standard && floor.is_sub_standard && standardFloorRef && (
+            <button
+              type="button"
+              onClick={handleAlignWithStandardFloor}
+              className="px-2.5 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/60 text-cyan-200 text-[11px] font-extrabold inline-flex items-center gap-1 transition whitespace-nowrap"
+              title="比對標準層同位置且同編號門窗，套用標準層設定並反灰已對齊標點"
+            >
+              <Layers className="w-3.5 h-3.5 text-cyan-300" />
+              與標準層對齊
+            </button>
+          )}
           <div className="inline-flex items-center rounded-xl bg-slate-950 border border-cyan-500/35 p-0.5 gap-0.5">
             <select
               aria-label="AI 健檢範圍"
@@ -3316,7 +3440,16 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       data-cad-x={sp.x}
                       data-cad-y={sp.y}
                       transform={`translate(${exactX}, ${exactY})`}
-                      className="pointer-events-none select-none"
+                      onClick={(e) => {
+                        if (toolMode !== 'delete_space') return;
+                        e.stopPropagation();
+                        setPendingDeleteSpace({ index: idx, name: sp.name });
+                      }}
+                      className={
+                        toolMode === 'delete_space'
+                          ? 'cursor-pointer pointer-events-auto select-none'
+                          : 'pointer-events-none select-none'
+                      }
                     >
                       <rect
                         x={-pillW / 2}
@@ -3324,10 +3457,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         width={pillW}
                         height={pillH}
                         rx={4.2 * labelScale}
-                        fill="#1e3a8a"
-                        fillOpacity={0.58}
-                        stroke="#93c5fd"
-                        strokeOpacity={0.55}
+                        fill={toolMode === 'delete_space' ? '#881337' : '#1e3a8a'}
+                        fillOpacity={toolMode === 'delete_space' ? 0.8 : 0.58}
+                        stroke={toolMode === 'delete_space' ? '#fda4af' : '#93c5fd'}
+                        strokeOpacity={toolMode === 'delete_space' ? 0.9 : 0.55}
                         strokeWidth={0.95 * labelScale}
                       />
                       <text
@@ -3712,26 +3845,32 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       }
                     : {};
 
+                const isSubAlignedDimmed =
+                  !isHotspotMode && Boolean(floor.is_sub_standard) && Boolean(m.aligned_to_standard);
                 const circleFill = isHotspotMode
                   ? isHotspotMounted
                     ? '#10b981'
                     : '#1e293b'
-                  : m.ignored
-                    ? '#334155'
-                    : isCatMode
-                      ? catPalette.fill
-                      : '#0f172a';
+                  : isSubAlignedDimmed
+                    ? '#1e293b'
+                    : m.ignored
+                      ? '#334155'
+                      : isCatMode
+                        ? catPalette.fill
+                        : '#0f172a';
                 const circleStroke = isHotspotMode
                   ? isHotspotMounted
                     ? '#a7f3d0'
                     : '#64748b'
-                  : isSelected
-                    ? '#ffffff'
-                    : isDraftGlow
-                      ? '#fde047'
-                      : isCatMode
-                        ? catPalette.stroke
-                        : unitCol;
+                  : isSubAlignedDimmed
+                    ? '#64748b'
+                    : isSelected
+                      ? '#ffffff'
+                      : isDraftGlow
+                        ? '#fde047'
+                        : isCatMode
+                          ? catPalette.stroke
+                          : unitCol;
                 const labelText = isHotspotMode ? m.code : isCatMode ? shortCatLabel : m.code;
                 const labelFontSize = isHotspotMode
                   ? 8.2 * labelScale
@@ -3744,9 +3883,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     : isHotspotMounted
                       ? 1
                       : 0.58
-                  : m.ignored
-                    ? 0.38
-                    : 1;
+                  : isSubAlignedDimmed
+                    ? 0.45
+                    : m.ignored
+                      ? 0.38
+                      : 1;
 
                 return (
                   <g
@@ -4114,6 +4255,17 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         );
                       })}
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLeftPopover('none');
+                        handlePruneOrphanSpaces();
+                      }}
+                      className="w-full py-1.5 px-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/45 text-amber-200 text-[11px] font-bold flex items-center justify-center gap-1 transition"
+                    >
+                      🧹 清理孤立空間標籤
+                    </button>
                   </div>
                 )}
               </div>
@@ -4883,6 +5035,54 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">手動刪點</span>
                 </button>
 
+                {/* 4c. 🏷️ 新增空間標籤 */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode((prev) => (prev === 'add_space' ? 'browse' : 'add_space'));
+                    setStampCategory(null);
+                    setLayoffMode(false);
+                    setRectDraft(null);
+                    setPolyPoints([]);
+                    setHighlightBaths(false);
+                  }}
+                  aria-pressed={toolMode === 'add_space'}
+                  aria-label="新增空間標籤"
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition select-none ${
+                    toolMode === 'add_space'
+                      ? 'bg-indigo-500 text-white border-indigo-200 shadow'
+                      : 'bg-slate-900/70 border-transparent text-indigo-300 hover:text-white hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Tag className="w-4 h-4" />
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">新增空間</span>
+                </button>
+
+                {/* 4d. 🗑️ 刪除空間標籤 */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode((prev) => (prev === 'delete_space' ? 'browse' : 'delete_space'));
+                    setStampCategory(null);
+                    setLayoffMode(false);
+                    setRectDraft(null);
+                    setPolyPoints([]);
+                    setHighlightBaths(false);
+                  }}
+                  aria-pressed={toolMode === 'delete_space'}
+                  aria-label="刪除空間標籤"
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition select-none ${
+                    toolMode === 'delete_space'
+                      ? 'bg-rose-500 text-white border-rose-200 shadow'
+                      : 'bg-slate-900/70 border-transparent text-rose-300 hover:text-white hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">刪除空間</span>
+                </button>
+
                 <div className="w-8 h-px bg-slate-700/80 my-0.5" />
 
                 {/* 5. ⛶ 全螢幕 */}
@@ -5084,7 +5284,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       ? '⊕ 手動補點：單擊圖面門窗位置即可補標'
                       : toolMode === 'delete_marker'
                         ? '🗑️ 手動刪點：點擊圖面標點即可移除（保留細項資料）'
-                        : toolMode === 'browse'
+                        : toolMode === 'add_space'
+                          ? '🏷️ 新增空間：單擊圖面位置放置空間標籤'
+                          : toolMode === 'delete_space'
+                            ? '🗑️ 刪除空間：點擊圖面空間標籤即可移除'
+                            : toolMode === 'browse'
                         ? displayMode === 'category'
                           ? '🏷️ 分類模式 · 點右側分類表進入蓋章 · 長按標點編輯'
                           : '🖐️ 單指平移 · 雙指縮放 · 長按標點(或雙擊)編輯'
@@ -6557,6 +6761,117 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           confirmDeleteMarkerOnMap(target);
         }}
       />
+
+      <ConfirmDeleteModal
+        open={Boolean(pendingDeleteSpace)}
+        title={`移除空間標籤「${pendingDeleteSpace?.name || ''}」？`}
+        description={
+          pendingDeleteSpace ? (
+            <>
+              確定要移除「<strong className="text-white">{floor.name}</strong>」上的空間標籤「
+              <strong className="text-rose-300">{pendingDeleteSpace.name}</strong>」？
+            </>
+          ) : null
+        }
+        impactNote="移除後可透過頂部「復原」還原。"
+        confirmText="確認移除標籤"
+        onCancel={() => setPendingDeleteSpace(null)}
+        onConfirm={() => {
+          if (!pendingDeleteSpace) return;
+          const idx = pendingDeleteSpace.index;
+          setPendingDeleteSpace(null);
+          commitFloorChange((prev) => ({
+            ...prev,
+            spaces: (prev.spaces || []).filter((_, i) => i !== idx),
+          }));
+          onNotify?.('info', '已移除空間標籤');
+        }}
+      />
+
+      {addSpaceDraft && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+          onClick={() => setAddSpaceDraft(null)}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = addSpaceDraft.name.trim();
+              if (!clean) return;
+              const pt = addSpaceDraft.point;
+              setAddSpaceDraft(null);
+              commitFloorChange((prev) => ({
+                ...prev,
+                spaces: [...(prev.spaces || []), { name: clean, x: pt.x, y: pt.y }],
+              }));
+              onNotify?.('success', `✓ 已新增空間標籤「${clean}」`);
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl bg-slate-900 border border-indigo-500/50 shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                <Tag className="w-4 h-4 text-indigo-400" />
+                新增空間標籤
+              </h3>
+              <button
+                type="button"
+                onClick={() => setAddSpaceDraft(null)}
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {['客廳', '臥室', '廚房', '浴廁', '陽台', '公設'].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() =>
+                    setAddSpaceDraft((prev) => (prev ? { ...prev, name: preset } : prev))
+                  }
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-bold ${
+                    addSpaceDraft.name === preset
+                      ? 'bg-indigo-500 text-white border-indigo-300'
+                      : 'bg-slate-950 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            <input
+              type="text"
+              autoFocus
+              required
+              value={addSpaceDraft.name}
+              onChange={(e) =>
+                setAddSpaceDraft((prev) =>
+                  prev ? { ...prev, name: e.target.value } : prev
+                )
+              }
+              placeholder="輸入空間名稱"
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2 text-sm text-white focus:border-indigo-400 focus:outline-none"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAddSpaceDraft(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={!addSpaceDraft.name.trim()}
+                className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 text-white font-extrabold text-xs"
+              >
+                確認新增
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Shared AI Audit Drawer */}
       <AiAuditDrawer

@@ -1763,6 +1763,41 @@ export function App() {
     showToast('success', `⭐ 已將「${targetFloor.name}」設為標準層`);
   };
 
+  const handleRenameFloor = (floorId: string, nextName: string) => {
+    const clean = nextName.trim();
+    if (!clean) return;
+    mutateWorkspace((prev) => {
+      if (prev.standard_floor.id === floorId) {
+        return { ...prev, standard_floor: { ...prev.standard_floor, name: clean } };
+      }
+      return {
+        ...prev,
+        non_standard_floors: prev.non_standard_floors.map((fl) =>
+          fl.id === floorId ? { ...fl, name: clean } : fl
+        ),
+      };
+    });
+    showToast('success', `✓ 已將樓層重新命名為「${clean}」`);
+  };
+
+  const handleToggleSubStandardFloor = (floorId: string) => {
+    const target = workspace.non_standard_floors.find((fl) => fl.id === floorId);
+    if (!target) return;
+    const nextVal = !target.is_sub_standard;
+    mutateWorkspace((prev) => ({
+      ...prev,
+      non_standard_floors: prev.non_standard_floors.map((fl) =>
+        fl.id === floorId ? { ...fl, is_sub_standard: nextVal } : fl
+      ),
+    }));
+    showToast(
+      'info',
+      nextVal
+        ? `已將「${target.name}」標記為次標準層（可進入 2D 圖與標準層對齊）`
+        : `已取消「${target.name}」的次標準層標記`
+    );
+  };
+
   const handleUpdateUnitsList = (nextUnits: string[]) => {
     mutateWorkspace((prev) => {
       const nextSet = new Set(nextUnits);
@@ -2621,6 +2656,8 @@ export function App() {
             }}
             onSetAsStandardFloor={handleSetAsStandardFloor}
             onDeleteFloor={handleDeleteNonStandardFloor}
+            onRenameFloor={handleRenameFloor}
+            onToggleSubStandard={handleToggleSubStandardFloor}
           />
         )}
 
@@ -2707,6 +2744,7 @@ export function App() {
           <div className="max-w-6xl mx-auto">
             <FloorPlanTab
               floor={inspectedFloor}
+              standardFloorRef={workspace.standard_floor}
               allFloors={[workspace.standard_floor, ...workspace.non_standard_floors]}
               unitsList={workspace.units_list}
               deletedUnits={workspace.deletedUnits || []}

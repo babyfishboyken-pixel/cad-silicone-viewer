@@ -98,14 +98,31 @@ function sameSize(a: ScheduleEntry, b: ScheduleEntry): boolean {
   );
 }
 
-function uniqueFloorName(base: string, taken: Set<string>, suffix: string, appendIndex: number): string {
-  const name = base.trim() || `追加平面圖 ${appendIndex}`;
-  if (!taken.has(name)) return name;
-  const tag = suffix ? `（${suffix}）` : `(追加${appendIndex})`;
-  let candidate = `${name}${tag}`;
+function uniqueFloorName(
+  base: string,
+  taken: Set<string>,
+  suffix: string,
+  appendIndex: number
+): string {
+  const cleanedBase = base
+    .trim()
+    .replace(/\.(dwg|dxf)$/i, '')
+    .trim();
+  if (cleanedBase && !taken.has(cleanedBase)) return cleanedBase;
+  const cleanedSuffix = suffix
+    .trim()
+    .replace(/\.(dwg|dxf)$/i, '')
+    .trim();
+  if (cleanedSuffix && !taken.has(cleanedSuffix)) {
+    return cleanedSuffix;
+  }
+  const baseLabel = cleanedBase || `未命名樓層 #${appendIndex}`;
+  if (!taken.has(baseLabel)) return baseLabel;
+  const tag = cleanedSuffix ? `（${cleanedSuffix}）` : `（#${appendIndex}）`;
+  let candidate = `${baseLabel}${tag}`;
   let n = 2;
   while (taken.has(candidate)) {
-    candidate = `${name}${tag}-${n}`;
+    candidate = `${baseLabel}${tag}-${n}`;
     n += 1;
   }
   return candidate;
