@@ -33,6 +33,21 @@ export function normalizeBaseUrl(raw?: string): string {
   return (raw || '').trim().replace(/\/+$/, '');
 }
 
+function formatEngineNetworkError(
+  actionLabel: string,
+  targetUrl: string,
+  err: unknown,
+  timeoutSec?: number
+): Error {
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return new Error(
+      `${actionLabel}逾時（超過 ${timeoutSec ?? 30} 秒）｜目標網址：${targetUrl}`
+    );
+  }
+  const reason = err instanceof Error && err.message ? err.message : String(err || '未知網路錯誤');
+  return new Error(`${actionLabel}連線失敗（${reason}）｜目標網址：${targetUrl}`);
+}
+
 /**
  * Strict mobile / tablet / foldable device detection.
  * On mobile/tablet, 127.0.0.1 is NEVER probed — only an optional HTTPS remote tunnel URL.
@@ -87,6 +102,8 @@ async function checkHealthOnce(
   try {
     const res = await fetch(`${cleanUrl}/api/health`, {
       method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
       signal: controller.signal,
     });
     if (!res.ok) return null;
@@ -144,7 +161,11 @@ export async function probeEngineOnce(
   }
 
   if (cleanRemote) {
-    const remoteHealth = await checkHealthOnce(cleanRemote, 2000);
+    let remoteHealth = await checkHealthOnce(cleanRemote, 5000);
+    if (!remoteHealth) {
+      await new Promise((r) => window.setTimeout(r, 600));
+      remoteHealth = await checkHealthOnce(cleanRemote, 5000);
+    }
     if (remoteHealth && remoteHealth.oda_ready) {
       return {
         state: 'online',
@@ -390,21 +411,19 @@ export async function runCategoryAuditViaEngine(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 90000);
 
+  const targetUrl = `${baseUrl}/api/audit/category-check`;
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}/api/audit/category-check`, {
+    res = await fetch(targetUrl, {
       method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
       headers,
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('AI 健檢連線逾時（超過 90 秒），請確認電腦端網路與 Gemini 服務狀態後再試。');
-    }
-    throw new Error(
-      '無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。'
-    );
+    throw formatEngineNetworkError('AI 健檢', targetUrl, err, 90);
   } finally {
     window.clearTimeout(timer);
   }
@@ -435,7 +454,8 @@ export async function runCategoryAuditViaEngine(
 
 async function handleEngineJsonResponse<T>(
   res: Response,
-  fallbackErrPrefix: string
+  fallbackErrPrefix: string,
+  targetUrl?: string
 ): Promise<T> {
   if (res.status === 401) {
     throw new Error('API Secret 驗證失敗，請確認網頁「⚙️ 設定」與電腦端金鑰是否一致。');
@@ -448,12 +468,13 @@ async function handleEngineJsonResponse<T>(
     // ignore non-json
   }
   if (!res.ok) {
-    const detail =
-      (json && (json.detail || json.error || json.message)) ||
-      (res.status === 404
-        ? '電腦端引擎尚未包含門窗表 PDF / 尺寸核對端點，請更新並重啟後端引擎。'
-        : `${fallbackErrPrefix} (HTTP ${res.status})`);
-    throw new Error(String(detail));
+    const rawDetail = json && (json.detail || json.error || json.message);
+    const detail = rawDetail
+      ? `${String(rawDetail)} (HTTP ${res.status})`
+      : res.status === 404
+        ? `電腦端引擎尚未包含門窗表 PDF / 尺寸核對端點 (HTTP 404)${targetUrl ? `｜${targetUrl}` : ''}`
+        : `${fallbackErrPrefix} (HTTP ${res.status})${targetUrl ? `｜${targetUrl}` : ''}`;
+    throw new Error(detail);
   }
   return json as unknown as T;
 }
@@ -496,18 +517,21 @@ export async function uploadDoorWindowPdfViaEngine(
   const headers: Record<string, string> = {};
   if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
 
+  const targetUrl = `${baseUrl}/api/assets/door-window-pdf`;
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}/api/assets/door-window-pdf`, {
+    res = await fetch(targetUrl, {
       method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
       headers,
       body: fd,
     });
-  } catch {
-    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+  } catch (err) {
+    throw formatEngineNetworkError('門窗表 PDF 上傳', targetUrl, err);
   }
 
-  return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '門窗表 PDF 上傳失敗');
+  return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '門窗表 PDF 上傳失敗', targetUrl);
 }
 
 /**
@@ -529,17 +553,25 @@ export async function getDoorWindowPdfStatusViaEngine(
   const headers: Record<string, string> = {};
   if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
 
+  const targetUrl = `${baseUrl}/api/assets/door-window-pdf/status?project_name=${encodeURIComponent(projectName.trim())}`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15000);
   let res: Response;
   try {
-    res = await fetch(
-      `${baseUrl}/api/assets/door-window-pdf/status?project_name=${encodeURIComponent(projectName.trim())}`,
-      { method: 'GET', headers }
-    );
-  } catch {
-    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+    res = await fetch(targetUrl, {
+      method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError('查詢門窗表 PDF 狀態', targetUrl, err, 15);
+  } finally {
+    window.clearTimeout(timer);
   }
 
-  return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '查詢門窗表 PDF 狀態失敗');
+  return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '查詢門窗表 PDF 狀態失敗', targetUrl);
 }
 
 /**
@@ -559,19 +591,22 @@ export async function deleteDoorWindowPdfViaEngine(
   const headers: Record<string, string> = {};
   if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
 
+  const targetUrl = `${baseUrl}/api/assets/door-window-pdf?project_name=${encodeURIComponent(
+    projectName.trim()
+  )}&keep_cache=${keepCache ? 'true' : 'false'}`;
   let res: Response;
   try {
-    res = await fetch(
-      `${baseUrl}/api/assets/door-window-pdf?project_name=${encodeURIComponent(
-        projectName.trim()
-      )}&keep_cache=${keepCache ? 'true' : 'false'}`,
-      { method: 'DELETE', headers }
-    );
-  } catch {
-    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+    res = await fetch(targetUrl, {
+      method: 'DELETE',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError('清除門窗表 PDF', targetUrl, err);
   }
 
-  return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '清除門窗表 PDF 失敗');
+  return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '清除門窗表 PDF 失敗', targetUrl);
 }
 
 /**
@@ -597,24 +632,24 @@ export async function runDimensionAuditViaEngine(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 180000);
 
+  const targetUrl = `${baseUrl}/api/audit/dimension-check`;
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}/api/audit/dimension-check`, {
+    res = await fetch(targetUrl, {
       method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
       headers,
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('門窗尺寸核對逾時（超過 180 秒），建議縮減頁碼後再試。');
-    }
-    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+    throw formatEngineNetworkError('門窗尺寸核對', targetUrl, err, 180);
   } finally {
     window.clearTimeout(timer);
   }
 
-  return handleEngineJsonResponse<DimensionCheckResponse>(res, '門窗尺寸核對失敗');
+  return handleEngineJsonResponse<DimensionCheckResponse>(res, '門窗尺寸核對失敗', targetUrl);
 }
 
 /**
@@ -638,18 +673,26 @@ export async function startDimensionAuditViaEngine(
   };
   if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
 
+  const targetUrl = `${baseUrl}/api/audit/dimension-check/start`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 45000);
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}/api/audit/dimension-check/start`, {
+    res = await fetch(targetUrl, {
       method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
       headers,
       body: JSON.stringify(payload),
+      signal: controller.signal,
     });
-  } catch {
-    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或未啟動服務），請確認電腦狀態後再試。');
+  } catch (err) {
+    throw formatEngineNetworkError('啟動門窗尺寸核對', targetUrl, err, 45);
+  } finally {
+    window.clearTimeout(timer);
   }
 
-  return handleEngineJsonResponse<DimensionAuditJobStatus>(res, '啟動門窗尺寸核對失敗');
+  return handleEngineJsonResponse<DimensionAuditJobStatus>(res, '啟動門窗尺寸核對失敗', targetUrl);
 }
 
 /**
@@ -668,15 +711,23 @@ export async function getDimensionAuditJobStatusViaEngine(
   const headers: Record<string, string> = {};
   if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
 
+  const targetUrl = `${baseUrl}/api/audit/dimension-check/jobs/${encodeURIComponent(jobId)}`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 20000);
   let res: Response;
   try {
-    res = await fetch(
-      `${baseUrl}/api/audit/dimension-check/jobs/${encodeURIComponent(jobId)}`,
-      { method: 'GET', headers }
-    );
-  } catch {
-    throw new Error('無法連線至電腦轉檔引擎（可能尚未開機或網路中斷），請稍後再試。');
+    res = await fetch(targetUrl, {
+      method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError('查詢門窗尺寸核對進度', targetUrl, err, 20);
+  } finally {
+    window.clearTimeout(timer);
   }
 
-  return handleEngineJsonResponse<DimensionAuditJobStatus>(res, '查詢門窗尺寸核對進度失敗');
+  return handleEngineJsonResponse<DimensionAuditJobStatus>(res, '查詢門窗尺寸核對進度失敗', targetUrl);
 }

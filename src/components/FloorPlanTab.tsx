@@ -74,6 +74,7 @@ import {
   type PrimaryMarkerNode,
 } from '../utils/labelLayout';
 import {
+  clearMarkerLocalOverrides,
   countCodeOccurrencesAcrossFloors,
   findScheduleEntry,
   hasMarkerLocalOverride,
@@ -217,7 +218,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [toolMode, setToolMode] = useState<ToolMode>('browse');
   const [displayMode, setDisplayMode] = useState<'code' | 'category'>('code');
   const [stampCategory, setStampCategory] = useState<DoorCategory | null>(null);
-  const [stampScope, setStampScope] = useState<'single' | 'code'>('single');
+  const [stampScope, setStampScope] = useState<'single' | 'code'>('code');
   const [targetUnit, setTargetUnit] = useState<string>(unitsList[0] || 'A1');
   const [fullscreen, setFullscreen] = useState(false);
   const [showZones, setShowZones] = useState(true);
@@ -2521,7 +2522,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         ),
       }));
       setStampUndoStack((prev) => [...prev.slice(-19), { kind: 'single' }]);
-      onNotify?.('success', `✓ ${displayCode} 已改為【${shortLbl}】`);
+      onNotify?.(
+        'success',
+        `📍 僅此位置 ${displayCode} 改為【${shortLbl}】（局部設定，全案仍為【${dictEntry?.category || '原分類'}】）`
+      );
     }
   };
 
@@ -4845,7 +4849,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           : 'text-slate-400 hover:text-white'
                       }`}
                     >
-                      📍 單點蓋章
+                      📍 僅修改此位置
                     </button>
                     <button
                       type="button"
@@ -4857,7 +4861,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           : 'text-slate-400 hover:text-white'
                       }`}
                     >
-                      🌐 同編號全案
+                      🌐 套用全案
                     </button>
                   </div>
 
@@ -5655,20 +5659,31 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
             {hasSingleOverride && (
               <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-500/10 border border-amber-500/35 px-2.5 py-1 text-[10.5px] text-amber-200">
-                <span>
-                  {markerEditScope === 'code'
-                    ? '此處原為局部設定（修改分類/品項將統一覆蓋全案）'
-                    : '此處原為局部設定（僅影響本標點）'}
-                </span>
+                <div className="min-w-0">
+                  <div>
+                    {markerEditScope === 'code'
+                      ? '此處原為局部設定（修改分類/品項將統一覆蓋全案）'
+                      : '此處原為局部設定（僅影響本標點）'}
+                  </div>
+                  <div className="text-[9.5px] text-amber-300/80 truncate">
+                    局部：{spec.category} ｜ 全案：{dictEntry?.category || '未分類'}
+                  </div>
+                </div>
                 <button
                   type="button"
                   onClick={() => {
-                    updateMarker(selectedMarker.id, {
-                      override_category: undefined,
-                      override_quote_allocations: undefined,
-                      override_interior_caulk: undefined,
-                      raw_category: undefined,
-                    });
+                    commitFloorChange((prev) => ({
+                      ...prev,
+                      markers: prev.markers.map((m) =>
+                        m.id === selectedMarker.id
+                          ? clearMarkerLocalOverrides(m, {
+                              category: true,
+                              allocations: true,
+                              interiorCaulk: true,
+                            })
+                          : m
+                      ),
+                    }));
                     setMarkerEditScope('code');
                     onNotify?.('info', `✓ 已將此處 ${displayCode} 恢復跟隨全案設定`);
                   }}

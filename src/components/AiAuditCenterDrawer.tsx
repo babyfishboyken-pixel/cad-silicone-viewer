@@ -68,6 +68,9 @@ interface AiAuditCenterDrawerProps {
   onNotify?: (type: 'success' | 'error' | 'info', text: string) => void;
   backendVersion?: string;
   geminiModel?: string;
+  result?: DimensionCheckResponse | null;
+  onResultChange?: (res: DimensionCheckResponse | null) => void;
+  onEngineReachable?: () => void;
 }
 
 export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
@@ -84,6 +87,9 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
   onNotify,
   backendVersion,
   geminiModel,
+  result: controlledResult,
+  onResultChange,
+  onEngineReachable,
 }) => {
   const [pdfStatus, setPdfStatus] = useState<DoorWindowPdfStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
@@ -98,7 +104,15 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
     stage: string;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<DimensionCheckResponse | null>(null);
+  const [localResult, setLocalResult] = useState<DimensionCheckResponse | null>(null);
+  const result = controlledResult !== undefined ? controlledResult : localResult;
+  const setResult = useCallback(
+    (next: DimensionCheckResponse | null) => {
+      setLocalResult(next);
+      onResultChange?.(next);
+    },
+    [onResultChange]
+  );
   const [issues, setIssues] = useState<DimensionAuditIssue[]>([]);
   const [ignoredCodes, setIgnoredCodes] = useState<Set<string>>(() =>
     loadIgnoredCodes(projectName)
@@ -125,10 +139,22 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
     setChecking(false);
     setJobProgress(null);
     setIgnoredCodes(loadIgnoredCodes(projectName));
-    setResult(null);
+    setLocalResult(null);
     setIssues([]);
     setError(null);
   }, [projectName, stopPolling]);
+
+  useEffect(() => {
+    if (!result) return;
+    const currentIgnored = loadIgnoredCodes(projectName);
+    setIgnoredCodes(currentIgnored);
+    setIssues(
+      (result.issues || []).map((iss) => ({
+        ...iss,
+        status: currentIgnored.has(iss.normalized_code) ? 'ignored' : 'open',
+      }))
+    );
+  }, [result, projectName]);
 
   useEffect(() => {
     if (!open) {
@@ -142,7 +168,7 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
   }, [open, stopPolling]);
 
   const refreshStatus = useCallback(async () => {
-    if (!isEngineOnline || !engineBaseUrl || !projectName.trim()) {
+    if (!engineBaseUrl.trim() || !projectName.trim()) {
       setPdfStatus(null);
       return;
     }
@@ -154,12 +180,13 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
         projectName
       );
       setPdfStatus(st);
+      onEngineReachable?.();
     } catch {
       // handled cleanly when user runs check
     } finally {
       setStatusLoading(false);
     }
-  }, [isEngineOnline, engineBaseUrl, apiSecret, projectName]);
+  }, [engineBaseUrl, apiSecret, projectName, onEngineReachable]);
 
   useEffect(() => {
     if (open) {
@@ -217,8 +244,12 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
     stopPolling();
     setJobProgress(null);
 
-    if (!isEngineOnline || !engineBaseUrl) {
-      setError('家裡電腦轉檔引擎目前離線，請確認電腦開機並啟動服務後再試。');
+    if (!engineBaseUrl.trim()) {
+      setError(
+        isEngineOnline
+          ? '找不到電腦轉檔引擎網址，請於右上角「⚙️ 設定」確認連線設定。'
+          : '尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址，或確認本機引擎已啟動。'
+      );
       return;
     }
     const entries = Object.values(scheduleDict);
@@ -247,6 +278,7 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
       );
 
       if (startRes.status === 'completed' && startRes.result) {
+        onEngineReachable?.();
         applyAuditResult(startRes.result);
         setChecking(false);
         setJobProgress(null);
@@ -260,6 +292,7 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
         return;
       }
 
+      onEngineReachable?.();
       setJobProgress({
         jobId: startRes.job_id,
         done: startRes.progress_done,
@@ -269,6 +302,7 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
       });
 
       pollActiveRef.current = true;
+      let consecutivePollErrors = 0;
       const pollOnce = async () => {
         if (!pollActiveRef.current) return;
         try {
@@ -278,6 +312,7 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
             startRes.job_id
           );
           if (!pollActiveRef.current) return;
+          consecutivePollErrors = 0;
 
           setJobProgress({
             jobId: st.job_id,
@@ -306,6 +341,13 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
           }, 1500);
         } catch (pollErr) {
           if (!pollActiveRef.current) return;
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors <= 3) {
+            pollTimerRef.current = window.setTimeout(() => {
+              void pollOnce();
+            }, 2000);
+            return;
+          }
           stopPolling();
           setError(
             pollErr instanceof Error ? pollErr.message : '輪詢門窗尺寸核對進度失敗'

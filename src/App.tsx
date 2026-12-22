@@ -50,9 +50,11 @@ import {
   saveProjectToCloud,
 } from './services/gasApi';
 import {
+  detectMobileOrTablet,
   probeEngineOnce,
   type EngineConnectionInfo,
 } from './services/localEngineApi';
+import type { DimensionCheckResponse } from './types/audit';
 import type {
   BillingItemConfig,
   BlockDefinition,
@@ -214,7 +216,10 @@ export function App() {
   const [dwgImportOpen, setDwgImportOpen] = useState(false);
   const [projectAssetsOpen, setProjectAssetsOpen] = useState(false);
   const [auditCenterOpen, setAuditCenterOpen] = useState(false);
+  const [dimensionAuditResult, setDimensionAuditResult] =
+    useState<DimensionCheckResponse | null>(null);
   const [categoryAuditNonce, setCategoryAuditNonce] = useState(0);
+  const lastEngineProbeAtRef = useRef(0);
   const [pdfBasemapOpen, setPdfBasemapOpen] = useState(false);
   const [pdfBackup, setPdfBackup] = useState<{
     cadLayers?: CadLayer[];
@@ -373,10 +378,13 @@ export function App() {
     [showToast]
   );
 
-  // Single-shot zero-polling engine probe (runs ONLY on load, after saving settings, or manual tap)
+  // Engine probe (runs on load, settings save, manual tap, tab refocus, and lightweight offline retry)
   const runSingleEngineProbe = useCallback(
-    async (remoteEngineUrl?: string, showResultToast = false) => {
-      setEngineInfo((prev) => ({ ...prev, state: 'checking' }));
+    async (remoteEngineUrl?: string, showResultToast = false, silent = false) => {
+      lastEngineProbeAtRef.current = Date.now();
+      if (!silent) {
+        setEngineInfo((prev) => ({ ...prev, state: 'checking' }));
+      }
       const info = await probeEngineOnce(remoteEngineUrl);
       setEngineInfo(info);
       if (info.state === 'online') {
@@ -396,6 +404,42 @@ export function App() {
     },
     [showToast]
   );
+
+  useEffect(() => {
+    setDimensionAuditResult(null);
+  }, [workspace.project_name]);
+
+  // Auto re-probe when returning to foreground (visibilitychange / focus)
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const handleResumeProbe = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastEngineProbeAtRef.current < 2500) return;
+      void runSingleEngineProbe(gasConfig.engineUrl, false, true);
+    };
+    document.addEventListener('visibilitychange', handleResumeProbe);
+    window.addEventListener('focus', handleResumeProbe);
+    return () => {
+      document.removeEventListener('visibilitychange', handleResumeProbe);
+      window.removeEventListener('focus', handleResumeProbe);
+    };
+  }, [gasConfig.engineUrl, runSingleEngineProbe]);
+
+  // Lightweight retry polling while offline so mobile/desktop recovers green badge without manual refresh
+  useEffect(() => {
+    if (engineInfo.state !== 'offline') return;
+    const hasCandidate = !detectMobileOrTablet() || Boolean((gasConfig.engineUrl || '').trim());
+    if (!hasCandidate) return;
+
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      void runSingleEngineProbe(gasConfig.engineUrl, false, true);
+    }, 15000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [engineInfo.state, gasConfig.engineUrl, runSingleEngineProbe]);
 
   // Background or explicit cloud sync (supports SWR instant cache, version diffing, dirty guard & legacy full-array GAS)
   const syncWithCloud = useCallback(
@@ -2154,6 +2198,7 @@ export function App() {
             onToggleMarkerIgnored={handleToggleMarkerIgnored}
             onJumpToFloor2D={handleJumpToFloor2D}
             onOpenAuditCenter={() => setAuditCenterOpen(true)}
+            dimensionAuditResult={dimensionAuditResult}
           />
         )}
 
@@ -2298,6 +2343,13 @@ export function App() {
         onNotify={showToast}
         backendVersion={engineInfo.backendVersion}
         geminiModel={engineInfo.geminiModel}
+        result={dimensionAuditResult}
+        onResultChange={setDimensionAuditResult}
+        onEngineReachable={() => {
+          if (!isEngineOnline) {
+            void runSingleEngineProbe(gasConfig.engineUrl, false, true);
+          }
+        }}
       />
 
       {/* Vector PDF basemap replacement (standard floor, background only) */}
