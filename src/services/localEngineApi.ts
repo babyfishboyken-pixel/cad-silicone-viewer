@@ -33,19 +33,66 @@ export function normalizeBaseUrl(raw?: string): string {
   return (raw || '').trim().replace(/\/+$/, '');
 }
 
+export function maskUrlForDiagnostic(rawUrl: string): string {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return '(未設定網址)';
+  try {
+    const u = new URL(clean);
+    const sensitive = ['token', 'secret', 'key', 'auth', 'password'];
+    u.searchParams.forEach((_v, k) => {
+      if (sensitive.some((s) => k.toLowerCase().includes(s))) {
+        u.searchParams.set(k, '***');
+      }
+    });
+    return u.toString().replace(/\/$/, '');
+  } catch {
+    return clean.replace(/(token|secret|key|auth|password)=([^&\s]+)/gi, '$1=***');
+  }
+}
+
+export async function validateUploadFileReadable(file: File): Promise<void> {
+  if (!file || file.size <= 0) {
+    throw new Error(
+      `檔案「${file?.name || '未命名'}」大小為 0（可能尚未從雲端下載完成），請先下載至本機後再上傳。`
+    );
+  }
+  try {
+    const buf = await file.slice(0, Math.min(file.size, 64)).arrayBuffer();
+    if (!buf || buf.byteLength === 0) {
+      throw new Error('empty_slice');
+    }
+  } catch {
+    throw new Error(
+      `無法讀取檔案「${file.name}」（可能為 Android 雲端檔案尚未快取完成），請先下載至本機後再上傳。`
+    );
+  }
+}
+
 function formatEngineNetworkError(
   actionLabel: string,
   targetUrl: string,
   err: unknown,
-  timeoutSec?: number
+  timeoutSec?: number,
+  elapsedMs?: number
 ): Error {
+  const masked = maskUrlForDiagnostic(targetUrl);
+  const elapsedPart =
+    typeof elapsedMs === 'number' ? `，耗時 ${(elapsedMs / 1000).toFixed(1)}s` : '';
+  const limitPart = timeoutSec ? `限時 ${timeoutSec}s` : '';
+
   if (err instanceof DOMException && err.name === 'AbortError') {
     return new Error(
-      `${actionLabel}逾時（超過 ${timeoutSec ?? 30} 秒）｜目標網址：${targetUrl}`
+      `${actionLabel}逾時（${limitPart || '連線逾時'}${elapsedPart}，AbortError）｜網址：${masked}`
     );
   }
+  const errName = err instanceof Error && err.name ? err.name : 'NetworkError';
   const reason = err instanceof Error && err.message ? err.message : String(err || '未知網路錯誤');
-  return new Error(`${actionLabel}連線失敗（${reason}）｜目標網址：${targetUrl}`);
+  const timing = [limitPart, elapsedPart ? elapsedPart.replace(/^，/, '') : '']
+    .filter(Boolean)
+    .join('／');
+  return new Error(
+    `${actionLabel}失敗（${errName}：${reason}${timing ? `，${timing}` : ''}）｜網址：${masked}`
+  );
 }
 
 /**
@@ -100,7 +147,7 @@ async function checkHealthOnce(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${cleanUrl}/api/health`, {
+    const res = await fetch(`${cleanUrl}/api/health?_t=${Date.now()}`, {
       method: 'GET',
       mode: 'cors',
       cache: 'no-store',
@@ -133,6 +180,13 @@ async function checkHealthOnce(
   } finally {
     window.clearTimeout(timer);
   }
+}
+
+export async function wakeUpEngineProbe(
+  baseUrl: string,
+  timeoutMs = 4500
+): Promise<EngineHealthResponse | null> {
+  return checkHealthOnce(baseUrl, timeoutMs);
 }
 
 /**
@@ -202,7 +256,14 @@ export async function parseCadFilesForViewer(
 ): Promise<{ ok: true; payload: Record<string, unknown> }> {
   const baseUrl = normalizeBaseUrl(params.engineBaseUrl);
   if (!baseUrl) {
-    throw new Error('目前沒有連線中的電腦轉檔引擎');
+    throw new Error('尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址。');
+  }
+
+  if (params.scheduleFile) {
+    await validateUploadFileReadable(params.scheduleFile);
+  }
+  for (const pf of params.planFiles) {
+    await validateUploadFileReadable(pf);
   }
 
   const fd = new FormData();
@@ -222,14 +283,38 @@ export async function parseCadFilesForViewer(
     headers['X-API-Secret'] = params.apiSecret.trim();
   }
 
-  const res = await fetch(`${baseUrl}/api/parse-for-viewer`, {
-    method: 'POST',
-    headers,
-    body: fd,
-  });
+  const targetUrl = `${baseUrl}/api/parse-for-viewer`;
+  const timeoutMs = 120000;
+  const startedAt = performance.now();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      body: fd,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError(
+      'DWG 上傳解析',
+      targetUrl,
+      err,
+      timeoutMs / 1000,
+      performance.now() - startedAt
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
 
   if (res.status === 401) {
-    throw new Error('API Secret 驗證失敗，請檢查電腦與網頁金鑰是否一致');
+    throw new Error(
+      `API Secret 驗證失敗 (HTTP 401)｜網址：${maskUrlForDiagnostic(targetUrl)}`
+    );
   }
 
   const text = await res.text();
@@ -244,7 +329,10 @@ export async function parseCadFilesForViewer(
     const detail =
       (json && (json.detail || json.error || json.message)) ||
       `轉檔引擎解析失敗 (HTTP ${res.status})`;
-    throw new Error(String(detail));
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    throw new Error(
+      `${String(detail)} (HTTP ${res.status}，耗時 ${elapsed}s)｜網址：${maskUrlForDiagnostic(targetUrl)}`
+    );
   }
 
   if (!json || json.ok !== true || !json.payload || typeof json.payload !== 'object') {
@@ -355,17 +443,48 @@ export async function parseVectorPdfViaEngine(
 ): Promise<VectorPdfResult> {
   const baseUrl = normalizeBaseUrl(engineBaseUrl);
   if (!baseUrl) {
-    throw new Error('電腦轉檔引擎未連線，無法解析向量 PDF');
+    throw new Error('尚未設定電腦轉檔引擎網址，請先於右上角「⚙️ 設定」確認連線。');
   }
+  await validateUploadFileReadable(file);
+
   const fd = new FormData();
   fd.append('file', file);
   fd.append('page', String(page));
   const headers: Record<string, string> = {};
   if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
 
-  const res = await fetch(`${baseUrl}/api/parse-vector-pdf`, { method: 'POST', headers, body: fd });
+  const targetUrl = `${baseUrl}/api/parse-vector-pdf`;
+  const timeoutMs = 90000;
+  const startedAt = performance.now();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      body: fd,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError(
+      '向量 PDF 解析',
+      targetUrl,
+      err,
+      timeoutMs / 1000,
+      performance.now() - startedAt
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
+
   if (res.status === 401) {
-    throw new Error('API Secret 驗證失敗，請確認電腦與網頁金鑰是否一致');
+    throw new Error(
+      `API Secret 驗證失敗 (HTTP 401)｜網址：${maskUrlForDiagnostic(targetUrl)}`
+    );
   }
   const text = await res.text();
   let json: Record<string, unknown> | null = null;
@@ -380,7 +499,10 @@ export async function parseVectorPdfViaEngine(
       (res.status === 404
         ? '電腦引擎尚未更新（找不到向量 PDF 功能），請重啟電腦端引擎'
         : `向量 PDF 解析失敗 (HTTP ${res.status})`);
-    throw new Error(String(detail));
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    throw new Error(
+      `${String(detail)} (HTTP ${res.status}，耗時 ${elapsed}s)｜網址：${maskUrlForDiagnostic(targetUrl)}`
+    );
   }
   return json as unknown as VectorPdfResult;
 }
@@ -504,6 +626,10 @@ export async function uploadDoorWindowPdfViaEngine(
     throw new Error('請先選擇至少一份門窗表 PDF 檔案。');
   }
 
+  for (const f of params.files) {
+    await validateUploadFileReadable(f);
+  }
+
   const fd = new FormData();
   fd.append('project_name', params.projectName.trim());
   for (const f of params.files) {
@@ -518,6 +644,11 @@ export async function uploadDoorWindowPdfViaEngine(
   if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
 
   const targetUrl = `${baseUrl}/api/assets/door-window-pdf`;
+  const timeoutMs = 90000;
+  const startedAt = performance.now();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
   let res: Response;
   try {
     res = await fetch(targetUrl, {
@@ -526,9 +657,18 @@ export async function uploadDoorWindowPdfViaEngine(
       cache: 'no-store',
       headers,
       body: fd,
+      signal: controller.signal,
     });
   } catch (err) {
-    throw formatEngineNetworkError('門窗表 PDF 上傳', targetUrl, err);
+    throw formatEngineNetworkError(
+      '門窗表 PDF 上傳',
+      targetUrl,
+      err,
+      timeoutMs / 1000,
+      performance.now() - startedAt
+    );
+  } finally {
+    window.clearTimeout(timer);
   }
 
   return handleEngineJsonResponse<DoorWindowPdfStatus>(res, '門窗表 PDF 上傳失敗', targetUrl);

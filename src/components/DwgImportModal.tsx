@@ -8,13 +8,19 @@ import {
   Layers,
   Loader2,
   Plus,
+  RefreshCw,
   Sparkles,
   Trash2,
   Upload,
   X,
   XCircle,
 } from 'lucide-react';
-import { parseCadFilesForViewer } from '../services/localEngineApi';
+import {
+  maskUrlForDiagnostic,
+  parseCadFilesForViewer,
+  wakeUpEngineProbe,
+  type EngineConnectionInfo,
+} from '../services/localEngineApi';
 import type { QuoteTemplate } from '../types/project';
 
 export type DwgImportMode = 'new' | 'append';
@@ -39,6 +45,8 @@ interface DwgImportModalProps {
   open: boolean;
   engineBaseUrl: string;
   engineChannel: 'local' | 'remote' | null;
+  isEngineOnline?: boolean;
+  onReconnectEngine?: () => Promise<EngineConnectionInfo>;
   apiSecret: string;
   quoteTemplates: QuoteTemplate[];
   defaultQuoteTemplateId?: string | null;
@@ -76,7 +84,9 @@ const fileKey = (f: File) => `${f.name}__${f.size}`;
 export const DwgImportModal: React.FC<DwgImportModalProps> = ({
   open,
   engineBaseUrl,
-  engineChannel,
+  engineChannel: _engineChannel,
+  isEngineOnline = false,
+  onReconnectEngine,
   apiSecret,
   quoteTemplates,
   defaultQuoteTemplateId,
@@ -87,7 +97,7 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
 }) => {
   const [mode, setMode] = useState<DwgImportMode>('new');
   const [scheduleFile, setScheduleFile] = useState<File | null>(null);
-  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [queue, setQueue] = useState<(QueueItem & { payload?: Record<string, unknown> })[]>([]);
   const [projectName, setProjectName] = useState('');
   const [unitDivisor, setUnitDivisor] = useState<100 | 1000 | 1>(100);
   const [forceSplit, setForceSplit] = useState(false);
@@ -98,6 +108,8 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
   const [progressText, setProgressText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [wakeupPrompt, setWakeupPrompt] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
 
   const scheduleInputRef = useRef<HTMLInputElement | null>(null);
@@ -174,8 +186,7 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
   const showSplitOption = queue.length > 1 || mode === 'append';
   const appendDisabled = !canAppend;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runBatch = async (forceSend = false, retryKey?: string) => {
     if (queue.length === 0) {
       setError('請至少加入一份 .dwg 圖檔');
       return;
@@ -184,20 +195,43 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
       setError('目前沒有開啟中的案場，請改用「建立新案場」');
       return;
     }
+    if (!engineBaseUrl.trim()) {
+      setError('尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址。');
+      return;
+    }
 
     const fallbackName =
       projectName.trim() || (queue[0] ? stripExt(queue[0].file.name) : '新匯入案場');
 
-    setParsing(true);
     setError(null);
     setNotice(null);
-    setQueue((prev) => prev.map((q) => ({ ...q, status: 'waiting', error: undefined })));
+    setWakeupPrompt(null);
 
-    const results: DwgBatchImportItemResult[] = [];
+    if (!forceSend && !isEngineOnline) {
+      setParsing(true);
+      setProgressText('正在喚醒並檢查電腦轉檔引擎連線...');
+      const health = await wakeUpEngineProbe(engineBaseUrl, 4500);
+      if (!health) {
+        setParsing(false);
+        setProgressText('');
+        setWakeupPrompt(
+          `喚醒電腦轉檔引擎逾時或失敗（目標：${maskUrlForDiagnostic(engineBaseUrl)}），已選圖檔與設定皆已保留。`
+        );
+        return;
+      }
+    }
+
+    setParsing(true);
     const snapshot = [...queue];
+    const updatedMap = new Map<string, QueueItem & { payload?: Record<string, unknown> }>();
+    for (const q of snapshot) updatedMap.set(q.key, q);
+
     // STRICTLY SEQUENTIAL parsing to avoid overloading the ODA engine memory/CPU
     for (let i = 0; i < snapshot.length; i += 1) {
       const item = snapshot[i];
+      if (retryKey && item.key !== retryKey) continue;
+      if (!retryKey && item.status === 'done' && item.payload) continue;
+
       const role = mode === 'new' && i === 0 ? 'main' : 'append';
       setProgressText(`正在解析第 ${i + 1} / ${snapshot.length} 份：${item.file.name}...`);
       updateItem(item.key, { status: 'parsing', error: undefined });
@@ -210,32 +244,40 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
           projectName: role === 'main' ? fallbackName : stripExt(item.file.name),
           unitDivisor,
         });
-        results.push({
-          fileName: item.file.name,
-          role,
-          sectionLabel: item.label.trim(),
-          payload: res.payload,
-        });
-        updateItem(item.key, { status: 'done' });
+        const doneItem = { ...item, status: 'done' as const, error: undefined, payload: res.payload };
+        updatedMap.set(item.key, doneItem);
+        setQueue((prev) => prev.map((q) => (q.key === item.key ? doneItem : q)));
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : '電腦 ODA 轉檔失敗，請確認檔案未損毀';
-        results.push({
-          fileName: item.file.name,
-          role,
-          sectionLabel: item.label.trim(),
-          error: msg,
-        });
-        updateItem(item.key, { status: 'failed', error: msg });
+        const failItem = { ...item, status: 'failed' as const, error: msg };
+        updatedMap.set(item.key, failItem);
+        setQueue((prev) => prev.map((q) => (q.key === item.key ? failItem : q)));
       }
     }
 
     setProgressText('');
     setParsing(false);
 
+    const finalItems = snapshot.map((s) => updatedMap.get(s.key) || s);
+    const results: DwgBatchImportItemResult[] = finalItems
+      .filter((it) => it.payload || it.error)
+      .map((it, idx) => ({
+        fileName: it.file.name,
+        role: mode === 'new' && idx === 0 ? 'main' : 'append',
+        sectionLabel: it.label.trim(),
+        payload: it.payload,
+        error: it.error,
+      }));
+
     const anyOk = results.some((r) => r.payload);
     if (!anyOk) {
-      setError('所有檔案皆解析失敗，請確認電腦引擎連線與圖檔內容後再試');
+      setError('所有檔案皆解析失敗，請檢視各檔錯誤訊息或點擊「重試此檔」');
+      return;
+    }
+
+    if (finalItems.some((it) => it.status === 'failed')) {
+      setError('部分檔案解析失敗，請點擊「重試此檔」再試一次');
       return;
     }
 
@@ -256,6 +298,11 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
     }
   };
 
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runBatch(false);
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
@@ -273,12 +320,29 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="text-base font-bold text-slate-100">多份 DWG 批次匯入</h2>
-              <p className="text-[11px] text-emerald-400 truncate">
-                🟢{' '}
-                {engineChannel === 'remote'
-                  ? '已透過遠端 HTTPS 通道連線家裡電腦 ODA 引擎'
-                  : '已連線本機 ODA 引擎（127.0.0.1:8000）'}
-              </p>
+              <div className="flex items-center gap-2">
+                <p className={`text-[11px] truncate ${isEngineOnline ? 'text-emerald-400' : 'text-amber-300'}`}>
+                  {isEngineOnline ? '🟢 在線' : '🟠 待喚醒'} · {maskUrlForDiagnostic(engineBaseUrl)}
+                </p>
+                {onReconnectEngine && (
+                  <button
+                    type="button"
+                    disabled={reconnecting || parsing}
+                    onClick={async () => {
+                      setReconnecting(true);
+                      try {
+                        await onReconnectEngine();
+                      } finally {
+                        setReconnecting(false);
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className={`w-2.5 h-2.5 ${reconnecting ? 'animate-spin' : ''}`} />
+                    重新連線
+                  </button>
+                )}
+              </div>
             </div>
           </div>
           <button
@@ -293,6 +357,44 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-4 overflow-y-auto flex-1">
+          {wakeupPrompt && (
+            <div className="rounded-xl bg-amber-500/15 border border-amber-500/50 p-3 space-y-2 text-xs text-amber-100">
+              <div>{wakeupPrompt}</div>
+              <div className="flex flex-wrap gap-2">
+                {onReconnectEngine && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setWakeupPrompt(null);
+                      setReconnecting(true);
+                      try {
+                        await onReconnectEngine();
+                      } finally {
+                        setReconnecting(false);
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 text-white font-bold"
+                  >
+                    重新連線
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void runBatch(true)}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 font-extrabold"
+                >
+                  仍要嘗試傳送 (Force Send)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWakeupPrompt(null)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 text-slate-300"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
           {/* Mode Switch */}
           <div className="space-y-1.5">
             <div role="group" aria-label="匯入模式" className="grid grid-cols-2 gap-1.5 rounded-2xl bg-slate-950 border border-slate-800 p-1">
@@ -527,7 +629,17 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
                     )}
 
                     {q.error && (
-                      <div className="text-[10.5px] text-rose-300 break-words">⚠️ {q.error}</div>
+                      <div className="flex items-center justify-between gap-2 text-[10.5px] text-rose-300 break-words">
+                        <span>⚠️ {q.error}</span>
+                        <button
+                          type="button"
+                          disabled={parsing}
+                          onClick={() => void runBatch(false, q.key)}
+                          className="shrink-0 px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold text-[10px]"
+                        >
+                          重試此檔
+                        </button>
+                      </div>
                     )}
                   </div>
                 );

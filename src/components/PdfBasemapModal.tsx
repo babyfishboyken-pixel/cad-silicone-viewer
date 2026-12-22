@@ -1,7 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileUp, Loader2, RotateCcw, X } from 'lucide-react';
 import type { CadLayer, FloorPlanData } from '../types/project';
-import { parseVectorPdfViaEngine, type VectorPdfResult } from '../services/localEngineApi';
+import {
+  maskUrlForDiagnostic,
+  parseVectorPdfViaEngine,
+  wakeUpEngineProbe,
+  type EngineConnectionInfo,
+  type VectorPdfResult,
+} from '../services/localEngineApi';
 import {
   brightenHex,
   buildCadLayers,
@@ -288,6 +294,8 @@ interface PdfBasemapModalProps {
   open: boolean;
   floor: FloorPlanData;
   engineBaseUrl: string;
+  isEngineOnline?: boolean;
+  onReconnectEngine?: () => Promise<EngineConnectionInfo>;
   apiSecret: string;
   hasBackup: boolean;
   initialFile?: File | null;
@@ -300,6 +308,8 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
   open,
   floor,
   engineBaseUrl,
+  isEngineOnline = false,
+  onReconnectEngine,
   apiSecret,
   hasBackup,
   initialFile,
@@ -311,6 +321,8 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
   const [file, setFile] = useState<File | null>(null);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [wakeupPrompt, setWakeupPrompt] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [result, setResult] = useState<VectorPdfResult | null>(null);
 
@@ -320,6 +332,7 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
       setStep('upload');
       setResult(null);
       setError('');
+      setWakeupPrompt(null);
     }
   }, [open, initialFile]);
 
@@ -443,10 +456,26 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
 
   const oldSpan = Math.max(oldBounds.maxX - oldBounds.minX, oldBounds.maxY - oldBounds.minY, 1);
 
-  const handleParse = async () => {
+  const handleParse = async (forceSend = false) => {
     if (!file) return;
-    setLoading(true);
+    if (!engineBaseUrl.trim()) {
+      setError('尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址。');
+      return;
+    }
     setError('');
+    setWakeupPrompt(null);
+    if (!forceSend && !isEngineOnline) {
+      setLoading(true);
+      const health = await wakeUpEngineProbe(engineBaseUrl, 4500);
+      if (!health) {
+        setLoading(false);
+        setWakeupPrompt(
+          `喚醒電腦轉檔引擎逾時或失敗（目標：${maskUrlForDiagnostic(engineBaseUrl)}），請選擇「重新連線」或「仍要嘗試傳送」。`
+        );
+        return;
+      }
+    }
+    setLoading(true);
     try {
       const r = await parseVectorPdfViaEngine(engineBaseUrl, apiSecret, file, page);
       setResult(r);
@@ -731,9 +760,68 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
 
             {step === 'upload' && (
               <div className="space-y-3">
-                {!engineBaseUrl && (
-                  <div className="rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs p-2.5">
-                    電腦端引擎目前離線，請先啟動引擎再試。
+                {(!isEngineOnline || !engineBaseUrl) && (
+                  <div className="rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs p-2.5 flex items-center justify-between gap-2">
+                    <span className="min-w-0">
+                      {!engineBaseUrl
+                        ? '尚未設定轉檔引擎網址，請先於右上角「⚙️ 設定」設定。'
+                        : `引擎目前離線或待喚醒（${maskUrlForDiagnostic(engineBaseUrl)}）`}
+                    </span>
+                    {onReconnectEngine && (
+                      <button
+                        type="button"
+                        disabled={reconnecting}
+                        onClick={async () => {
+                          setReconnecting(true);
+                          try {
+                            await onReconnectEngine();
+                          } finally {
+                            setReconnecting(false);
+                          }
+                        }}
+                        className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 font-bold"
+                      >
+                        {reconnecting ? '重連中...' : '重新連線'}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {wakeupPrompt && (
+                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/45 p-3 space-y-2 text-xs text-amber-200">
+                    <div>{wakeupPrompt}</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {onReconnectEngine && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setWakeupPrompt(null);
+                            setReconnecting(true);
+                            try {
+                              await onReconnectEngine();
+                            } finally {
+                              setReconnecting(false);
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold"
+                        >
+                          重新連線
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleParse(true)}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold"
+                      >
+                        仍要嘗試傳送 (Force Send)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setWakeupPrompt(null)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-900 text-slate-300"
+                      >
+                        取消
+                      </button>
+                    </div>
                   </div>
                 )}
                 <input
@@ -745,6 +833,7 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
                     setFile(e.target.files?.[0] ?? null);
                     setPage(1);
                     setResult(null);
+                    setWakeupPrompt(null);
                   }}
                 />
                 <button
@@ -767,8 +856,8 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
                 </label>
                 <button
                   type="button"
-                  disabled={!file || loading || !engineBaseUrl}
-                  onClick={() => void handleParse()}
+                  disabled={!file || loading}
+                  onClick={() => void handleParse(false)}
                   className="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 text-xs font-extrabold flex items-center justify-center gap-2"
                 >
                   {loading && <Loader2 className="w-4 h-4 animate-spin" />}

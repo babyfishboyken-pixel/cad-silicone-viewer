@@ -56,6 +56,8 @@ import {
 } from './services/gasApi';
 import {
   detectMobileOrTablet,
+  LOCAL_ENGINE_BASE_URL,
+  normalizeBaseUrl,
   probeEngineOnce,
   type EngineConnectionInfo,
 } from './services/localEngineApi';
@@ -227,6 +229,7 @@ export function App() {
     useState<DimensionCheckResponse | null>(null);
   const [categoryAuditNonce, setCategoryAuditNonce] = useState(0);
   const lastEngineProbeAtRef = useRef(0);
+  const engineProbeSeqRef = useRef(0);
   const [pdfBasemapOpen, setPdfBasemapOpen] = useState(false);
   const [pendingPdfBasemapFile, setPendingPdfBasemapFile] = useState<File | null>(null);
   const [pendingAppendConflict, setPendingAppendConflict] = useState<{
@@ -422,11 +425,15 @@ export function App() {
   // Engine probe (runs on load, settings save, manual tap, tab refocus, and lightweight offline retry)
   const runSingleEngineProbe = useCallback(
     async (remoteEngineUrl?: string, showResultToast = false, silent = false) => {
+      const seq = ++engineProbeSeqRef.current;
       lastEngineProbeAtRef.current = Date.now();
       if (!silent) {
         setEngineInfo((prev) => ({ ...prev, state: 'checking' }));
       }
       const info = await probeEngineOnce(remoteEngineUrl);
+      if (seq !== engineProbeSeqRef.current) {
+        return info;
+      }
       setEngineInfo(info);
       if (info.state === 'online') {
         setOfflineTipOpen(false);
@@ -754,13 +761,19 @@ export function App() {
 
   const isEngineOnline = engineInfo.state === 'online' && Boolean(engineInfo.activeUrl);
 
+  const effectiveEngineBaseUrl = useMemo(
+    () =>
+      normalizeBaseUrl(
+        engineInfo.activeUrl ||
+          gasConfig.engineUrl ||
+          (!detectMobileOrTablet() ? LOCAL_ENGINE_BASE_URL : '')
+      ),
+    [engineInfo.activeUrl, gasConfig.engineUrl]
+  );
+
   const handleDwgImportClick = () => {
-    if (isEngineOnline) {
-      setOfflineTipOpen(false);
-      setDwgImportOpen(true);
-      return;
-    }
-    setOfflineTipOpen(true);
+    setOfflineTipOpen(false);
+    setDwgImportOpen(true);
   };
 
   const buildWorkspaceFromParsedPayload = (
@@ -2736,8 +2749,10 @@ export function App() {
       {/* Direct DWG Import Modal (Local or Remote HTTPS Channel) */}
       <DwgImportModal
         open={dwgImportOpen}
-        engineBaseUrl={engineInfo.activeUrl || ''}
+        engineBaseUrl={effectiveEngineBaseUrl}
         engineChannel={engineInfo.channel}
+        isEngineOnline={isEngineOnline}
+        onReconnectEngine={() => runSingleEngineProbe(gasConfig.engineUrl, true, false)}
         apiSecret={gasConfig.secret}
         quoteTemplates={quoteTemplates}
         defaultQuoteTemplateId={workspace.active_quote_template_id ?? null}
@@ -2753,7 +2768,8 @@ export function App() {
         projectName={workspace.project_name}
         isDemoMode={isDemoMode}
         isEngineOnline={isEngineOnline}
-        engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
+        engineBaseUrl={effectiveEngineBaseUrl}
+        onReconnectEngine={() => runSingleEngineProbe(gasConfig.engineUrl, true, false)}
         apiSecret={gasConfig.secret}
         standardFloorName={workspace.standard_floor.name}
         nonStandardFloorCount={workspace.non_standard_floors.length}
@@ -2785,7 +2801,7 @@ export function App() {
         open={auditCenterOpen}
         projectName={workspace.project_name}
         isEngineOnline={isEngineOnline}
-        engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
+        engineBaseUrl={effectiveEngineBaseUrl}
         apiSecret={gasConfig.secret}
         scheduleDict={workspace.schedule_dict}
         onClose={() => setAuditCenterOpen(false)}
@@ -2816,7 +2832,9 @@ export function App() {
       <PdfBasemapModal
         open={pdfBasemapOpen}
         floor={workspace.standard_floor}
-        engineBaseUrl={engineInfo.activeUrl || ''}
+        engineBaseUrl={effectiveEngineBaseUrl}
+        isEngineOnline={isEngineOnline}
+        onReconnectEngine={() => runSingleEngineProbe(gasConfig.engineUrl, true, false)}
         apiSecret={gasConfig.secret}
         hasBackup={pdfBackup !== null}
         initialFile={pendingPdfBasemapFile}

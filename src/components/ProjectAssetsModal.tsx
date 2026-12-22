@@ -14,17 +14,22 @@ import {
   Loader2,
   Map as MapIcon,
   Plus,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Trash2,
   Upload,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   deleteDoorWindowPdfViaEngine,
   getDoorWindowPdfStatusViaEngine,
+  maskUrlForDiagnostic,
   parseCadFilesForViewer,
   uploadDoorWindowPdfViaEngine,
+  wakeUpEngineProbe,
+  type EngineConnectionInfo,
 } from '../services/localEngineApi';
 import type { DoorWindowPdfStatus } from '../types/audit';
 import type { ProjectListItem, QuoteTemplate } from '../types/project';
@@ -38,6 +43,9 @@ interface DwgQueueItem {
   key: string;
   file: File;
   sectionLabel: string;
+  status: 'waiting' | 'parsing' | 'done' | 'failed';
+  error?: string;
+  payload?: Record<string, unknown>;
 }
 
 const isCadFile = (f: File) => /\.(dwg|dxf)$/i.test(f.name);
@@ -68,6 +76,7 @@ interface ProjectAssetsModalProps {
   onOpenPdfBasemapWithFile: (file?: File) => void;
   onRestorePdfBasemap: () => void;
   onOpenAuditCenter: () => void;
+  onReconnectEngine?: () => Promise<EngineConnectionInfo>;
   onNotify?: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -94,6 +103,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
   onOpenPdfBasemapWithFile,
   onRestorePdfBasemap,
   onOpenAuditCenter,
+  onReconnectEngine,
   onNotify,
 }) => {
   const [flowStep, setFlowStep] = useState<FlowStep>('choose');
@@ -125,9 +135,15 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
   const [deletingPdf, setDeletingPdf] = useState(false);
   const [confirmClearAllPdf, setConfirmClearAllPdf] = useState(false);
 
-  // Drag & Drop & Error state
+  // Drag & Drop & Error & Wake-Up state
   const [dragOverSlot, setDragOverSlot] = useState<SlotKey | null>(null);
   const [slotError, setSlotError] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [wakeupPrompt, setWakeupPrompt] = useState<{
+    kind: 'dwg' | 'schedule_pdf';
+    retryKey?: string;
+    message: string;
+  } | null>(null);
 
   const planInputRef = useRef<HTMLInputElement | null>(null);
   const scheduleDwgInputRef = useRef<HTMLInputElement | null>(null);
@@ -138,7 +154,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
     flowStep === 'new' ? newProjectName.trim() : projectName.trim();
 
   const refreshPdfStatus = useCallback(async () => {
-    if (!isEngineOnline || !engineBaseUrl || !projectName.trim() || flowStep === 'new') {
+    if (!engineBaseUrl.trim() || !projectName.trim() || flowStep === 'new') {
       setPdfStatus(null);
       return;
     }
@@ -155,7 +171,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
     } finally {
       setStatusLoading(false);
     }
-  }, [isEngineOnline, engineBaseUrl, apiSecret, projectName, flowStep]);
+  }, [engineBaseUrl, apiSecret, projectName, flowStep]);
 
   useEffect(() => {
     if (open) {
@@ -202,7 +218,12 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
         const key = `${f.name}__${f.size}`;
         if (!seen.has(key)) {
           seen.add(key);
-          next.push({ key, file: f, sectionLabel: stripCadExt(f.name) });
+          next.push({
+            key,
+            file: f,
+            sectionLabel: stripCadExt(f.name),
+            status: 'waiting',
+          });
         }
       }
       return next;
@@ -251,9 +272,23 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
     setSelectedPdfFiles(pdfs);
   };
 
-  const handleRunDwgParse = async () => {
-    if (!isEngineOnline || !engineBaseUrl) {
-      setSlotError('電腦轉檔引擎目前離線，請確認電腦開機並啟動後端服務後再試。');
+  const handleReconnectClick = async () => {
+    if (!onReconnectEngine) return;
+    setReconnecting(true);
+    try {
+      const info = await onReconnectEngine();
+      if (info.state === 'online') {
+        setWakeupPrompt(null);
+        setSlotError(null);
+      }
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
+  const handleRunDwgParse = async (forceSend = false, retryOnlyKey?: string) => {
+    if (!engineBaseUrl.trim()) {
+      setSlotError('尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址。');
       return;
     }
     if (planQueue.length === 0) {
@@ -267,13 +302,44 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
       return;
     }
 
-    setDwgParsing(true);
     setSlotError(null);
-    const results: DwgBatchImportItemResult[] = [];
+    setWakeupPrompt(null);
+
+    if (!forceSend && !isEngineOnline) {
+      setDwgParsing(true);
+      setDwgProgress('正在喚醒並檢查電腦轉檔引擎連線...');
+      const health = await wakeUpEngineProbe(engineBaseUrl, 4500);
+      if (!health) {
+        setDwgParsing(false);
+        setDwgProgress('');
+        setWakeupPrompt({
+          kind: 'dwg',
+          retryKey: retryOnlyKey,
+          message: `喚醒電腦引擎逾時或無法連線（目標：${maskUrlForDiagnostic(engineBaseUrl)}），您的檔案與設定均已保留，請選擇「重新連線」或「仍要嘗試傳送」。`,
+        });
+        return;
+      }
+    }
+
+    setDwgParsing(true);
+    const snapshot = [...planQueue];
+    const updatedMap = new Map<string, DwgQueueItem>();
+    for (const item of snapshot) {
+      updatedMap.set(item.key, item);
+    }
+
     try {
-      for (let i = 0; i < planQueue.length; i++) {
-        const item = planQueue[i];
-        setDwgProgress(`正在解析 (${i + 1}/${planQueue.length})：${item.file.name}`);
+      for (let i = 0; i < snapshot.length; i++) {
+        const item = snapshot[i];
+        if (retryOnlyKey && item.key !== retryOnlyKey) continue;
+        if (!retryOnlyKey && item.status === 'done' && item.payload) continue;
+
+        setDwgProgress(`正在解析 (${i + 1}/${snapshot.length})：${item.file.name}`);
+        setPlanQueue((prev) =>
+          prev.map((q) =>
+            q.key === item.key ? { ...q, status: 'parsing', error: undefined } : q
+          )
+        );
         try {
           const parsed = await parseCadFilesForViewer({
             engineBaseUrl,
@@ -283,35 +349,58 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
             projectName: targetName,
             unitDivisor,
           });
-          results.push({
-            fileName: item.file.name,
-            role: i === 0 && flowStep === 'new' ? 'main' : 'append',
-            sectionLabel: item.sectionLabel,
+          const doneItem: DwgQueueItem = {
+            ...item,
+            status: 'done',
+            error: undefined,
             payload: parsed.payload,
-          });
+          };
+          updatedMap.set(item.key, doneItem);
+          setPlanQueue((prev) =>
+            prev.map((q) => (q.key === item.key ? doneItem : q))
+          );
         } catch (err) {
-          results.push({
-            fileName: item.file.name,
-            role: i === 0 && flowStep === 'new' ? 'main' : 'append',
-            sectionLabel: item.sectionLabel,
-            error: err instanceof Error ? err.message : '解析失敗',
-          });
+          const msg = err instanceof Error ? err.message : '解析失敗';
+          const failItem: DwgQueueItem = {
+            ...item,
+            status: 'failed',
+            error: msg,
+          };
+          updatedMap.set(item.key, failItem);
+          setPlanQueue((prev) =>
+            prev.map((q) => (q.key === item.key ? failItem : q))
+          );
         }
       }
 
-      const imported = onBatchImported({
-        mode: flowStep === 'new' ? 'new' : 'append',
-        projectName: targetName,
-        selectedQuoteTemplateId: flowStep === 'new' ? selectedTemplateId || null : null,
-        forceSplit: false,
-        items: results,
-      });
+      const finalItems = snapshot.map((s) => updatedMap.get(s.key) || s);
+      const results: DwgBatchImportItemResult[] = finalItems
+        .filter((it) => it.payload || it.error)
+        .map((it, idx) => ({
+          fileName: it.file.name,
+          role: idx === 0 && flowStep === 'new' ? 'main' : 'append',
+          sectionLabel: it.sectionLabel,
+          payload: it.payload,
+          error: it.error,
+        }));
 
-      if (imported) {
-        onClose();
+      const anyFailed = finalItems.some((it) => it.status === 'failed');
+      const anyOk = results.some((r) => r.payload);
+      if (anyOk && !anyFailed) {
+        const imported = onBatchImported({
+          mode: flowStep === 'new' ? 'new' : 'append',
+          projectName: targetName,
+          selectedQuoteTemplateId: flowStep === 'new' ? selectedTemplateId || null : null,
+          forceSplit: false,
+          items: results,
+        });
+        if (imported) {
+          onClose();
+        }
+      } else if (anyOk && anyFailed) {
+        setSlotError('部分檔案解析失敗，您可以針對失敗項目點擊「重試此檔」，或仍可先匯入已成功檔案。');
       } else {
-        const errMsg = results.map((r) => r.error).filter(Boolean).join('；');
-        setSlotError(errMsg || 'DWG 解析失敗，請確認檔案格式與後端狀態。');
+        setSlotError('DWG 解析失敗，請檢視各檔錯誤訊息並重試。');
       }
     } finally {
       setDwgParsing(false);
@@ -319,14 +408,58 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
     }
   };
 
-  const handleUploadDoorWindowPdf = async () => {
+  const handleImportSucceededDwg = () => {
+    const targetName =
+      flowStep === 'new' ? newProjectName.trim() : projectName.trim();
+    if (!targetName) return;
+    const results: DwgBatchImportItemResult[] = planQueue
+      .filter((it) => it.payload)
+      .map((it, idx) => ({
+        fileName: it.file.name,
+        role: idx === 0 && flowStep === 'new' ? 'main' : 'append',
+        sectionLabel: it.sectionLabel,
+        payload: it.payload,
+        error: it.error,
+      }));
+    if (results.length === 0) return;
+    const imported = onBatchImported({
+      mode: flowStep === 'new' ? 'new' : 'append',
+      projectName: targetName,
+      selectedQuoteTemplateId: flowStep === 'new' ? selectedTemplateId || null : null,
+      forceSplit: false,
+      items: results,
+    });
+    if (imported) onClose();
+  };
+
+  const handleUploadDoorWindowPdf = async (forceSend = false) => {
     if (selectedPdfFiles.length === 0) return;
     if (!effectiveProjectName) {
       setSlotError('請先填入或選擇案場名稱，再上傳門窗表 PDF。');
       return;
     }
-    setUploadingPdf(true);
+    if (!engineBaseUrl.trim()) {
+      setSlotError('尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址。');
+      return;
+    }
+
     setSlotError(null);
+    setWakeupPrompt(null);
+
+    if (!forceSend && !isEngineOnline) {
+      setUploadingPdf(true);
+      const health = await wakeUpEngineProbe(engineBaseUrl, 4500);
+      if (!health) {
+        setUploadingPdf(false);
+        setWakeupPrompt({
+          kind: 'schedule_pdf',
+          message: `喚醒電腦引擎逾時或無法連線（目標：${maskUrlForDiagnostic(engineBaseUrl)}），已選 PDF 檔案已保留。`,
+        });
+        return;
+      }
+    }
+
+    setUploadingPdf(true);
     try {
       const nextStatus = await uploadDoorWindowPdfViaEngine(
         engineBaseUrl,
@@ -399,12 +532,78 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
 
   const render4SlotGrid = () => (
     <div className="space-y-4">
-      {!isEngineOnline && (
-        <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 px-3.5 py-2.5 text-xs text-amber-200 flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-          <span>
-            目前家裡電腦轉檔引擎離線，仍可檢視說明與暫存進度；若需匯入 DWG 或上傳 PDF，請先開機啟動後端並確認連線。
+      <div
+        className={`rounded-xl border px-3.5 py-2 text-xs flex items-center justify-between gap-2 flex-wrap ${
+          isEngineOnline
+            ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+            : 'bg-amber-500/10 border-amber-500/40 text-amber-200'
+        }`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {isEngineOnline ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          )}
+          <span className="truncate">
+            {isEngineOnline
+              ? `引擎在線（${maskUrlForDiagnostic(engineBaseUrl)}）`
+              : `引擎未連線或待喚醒（${maskUrlForDiagnostic(engineBaseUrl)}）— 仍可先選檔暫存`}
           </span>
+        </div>
+        {onReconnectEngine && (
+          <button
+            type="button"
+            disabled={reconnecting}
+            onClick={() => void handleReconnectClick()}
+            className="px-2.5 py-1 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-slate-100 text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
+          >
+            <RefreshCw className={`w-3 h-3 ${reconnecting ? 'animate-spin' : ''}`} />
+            {reconnecting ? '重連中...' : '重新連線'}
+          </button>
+        )}
+      </div>
+
+      {wakeupPrompt && (
+        <div className="rounded-xl bg-amber-500/15 border border-amber-500/50 p-3.5 space-y-2.5 text-xs text-amber-100">
+          <div className="font-bold flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>{wakeupPrompt.message}</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {onReconnectEngine && (
+              <button
+                type="button"
+                disabled={reconnecting}
+                onClick={() => void handleReconnectClick()}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold"
+              >
+                {reconnecting ? '重連中...' : '重新連線'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                const prompt = wakeupPrompt;
+                setWakeupPrompt(null);
+                if (prompt.kind === 'dwg') {
+                  void handleRunDwgParse(true, prompt.retryKey);
+                } else {
+                  void handleUploadDoorWindowPdf(true);
+                }
+              }}
+              className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold"
+            >
+              仍要嘗試傳送 (Force Send)
+            </button>
+            <button
+              type="button"
+              onClick={() => setWakeupPrompt(null)}
+              className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-300"
+            >
+              取消
+            </button>
+          </div>
         </div>
       )}
 
@@ -471,25 +670,60 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
             </button>
 
             {planQueue.length > 0 && (
-              <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
+              <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
                 {planQueue.map((item, idx) => (
                   <div
                     key={item.key}
-                    className="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                    className={`rounded-lg border px-2.5 py-1.5 space-y-1 text-[11px] ${
+                      item.status === 'failed'
+                        ? 'bg-rose-950/30 border-rose-500/45'
+                        : item.status === 'done'
+                          ? 'bg-emerald-950/25 border-emerald-500/35'
+                          : 'bg-slate-900 border-slate-800'
+                    }`}
                   >
-                    <span className="truncate text-slate-200 font-medium">
-                      {idx === 0 && flowStep === 'new' ? '★ ' : ''}
-                      {item.file.name}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPlanQueue((prev) => prev.filter((q) => q.key !== item.key))
-                      }
-                      className="text-slate-500 hover:text-rose-400 shrink-0"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-slate-200 font-medium flex items-center gap-1">
+                        {item.status === 'parsing' && (
+                          <Loader2 className="w-3 h-3 animate-spin text-sky-400 shrink-0" />
+                        )}
+                        {item.status === 'done' && (
+                          <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                        )}
+                        {item.status === 'failed' && (
+                          <XCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                        )}
+                        {idx === 0 && flowStep === 'new' ? '★ ' : ''}
+                        {item.file.name}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {item.status === 'failed' && (
+                          <button
+                            type="button"
+                            disabled={dwgParsing}
+                            onClick={() => void handleRunDwgParse(false, item.key)}
+                            className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold text-[10px]"
+                          >
+                            重試此檔
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={dwgParsing}
+                          onClick={() =>
+                            setPlanQueue((prev) => prev.filter((q) => q.key !== item.key))
+                          }
+                          className="text-slate-500 hover:text-rose-400 shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    {item.error && (
+                      <div className="text-[10px] text-rose-300 break-words leading-snug">
+                        {item.error}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -566,12 +800,12 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
         </div>
 
         {/* Full-width DWG Run Bar when any DWG is queued */}
-        <div className="md:col-span-2">
+        <div className="md:col-span-2 flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={dwgParsing || !isEngineOnline || planQueue.length === 0}
-            onClick={() => void handleRunDwgParse()}
-            className="w-full py-2.5 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-1.5 transition"
+            disabled={dwgParsing || planQueue.length === 0}
+            onClick={() => void handleRunDwgParse(false)}
+            className="flex-1 py-2.5 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-1.5 transition"
           >
             {dwgParsing ? (
               <>
@@ -590,6 +824,17 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
               </>
             )}
           </button>
+          {planQueue.some((q) => q.status === 'done' && q.payload) &&
+            planQueue.some((q) => q.status === 'failed') && (
+              <button
+                type="button"
+                disabled={dwgParsing}
+                onClick={handleImportSucceededDwg}
+                className="px-3 py-2.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/45 text-emerald-200 font-bold text-xs"
+              >
+                匯入已成功檔案
+              </button>
+            )}
         </div>
 
         {/* Slot 3: 平面圖 PDF（底圖） */}
@@ -632,7 +877,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
 
             <button
               type="button"
-              disabled={!isEngineOnline || flowStep === 'new'}
+              disabled={flowStep === 'new'}
               onClick={() => basemapPdfInputRef.current?.click()}
               className="w-full py-3 px-3 rounded-xl border border-dashed border-slate-700 hover:border-emerald-400/70 disabled:opacity-40 bg-slate-900/60 hover:bg-slate-900 text-xs text-slate-300 flex flex-col items-center gap-1 transition"
             >
@@ -720,7 +965,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
 
             <button
               type="button"
-              disabled={!isEngineOnline || isDemoMode}
+              disabled={isDemoMode}
               onClick={() => schedulePdfInputRef.current?.click()}
               className="w-full py-2.5 px-3 rounded-xl border border-dashed border-slate-700 hover:border-cyan-400/70 disabled:opacity-40 bg-slate-900/60 hover:bg-slate-900 text-xs text-slate-300 flex flex-col items-center gap-1 transition"
             >
@@ -767,8 +1012,8 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
               />
               <button
                 type="button"
-                disabled={uploadingPdf || selectedPdfFiles.length === 0 || !isEngineOnline}
-                onClick={() => void handleUploadDoorWindowPdf()}
+                disabled={uploadingPdf || selectedPdfFiles.length === 0}
+                onClick={() => void handleUploadDoorWindowPdf(false)}
                 className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-extrabold text-[11px] shrink-0"
               >
                 {uploadingPdf ? '上傳中...' : '上傳 PDF'}
