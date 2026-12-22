@@ -1,36 +1,28 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Check,
   ChevronDown,
-  ChevronRight,
+  ChevronUp,
   Layers,
   MapPin,
-  Minus,
-  Plus,
-  RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
   BillingItemConfig,
   ComputedProjectResult,
+  DoorCategory,
   FloorMarker,
   FloorPlanData,
   PerimeterMode,
   QuoteAllocation,
   ScheduleEntry,
 } from '../types/project';
-import { getEffectiveMarkerSchedule, getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
-import { renderCadBasemapToCanvas } from '../utils/cadCanvasRenderer';
-import {
-  computeVisibleFloorBounds,
-  getInitialHiddenLayerNames,
-} from '../utils/cadLayerGeometry';
+import { getEffectiveMarkerSchedule, getEffectiveMarkerUnit } from '../utils/calcEngine';
 import { getCategoryBadgeClass } from '../utils/categories';
 import { normalizeCode } from '../utils/codeUtils';
-import { computeAdaptiveLabelScale } from '../utils/labelLayout';
 import {
   allocationMatchesBillingItem,
   buildDefaultAllocationsForCategory,
@@ -38,6 +30,7 @@ import {
   inferDefaultPerimeterModeForBillingItem,
   PERIMETER_MODE_SHORT_LABELS,
 } from '../utils/quoteAllocations';
+import { FloorPlanTab, type FloorPlanHotspotConfig } from './FloorPlanTab';
 
 export interface HotspotAllocationToggleParams {
   action: 'mount' | 'unmount';
@@ -59,8 +52,11 @@ interface BillingHotspotDrawerProps {
   standardFloor: FloorPlanData;
   nonStandardFloors: FloorPlanData[];
   scheduleDict: Record<string, ScheduleEntry>;
+  unitsList: string[];
+  allCategories: DoorCategory[];
   customCategories?: string[];
   onClose: () => void;
+  onUpdateFloor?: (floorId: string, updater: (prev: FloorPlanData) => FloorPlanData) => void;
   onToggleAllocation: (params: HotspotAllocationToggleParams) => void;
 }
 
@@ -82,420 +78,14 @@ interface AnalyzedMarker {
 interface FloorAnalysis {
   floor: FloorPlanData;
   effectiveMult: number;
-  analyzedMarkers: AnalyzedMarker[];
+  markerStates: FloorPlanHotspotConfig['markerStates'];
+  analyzedByMarkerId: Record<string, AnalyzedMarker>;
   mountedCount: number;
   unmountedCount: number;
   anomalyCount: number;
   mountedTotalQty: number;
   mountedCodeChips: Array<{ code: string; perFloor: number; total: number }>;
 }
-
-const HOTSPOT_MIN_ZOOM = 1;
-const HOTSPOT_MAX_ZOOM = 6;
-
-interface FloorHotspotCardProps {
-  analysis: FloorAnalysis;
-  expanded: boolean;
-  filterMode: 'all' | 'anomaly';
-  onToggleExpand: () => void;
-  onSelectMarker: (am: AnalyzedMarker, clientX: number, clientY: number) => void;
-}
-
-const FloorHotspotCard: React.FC<FloorHotspotCardProps> = ({
-  analysis,
-  expanded,
-  filterMode,
-  onToggleExpand,
-  onSelectMarker,
-}) => {
-  const { floor, effectiveMult, analyzedMarkers, mountedCount, anomalyCount, mountedTotalQty, mountedCodeChips } =
-    analysis;
-
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [size, setSize] = useState({ width: 600, height: 320 });
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const dragRef = useRef<{
-    active: boolean;
-    pointerId: number | null;
-    startX: number;
-    startY: number;
-    startPanX: number;
-    startPanY: number;
-    moved: boolean;
-  }>({
-    active: false,
-    pointerId: null,
-    startX: 0,
-    startY: 0,
-    startPanX: 0,
-    startPanY: 0,
-    moved: false,
-  });
-
-  const yUp = floor.y_up !== false;
-
-  const orderedVisibleCadLayers = useMemo(() => {
-    const layers = floor.cadLayers || [];
-    if (layers.length === 0) return [];
-    const hiddenSet = new Set(floor.hiddenLayers ?? getInitialHiddenLayerNames(floor));
-    return layers.filter((l) => !hiddenSet.has(l.name) && l.lines.length > 0);
-  }, [floor]);
-
-  const paddedBounds = useMemo(() => {
-    const visibleLayerSet = new Set(orderedVisibleCadLayers.map((l) => l.name));
-    const vis = computeVisibleFloorBounds(floor, visibleLayerSet);
-    const spanX = Math.max(10, vis.maxX - vis.minX);
-    const spanY = Math.max(10, vis.maxY - vis.minY);
-    const padX = spanX * 0.04;
-    const padY = spanY * 0.04;
-    return {
-      minX: vis.minX - padX,
-      maxX: vis.maxX + padX,
-      minY: vis.minY - padY,
-      maxY: vis.maxY + padY,
-    };
-  }, [floor, orderedVisibleCadLayers]);
-
-  const vbWidth = Math.max(10, paddedBounds.maxX - paddedBounds.minX);
-  const vbHeight = Math.max(10, paddedBounds.maxY - paddedBounds.minY);
-  const baseScale = Math.min(size.width / vbWidth, size.height / vbHeight) || 1;
-  const unitScale = Math.max(vbWidth, vbHeight) / 920;
-
-  const curW = vbWidth / zoom;
-  const curH = vbHeight / zoom;
-  const curMinX = paddedBounds.minX + (vbWidth - curW) / 2 - pan.x;
-  const curMinY = paddedBounds.minY + (vbHeight - curH) / 2 - pan.y;
-
-  const { structuralWalls, detailWalls, legacyWalls } = useMemo(() => {
-    const structural: typeof floor.walls = [];
-    const detail: typeof floor.walls = [];
-    const legacy: typeof floor.walls = [];
-    for (const w of floor.walls) {
-      if (w.layerType === 'wall') structural.push(w);
-      else if (w.layerType === 'detail') detail.push(w);
-      else legacy.push(w);
-    }
-    return { structuralWalls: structural, detailWalls: detail, legacyWalls: legacy };
-  }, [floor.walls]);
-
-  useEffect(() => {
-    if (!expanded) return;
-    const el = containerRef.current;
-    if (!el) return;
-    const measure = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setSize({ width: rect.width, height: rect.height });
-      }
-    };
-    measure();
-    if (typeof ResizeObserver === 'undefined') return;
-    const obs = new ResizeObserver(measure);
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, [expanded]);
-
-  useEffect(() => {
-    if (!expanded) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    renderCadBasemapToCanvas({
-      canvas,
-      cssWidth: size.width,
-      cssHeight: size.height,
-      curMinX,
-      curMinY,
-      curW,
-      curH,
-      yUp,
-      paddedMinY: paddedBounds.minY,
-      paddedMaxY: paddedBounds.maxY,
-      hasCadLayers: (floor.cadLayers?.length ?? 0) > 0,
-      orderedVisibleCadLayers,
-      showDetailWalls: true,
-      detailWalls,
-      structuralWalls,
-      legacyWalls,
-    });
-  }, [
-    expanded,
-    size,
-    curMinX,
-    curMinY,
-    curW,
-    curH,
-    yUp,
-    paddedBounds.minY,
-    paddedBounds.maxY,
-    floor.cadLayers,
-    orderedVisibleCadLayers,
-    detailWalls,
-    structuralWalls,
-    legacyWalls,
-  ]);
-
-  const toSvgY = useCallback(
-    (cadY: number) => (yUp ? paddedBounds.maxY - cadY + paddedBounds.minY : cadY),
-    [yUp, paddedBounds.maxY, paddedBounds.minY]
-  );
-
-  const labelScale = computeAdaptiveLabelScale(unitScale, zoom);
-  const noMarkersAtAll = analyzedMarkers.length === 0;
-  const noMountedInFloor = mountedCount === 0;
-
-  return (
-    <div className="rounded-2xl border border-slate-800 bg-slate-950/90 overflow-hidden">
-      {/* Floor Summary Header (always visible) */}
-      <button
-        type="button"
-        onClick={onToggleExpand}
-        className="w-full px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-900/70 transition text-left"
-      >
-        <div className="flex items-center gap-2 min-w-0 flex-wrap">
-          {expanded ? (
-            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-          ) : (
-            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-          )}
-          <span className="text-xs sm:text-sm font-extrabold text-white truncate">
-            {floor.name}
-          </span>
-          {floor.is_standard && (
-            <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-500/40 text-sky-300 text-[10px] font-bold">
-              標準層合併 ×{effectiveMult}
-            </span>
-          )}
-          {!floor.is_standard && (
-            <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 text-[10px] font-mono font-bold">
-              ×{effectiveMult} 層
-            </span>
-          )}
-          {!floor.enabled && (
-            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-500 text-[10px]">
-              未啟用
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {noMarkersAtAll ? (
-            <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-400 text-[10.5px] font-semibold">
-              無此編號
-            </span>
-          ) : noMountedInFloor ? (
-            <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-400 text-[10.5px] font-semibold">
-              無此編號（本層未掛載）
-            </span>
-          ) : (
-            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10.5px] font-bold font-mono">
-              已掛載 {mountedCount} 點 · {mountedTotalQty} 樘
-            </span>
-          )}
-          {anomalyCount > 0 && (
-            <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/45 text-amber-300 text-[10.5px] font-bold">
-              異常 {anomalyCount}
-            </span>
-          )}
-        </div>
-      </button>
-
-      {/* Lazy-rendered Floor Map & Chips */}
-      {expanded && (
-        <div className="border-t border-slate-800/80 p-2.5 space-y-2">
-          {/* Zoom Controls */}
-          <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span className="text-slate-400">
-              點擊亮色或灰暗標點可直接掛載／移除 · 可拖曳平移
-            </span>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.max(HOTSPOT_MIN_ZOOM, roundTo(z / 1.35, 2)))}
-                className="p-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200"
-                title="縮小"
-              >
-                <Minus className="w-3.5 h-3.5" />
-              </button>
-              <span className="px-1.5 font-mono text-slate-300 min-w-[44px] text-center">
-                {Math.round(zoom * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.min(HOTSPOT_MAX_ZOOM, roundTo(z * 1.35, 2)))}
-                className="p-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200"
-                title="放大"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setZoom(1);
-                  setPan({ x: 0, y: 0 });
-                }}
-                className="p-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300"
-                title="重置視角"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Mini Interactive Viewport */}
-          <div
-            ref={containerRef}
-            onPointerDown={(e) => {
-              if (e.button !== 0 && e.pointerType === 'mouse') return;
-              dragRef.current = {
-                active: true,
-                pointerId: e.pointerId,
-                startX: e.clientX,
-                startY: e.clientY,
-                startPanX: pan.x,
-                startPanY: pan.y,
-                moved: false,
-              };
-            }}
-            onPointerMove={(e) => {
-              const d = dragRef.current;
-              if (!d.active || d.pointerId !== e.pointerId) return;
-              const dx = e.clientX - d.startX;
-              const dy = e.clientY - d.startY;
-              if (Math.hypot(dx, dy) > 5) d.moved = true;
-              if (d.moved) {
-                const effScale = baseScale * zoom;
-                setPan({
-                  x: d.startPanX + dx / effScale,
-                  y: d.startPanY + dy / effScale,
-                });
-              }
-            }}
-            onPointerUp={(e) => {
-              if (dragRef.current.pointerId === e.pointerId) {
-                dragRef.current.active = false;
-                dragRef.current.pointerId = null;
-              }
-            }}
-            onPointerCancel={() => {
-              dragRef.current.active = false;
-              dragRef.current.pointerId = null;
-            }}
-            onWheel={(e) => {
-              e.preventDefault();
-              const factor = e.deltaY < 0 ? 1.2 : 0.84;
-              setZoom((z) =>
-                Math.min(HOTSPOT_MAX_ZOOM, Math.max(HOTSPOT_MIN_ZOOM, roundTo(z * factor, 2)))
-              );
-            }}
-            style={{ touchAction: 'none' }}
-            className="relative w-full h-[280px] sm:h-[340px] rounded-xl bg-slate-950 border border-slate-800 overflow-hidden select-none cursor-grab active:cursor-grabbing"
-          >
-            <canvas
-              ref={canvasRef}
-              className="absolute inset-0 w-full h-full pointer-events-none"
-            />
-            <svg
-              viewBox={`${curMinX} ${curMinY} ${curW} ${curH}`}
-              preserveAspectRatio="xMidYMid meet"
-              className="absolute inset-0 w-full h-full"
-            >
-              {analyzedMarkers.map((am) => {
-                const px = am.marker.x;
-                const py = toSvgY(am.marker.y);
-                const r = (am.isMounted ? 11.5 : 9.5) * labelScale;
-                const isAnomaly = am.anomaly !== null;
-                const dimmedOpacity =
-                  filterMode === 'anomaly' && !isAnomaly ? 0.25 : am.isMounted ? 1 : 0.68;
-
-                const fill = am.isMounted ? '#10b981' : '#1e293b';
-                const stroke =
-                  am.anomaly === 'missed'
-                    ? '#f59e0b'
-                    : am.anomaly === 'mis_mounted'
-                      ? '#f43f5e'
-                      : am.isMounted
-                        ? '#a7f3d0'
-                        : '#64748b';
-                const textColor = am.isMounted ? '#022c22' : '#cbd5e1';
-
-                return (
-                  <g
-                    key={am.marker.id}
-                    transform={`translate(${px}, ${py})`}
-                    opacity={dimmedOpacity}
-                    onClick={(e) => {
-                      if (dragRef.current.moved) return;
-                      e.stopPropagation();
-                      onSelectMarker(am, e.clientX, e.clientY);
-                    }}
-                    className="cursor-pointer"
-                  >
-                    <circle
-                      r={Math.max(r * 1.25, (16 * unitScale) / Math.max(zoom, 1))}
-                      fill="transparent"
-                    />
-                    {am.isMounted && (
-                      <circle
-                        r={r * 1.55}
-                        fill="#10b981"
-                        fillOpacity={0.22}
-                        stroke="#34d399"
-                        strokeWidth={1.3 * labelScale}
-                      />
-                    )}
-                    {isAnomaly && (
-                      <circle
-                        r={r * 1.75}
-                        fill="none"
-                        stroke={am.anomaly === 'missed' ? '#f59e0b' : '#f43f5e'}
-                        strokeWidth={2 * labelScale}
-                        strokeDasharray={`${3 * labelScale} ${2 * labelScale}`}
-                      />
-                    )}
-                    <circle
-                      r={r}
-                      fill={fill}
-                      stroke={stroke}
-                      strokeWidth={(am.isMounted || isAnomaly ? 2.2 : 1.5) * labelScale}
-                    />
-                    <text
-                      y={0.5 * labelScale}
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      fill={textColor}
-                      fontSize={7.8 * labelScale}
-                      fontWeight={am.isMounted ? 800 : 600}
-                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                    >
-                      {am.normCode}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          </div>
-
-          {/* Mounted Code Counts & Multiplier Summary */}
-          {mountedCodeChips.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 pt-0.5">
-              {mountedCodeChips.map((c) => (
-                <span
-                  key={c.code}
-                  className="px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/35 text-[10.5px] font-mono text-emerald-200"
-                >
-                  <strong className="text-white">{c.code}</strong> ×{c.perFloor}
-                  {effectiveMult > 1 ? ` (×${effectiveMult}=${c.total})` : ''}
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-};
 
 export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
   open,
@@ -505,14 +95,16 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
   standardFloor,
   nonStandardFloors,
   scheduleDict,
+  unitsList,
+  allCategories,
   customCategories = [],
   onClose,
+  onUpdateFloor,
   onToggleAllocation,
 }) => {
   const [filterMode, setFilterMode] = useState<'all' | 'anomaly'>('all');
-  const [expandedFloorIds, setExpandedFloorIds] = useState<Set<string>>(
-    () => new Set([standardFloor.id])
-  );
+  const [activeFloorId, setActiveFloorId] = useState<string>(standardFloor.id);
+  const [chipsExpanded, setChipsExpanded] = useState(false);
   const [selectedMarkerPop, setSelectedMarkerPop] = useState<{
     floorId: string;
     floorName: string;
@@ -582,7 +174,9 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
       let unmountedCount = 0;
       let anomalyCount = 0;
 
-      const analyzedMarkers: AnalyzedMarker[] = [];
+      const markerStates: FloorPlanHotspotConfig['markerStates'] = {};
+      const analyzedByMarkerId: Record<string, AnalyzedMarker> = {};
+
       for (const m of fl.markers) {
         if (m.ignored) continue;
         const normCode = normalizeCode(m.code) || m.code;
@@ -619,7 +213,8 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
 
         if (anomaly !== null) anomalyCount += 1;
 
-        analyzedMarkers.push({
+        markerStates[m.id] = { isMounted, anomaly };
+        analyzedByMarkerId[m.id] = {
           marker: m,
           normCode,
           effUnit,
@@ -630,7 +225,7 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
           matchedAlloc,
           isLocalOverride,
           anomaly,
-        });
+        };
       }
 
       totalMounted += mountedCount * effectiveMult;
@@ -647,7 +242,8 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
       return {
         floor: fl,
         effectiveMult,
-        analyzedMarkers,
+        markerStates,
+        analyzedByMarkerId,
         mountedCount,
         unmountedCount,
         anomalyCount,
@@ -661,12 +257,64 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
       totalMountedMarkers: totalMounted,
       totalAnomalies: totalAnom,
     };
-  }, [standardFloor, nonStandardFloors, scheduleDict, billingItem, billingItems, computed.space_bases.standard_floors]);
+  }, [
+    standardFloor,
+    nonStandardFloors,
+    scheduleDict,
+    billingItem,
+    billingItems,
+    computed.space_bases.standard_floors,
+  ]);
 
-  const visibleAnalyses = useMemo(() => {
+  const activeAnalysis = useMemo(
+    () =>
+      floorAnalyses.find((a) => a.floor.id === activeFloorId) ||
+      floorAnalyses[0] ||
+      null,
+    [floorAnalyses, activeFloorId]
+  );
+
+  const switcherAnalyses = useMemo(() => {
     if (filterMode === 'all') return floorAnalyses;
-    return floorAnalyses.filter((a) => a.anomalyCount > 0 || a.mountedCount === 0);
+    const filtered = floorAnalyses.filter(
+      (a) => a.anomalyCount > 0 || a.mountedCount === 0
+    );
+    return filtered.length > 0 ? filtered : floorAnalyses;
   }, [floorAnalyses, filterMode]);
+
+  const hotspotConfig = useMemo<FloorPlanHotspotConfig | undefined>(() => {
+    if (!activeAnalysis) return undefined;
+    return {
+      markerStates: activeAnalysis.markerStates,
+      filterMode,
+      onClickMarker: (marker, clientX, clientY) => {
+        const am = activeAnalysis.analyzedByMarkerId[marker.id];
+        if (!am) return;
+        const popW = 280;
+        const popH = 290;
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+        const left = Math.max(8, Math.min(clientX - popW / 2, vw - popW - 8));
+        const top =
+          clientY + 12 + popH > vh
+            ? Math.max(8, clientY - popH - 12)
+            : clientY + 12;
+        setPopScope(am.isLocalOverride ? 'single' : 'code');
+        setPopMode(
+          am.matchedAlloc?.perimeterMode ??
+            inferDefaultPerimeterModeForBillingItem(billingItem)
+        );
+        setPopMult(am.matchedAlloc?.multiplier ?? 1);
+        setSelectedMarkerPop({
+          floorId: activeAnalysis.floor.id,
+          floorName: activeAnalysis.floor.name,
+          am,
+          top,
+          left,
+        });
+      },
+    };
+  }, [activeAnalysis, filterMode, billingItem]);
 
   if (!open) return null;
 
@@ -674,15 +322,15 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-[1px]"
       onClick={onClose}
     >
       <aside
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl h-full bg-slate-900 border-l border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-4xl h-full bg-slate-900 border-l border-slate-800 shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2 bg-slate-950/70">
+        <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2 bg-slate-950/80 shrink-0">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <Layers className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -709,14 +357,14 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
           </button>
         </div>
 
-        {/* Filter & Legend Bar */}
-        <div className="px-4 py-2.5 border-b border-slate-800/80 bg-slate-900/90 space-y-2">
+        {/* Filter, Legend & Floor Switcher */}
+        <div className="px-3 sm:px-4 py-2 border-b border-slate-800/80 bg-slate-900/95 space-y-2 shrink-0">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="inline-flex rounded-xl bg-slate-950 border border-slate-800 p-0.5">
               <button
                 type="button"
                 onClick={() => setFilterMode('all')}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition ${
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition ${
                   filterMode === 'all'
                     ? 'bg-sky-500 text-slate-950'
                     : 'text-slate-400 hover:text-white'
@@ -727,91 +375,148 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => setFilterMode('anomaly')}
-                className={`px-3 py-1 rounded-lg text-xs font-bold transition inline-flex items-center gap-1 ${
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition inline-flex items-center gap-1 ${
                   filterMode === 'anomaly'
                     ? 'bg-amber-400 text-slate-950'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <AlertTriangle className="w-3.5 h-3.5" />
-                僅異常（疑似漏掛／誤掛 {totalAnomalies}）
+                僅異常（{totalAnomalies}）
               </button>
             </div>
-            <span className="text-[10.5px] text-slate-400">
-              標準層合併 1 張 · 非標準層各自 1 張（展開即載入）
-            </span>
+
+            <div className="flex items-center gap-2.5 flex-wrap text-[10.5px] text-slate-300">
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-emerald-200" />
+                已掛載
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-full bg-slate-800 border border-slate-500" />
+                未掛載（灰暗）
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-full border-2 border-dashed border-amber-400" />
+                疑似漏掛
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-full border-2 border-dashed border-rose-400" />
+                局部／不一致
+              </span>
+            </div>
           </div>
 
-          <div className="flex items-center gap-3 flex-wrap text-[10.5px] text-slate-300">
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-emerald-200" />
-              已掛載高亮
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-full bg-slate-800 border border-slate-500" />
-              未掛載灰暗（可點選補掛）
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-full border-2 border-dashed border-amber-400" />
-              疑似漏掛
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-full border-2 border-dashed border-rose-400" />
-              局部／不一致
-            </span>
+          {/* Horizontal Floor Switcher (All floors always listed) */}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            {switcherAnalyses.map((a) => {
+              const isActive = activeAnalysis?.floor.id === a.floor.id;
+              return (
+                <button
+                  key={a.floor.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveFloorId(a.floor.id);
+                    setSelectedMarkerPop(null);
+                  }}
+                  className={`shrink-0 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition flex items-center gap-1.5 ${
+                    isActive
+                      ? 'bg-emerald-500/20 border-emerald-400 text-white shadow'
+                      : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <span>{a.floor.is_standard ? '標準層' : a.floor.name}</span>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    ×{a.effectiveMult}
+                  </span>
+                  {a.mountedCount === 0 ? (
+                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 text-[9.5px]">
+                      無此編號
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9.5px] font-mono">
+                      {a.mountedCount}點
+                    </span>
+                  )}
+                  {a.anomalyCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9.5px] font-mono">
+                      異常{a.anomalyCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        {/* Scrollable Floor Cards */}
-        <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-2.5">
-          {visibleAnalyses.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-800 py-12 text-center text-xs text-slate-400">
-              目前沒有偵測到疑似漏掛或不一致的樓層。
-            </div>
-          ) : (
-            visibleAnalyses.map((analysis) => {
-              const isExpanded = expandedFloorIds.has(analysis.floor.id);
-              return (
-                <FloorHotspotCard
-                  key={analysis.floor.id}
-                  analysis={analysis}
-                  expanded={isExpanded}
-                  filterMode={filterMode}
-                  onToggleExpand={() => {
-                    setExpandedFloorIds((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(analysis.floor.id)) next.delete(analysis.floor.id);
-                      else next.add(analysis.floor.id);
-                      return next;
-                    });
-                  }}
-                  onSelectMarker={(am, clientX, clientY) => {
-                    const popW = 280;
-                    const popH = 290;
-                    const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
-                    const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-                    const left = Math.max(8, Math.min(clientX - popW / 2, vw - popW - 8));
-                    const top =
-                      clientY + 12 + popH > vh
-                        ? Math.max(8, clientY - popH - 12)
-                        : clientY + 12;
-                    setPopScope(am.isLocalOverride ? 'single' : 'code');
-                    setPopMode(
-                      am.matchedAlloc?.perimeterMode ??
-                        inferDefaultPerimeterModeForBillingItem(billingItem)
-                    );
-                    setPopMult(am.matchedAlloc?.multiplier ?? 1);
-                    setSelectedMarkerPop({
-                      floorId: analysis.floor.id,
-                      floorName: analysis.floor.name,
-                      am,
-                      top,
-                      left,
-                    });
-                  }}
-                />
-              );
-            })
+        {/* Single Active Floor Map (Reuses FloorPlanTab directly for sharp vector basemap + pinch-zoom + pan + CAD layers) */}
+        <div className="flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-3 space-y-2">
+          {activeAnalysis && hotspotConfig && (
+            <>
+              <FloorPlanTab
+                key={activeAnalysis.floor.id}
+                floor={activeAnalysis.floor}
+                allFloors={[standardFloor, ...nonStandardFloors]}
+                unitsList={unitsList}
+                scheduleDict={scheduleDict}
+                billingItems={billingItems}
+                customCategories={customCategories}
+                allCategories={allCategories}
+                spaceBases={computed.space_bases}
+                onUpdateFloor={(updater) =>
+                  onUpdateFloor?.(activeAnalysis.floor.id, updater)
+                }
+                onAddUnit={() => {}}
+                hotspotConfig={hotspotConfig}
+              />
+
+              {/* Collapsible Mounted Code Chips */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/90 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setChipsExpanded((v) => !v)}
+                  className="w-full px-3 py-2 flex items-center justify-between text-xs font-bold text-slate-200 hover:bg-slate-900/70 transition"
+                >
+                  <span className="flex items-center gap-2">
+                    <span>
+                      本層（{activeAnalysis.floor.name}）已掛載編號：
+                      {activeAnalysis.mountedCodeChips.length} 種 · 共{' '}
+                      {activeAnalysis.mountedTotalQty} 樘
+                    </span>
+                    {activeAnalysis.mountedCount === 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px]">
+                        無此編號
+                      </span>
+                    )}
+                  </span>
+                  {chipsExpanded ? (
+                    <ChevronUp className="w-4 h-4 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-400" />
+                  )}
+                </button>
+                {chipsExpanded && (
+                  <div className="px-3 pb-2.5 pt-1 border-t border-slate-800/80 flex flex-wrap gap-1.5">
+                    {activeAnalysis.mountedCodeChips.length === 0 ? (
+                      <span className="text-[11px] text-slate-500">
+                        本層目前沒有掛載此請款工項的編號（可點擊圖面灰暗標點補掛）。
+                      </span>
+                    ) : (
+                      activeAnalysis.mountedCodeChips.map((c) => (
+                        <span
+                          key={c.code}
+                          className="px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/35 text-[10.5px] font-mono text-emerald-200"
+                        >
+                          <strong className="text-white">{c.code}</strong> ×{c.perFloor}
+                          {activeAnalysis.effectiveMult > 1
+                            ? ` (×${activeAnalysis.effectiveMult}=${c.total})`
+                            : ''}
+                        </span>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
           )}
         </div>
       </aside>

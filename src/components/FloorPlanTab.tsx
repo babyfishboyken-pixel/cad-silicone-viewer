@@ -152,6 +152,18 @@ function classifySpaceLabel(name: string): SpaceCategoryKey {
 
 const TAN_1_DEG = Math.tan(Math.PI / 180); // ~0.017455
 
+export interface FloorPlanHotspotConfig {
+  markerStates: Record<
+    string,
+    {
+      isMounted: boolean;
+      anomaly: 'missed' | 'mis_mounted' | null;
+    }
+  >;
+  filterMode: 'all' | 'anomaly';
+  onClickMarker: (marker: FloorMarker, clientX: number, clientY: number) => void;
+}
+
 interface FloorPlanTabProps {
   floor: FloorPlanData;
   /** All floors (standard + non-standard) for exact full-project occurrence counts & toast feedback */
@@ -188,6 +200,7 @@ interface FloorPlanTabProps {
   engineBaseUrl?: string;
   apiSecret?: string;
   triggerCategoryAuditNonce?: number;
+  hotspotConfig?: FloorPlanHotspotConfig;
 }
 
 export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
@@ -217,7 +230,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   engineBaseUrl,
   apiSecret,
   triggerCategoryAuditNonce,
+  hotspotConfig,
 }) => {
+  const isHotspotMode = Boolean(hotspotConfig);
   const [toolMode, setToolMode] = useState<ToolMode>('browse');
   const [displayMode, setDisplayMode] = useState<'code' | 'category'>('code');
   const [stampCategory, setStampCategory] = useState<DoorCategory | null>(null);
@@ -2275,7 +2290,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     (m) => {
       openMarkerSpeechBubble(m, undefined, false);
     },
-    { enabled: toolMode === 'browse' && !stampCategory && !layoffMode }
+    { enabled: !isHotspotMode && toolMode === 'browse' && !stampCategory && !layoffMode }
   );
 
   // =========================================================================
@@ -2844,6 +2859,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       }
     >
       {/* MINIMAL TOP HEADER BAR (Standard / Non-Standard / Fullscreen — ONLY Floor Title, Plan Name, Floor Multiplier, & Code/Category Mode Toggle) */}
+      {!isHotspotMode && (
       <div className="rounded-2xl bg-slate-900/95 border border-slate-800 px-3 py-2 sm:px-3.5 sm:py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
         {/* Left: Floor Title + Plan Name */}
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -2997,6 +3013,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           )}
         </div>
       </div>
+      )}
 
       {/* Main Container: Full-width 2D Map on Top + Full-width Matrix/Cards Panel Below */}
       <div className={fullscreen ? 'flex-1 flex flex-col min-h-0 gap-2' : 'space-y-3.5'}>
@@ -3107,7 +3124,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             ref={canvasContainerRef}
             onContextMenu={(e) => e.preventDefault()}
             className={`no-select-touch relative rounded-2xl bg-[#070d19] border border-slate-800 overflow-hidden select-none ${
-              fullscreen ? 'flex-1 min-h-0' : 'h-[430px] sm:h-[520px] lg:h-[600px]'
+              fullscreen
+                ? 'flex-1 min-h-0'
+                : isHotspotMode
+                  ? 'h-[56vh] sm:h-[62vh] min-h-[340px]'
+                  : 'h-[430px] sm:h-[520px] lg:h-[600px]'
             }`}
           >
             <div ref={viewportTransformRef} className="relative w-full h-full">
@@ -3560,23 +3581,32 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 const shortCatLabel = getCategoryShortLabel(spec.category);
                 const shortCharLen = Array.from(shortCatLabel).length;
 
-                const baseRadius = isCatMode ? 12.2 : 10.5;
-                const activeRadius = isCatMode ? 14.5 : 13.5;
+                const hs = hotspotConfig
+                  ? hotspotConfig.markerStates[m.id] ?? { isMounted: false, anomaly: null }
+                  : null;
+                const baseRadius = hs
+                  ? hs.isMounted
+                    ? 7.4
+                    : 6.4
+                  : isCatMode
+                    ? 12.2
+                    : 10.5;
+                const activeRadius = hs ? baseRadius : isCatMode ? 14.5 : 13.5;
                 const r =
-                  (isSelected || isPressing || isCodeHighlighted || isDraftGlow
+                  (!hs && (isSelected || isPressing || isCodeHighlighted || isDraftGlow)
                     ? activeRadius
                     : baseRadius) * labelScale;
 
-                const isStamping = Boolean(stampCategory) && toolMode === 'browse';
+                const isStamping = !isHotspotMode && Boolean(stampCategory) && toolMode === 'browse';
                 const lpHandlers =
-                  toolMode === 'browse' && !isStamping && !layoffMode
+                  !isHotspotMode && toolMode === 'browse' && !isStamping && !layoffMode
                     ? bindMarkerLongPress(m.id, m, () => {
                         if (gestureRef.current.moved) return;
                         setHighlightedCode((prev) =>
                           prev && normalizeCode(prev) === normMarkerCode ? null : m.code
                         );
                       })
-                    : layoffMode && toolMode === 'browse'
+                    : !isHotspotMode && layoffMode && toolMode === 'browse'
                       ? {
                           onPointerDown: () => {
                             // Prevent LAYOFF from hiding a line underneath when user taps a door/window marker
@@ -3586,7 +3616,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       : {};
 
                 const stampHandlers =
-                  isStamping || toolMode === 'delete_marker'
+                  isHotspotMode || isStamping || toolMode === 'delete_marker'
                     ? {
                         onPointerDown: (e: React.PointerEvent) => {
                           if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -3628,7 +3658,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                             elapsed < 400
                           ) {
                             e.stopPropagation();
-                            if (toolMode === 'delete_marker') {
+                            if (hotspotConfig) {
+                              hotspotConfig.onClickMarker(m, e.clientX, e.clientY);
+                            } else if (toolMode === 'delete_marker') {
                               handleDeleteMarkerOnMap(m);
                             } else {
                               handleStampMarker(m);
@@ -3638,22 +3670,47 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       }
                     : {};
 
-                const circleFill = m.ignored
-                  ? '#334155'
-                  : isCatMode
-                    ? catPalette.fill
-                    : '#0f172a';
-                const circleStroke = isSelected
-                  ? '#ffffff'
-                  : isDraftGlow
-                    ? '#fde047'
+                const circleFill = hs
+                  ? hs.isMounted
+                    ? '#10b981'
+                    : '#1e293b'
+                  : m.ignored
+                    ? '#334155'
                     : isCatMode
-                      ? catPalette.stroke
-                      : unitCol;
-                const labelText = isCatMode ? shortCatLabel : m.code;
-                const labelFontSize = isCatMode
-                  ? (shortCharLen <= 1 ? 10.6 : shortCharLen === 2 ? 8.6 : 6.7) * labelScale
-                  : 8.2 * labelScale;
+                      ? catPalette.fill
+                      : '#0f172a';
+                const circleStroke = hs
+                  ? hs.anomaly === 'missed'
+                    ? '#f59e0b'
+                    : hs.anomaly === 'mis_mounted'
+                      ? '#f43f5e'
+                      : hs.isMounted
+                        ? '#a7f3d0'
+                        : '#64748b'
+                  : isSelected
+                    ? '#ffffff'
+                    : isDraftGlow
+                      ? '#fde047'
+                      : isCatMode
+                        ? catPalette.stroke
+                        : unitCol;
+                const labelText = hs ? m.code : isCatMode ? shortCatLabel : m.code;
+                const labelFontSize = hs
+                  ? (hs.isMounted ? 6.6 : 5.9) * labelScale
+                  : isCatMode
+                    ? (shortCharLen <= 1 ? 10.6 : shortCharLen === 2 ? 8.6 : 6.7) * labelScale
+                    : 8.2 * labelScale;
+                const markerOpacity = hs
+                  ? m.ignored
+                    ? 0.2
+                    : hotspotConfig?.filterMode === 'anomaly' && !hs.anomaly
+                      ? 0.25
+                      : hs.isMounted
+                        ? 1
+                        : 0.65
+                  : m.ignored
+                    ? 0.38
+                    : 1;
 
                 return (
                   <g
@@ -3665,17 +3722,35 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     {...lpHandlers}
                     {...stampHandlers}
                     className={`no-select-touch ${
-                      toolMode === 'browse' || toolMode === 'delete_marker'
+                      isHotspotMode || toolMode === 'browse' || toolMode === 'delete_marker'
                         ? 'cursor-pointer'
                         : 'pointer-events-none'
                     }`}
-                    opacity={m.ignored ? 0.38 : 1}
+                    opacity={markerOpacity}
                   >
                     <circle
-                      r={Math.max(r * 1.15, (18 * unitScale) / Math.max(zoom, MIN_ZOOM))}
+                      r={Math.max(r * 1.25, (18 * unitScale) / Math.max(zoom, MIN_ZOOM))}
                       fill="transparent"
                     />
-                    {(isCodeHighlighted || isDraftGlow || isSelected || isPressing) && (
+                    {hs && hs.isMounted && (
+                      <circle
+                        r={r * 1.32}
+                        fill="#10b981"
+                        fillOpacity={0.18}
+                        stroke="#34d399"
+                        strokeWidth={1.0 * labelScale}
+                      />
+                    )}
+                    {hs && hs.anomaly && (
+                      <circle
+                        r={r * 1.45}
+                        fill="none"
+                        stroke={hs.anomaly === 'missed' ? '#f59e0b' : '#f43f5e'}
+                        strokeWidth={1.6 * labelScale}
+                        strokeDasharray={`${2.6 * labelScale} ${1.8 * labelScale}`}
+                      />
+                    )}
+                    {!hs && (isCodeHighlighted || isDraftGlow || isSelected || isPressing) && (
                       <circle
                         r={r * (isSelected ? 2.15 : isPressing ? 1.95 : 1.65)}
                         fill={isDraftGlow ? '#fde047' : '#38bdf8'}
@@ -3689,13 +3764,31 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       r={r}
                       fill={circleFill}
                       stroke={circleStroke}
-                      strokeWidth={(isSelected || isDraftGlow ? 2.8 : 2.1) * labelScale}
+                      strokeWidth={
+                        (hs
+                          ? hs.isMounted || hs.anomaly
+                            ? 1.8
+                            : 1.2
+                          : isSelected || isDraftGlow
+                            ? 2.8
+                            : 2.1) * labelScale
+                      }
                     />
                     <text
                       y={0.5 * labelScale}
                       textAnchor="middle"
                       dominantBaseline="central"
-                      fill={m.ignored ? '#94a3b8' : isCatMode ? catPalette.text : '#f8fafc'}
+                      fill={
+                        hs
+                          ? hs.isMounted
+                            ? '#022c22'
+                            : '#cbd5e1'
+                          : m.ignored
+                            ? '#94a3b8'
+                            : isCatMode
+                              ? catPalette.text
+                              : '#f8fafc'
+                      }
                       fontSize={labelFontSize}
                       fontWeight="800"
                       fontFamily={isCatMode ? undefined : 'monospace'}
@@ -4629,6 +4722,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             {/* ============================================================= */}
             {/* RIGHT VERTICAL FLOATING COLUMN — Operation Modes + Category Stamp Palette */}
             {/* ============================================================= */}
+            {!isHotspotMode && (
             <div className="absolute right-2 top-3 bottom-3 z-20 flex flex-col items-end gap-1.5 pointer-events-none">
               <div
                 aria-label="操作模式工具列"
@@ -4857,8 +4951,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </div>
               )}
             </div>
+            )}
 
             {/* Compact Top-Center Mode Helper Pill OR Active Stamp Mode Status Bar */}
+            {!isHotspotMode && (
             <div
               className={`absolute top-2.5 left-16 ${
                 displayMode === 'category' ? 'right-[108px] sm:right-[118px]' : 'right-16'
@@ -4980,6 +5076,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </button>
               )}
             </div>
+            )}
 
             {/* Selected Drawn Zone Floating Action Bar (Browse mode only) */}
             {toolMode === 'browse' && selectedZone && (
@@ -5358,7 +5455,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         )}
 
         {/* BOTTOM: Full-width Door & Window Summary (Matrix Table Only; top Hide-All moved to Left Rail 👁️ 門窗顯示) */}
-        {!fullscreen && (
+        {!fullscreen && !isHotspotMode && (
           <div
             style={{ overflowAnchor: 'none' }}
             className="min-w-0 rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3"

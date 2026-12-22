@@ -2621,6 +2621,12 @@ export function App() {
             standardFloor={workspace.standard_floor}
             nonStandardFloors={workspace.non_standard_floors}
             scheduleDict={workspace.schedule_dict}
+            allCategories={allCategories}
+            onUpdateFloor={(floorId, updater) =>
+              floorId === workspace.standard_floor.id
+                ? handleUpdateStandardFloor(updater)
+                : handleUpdateNonStandardFloor(floorId, updater)
+            }
             onToggleHotspotAllocation={handleToggleHotspotAllocation}
           />
         )}

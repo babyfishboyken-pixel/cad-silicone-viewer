@@ -25,6 +25,7 @@ import type {
   BlockLinkMode,
   ComputedBillingRow,
   ComputedProjectResult,
+  DoorCategory,
   FloorPlanData,
   PerimeterMode,
   QuoteTemplate,
@@ -88,6 +89,8 @@ interface BillingTabProps {
   standardFloor?: FloorPlanData;
   nonStandardFloors?: FloorPlanData[];
   scheduleDict?: Record<string, ScheduleEntry>;
+  allCategories?: DoorCategory[];
+  onUpdateFloor?: (floorId: string, updater: (prev: FloorPlanData) => FloorPlanData) => void;
   onToggleHotspotAllocation?: (params: HotspotAllocationToggleParams) => void;
 }
 
@@ -111,6 +114,8 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   standardFloor,
   nonStandardFloors = [],
   scheduleDict = {},
+  allCategories = [],
+  onUpdateFloor,
   onToggleHotspotAllocation,
 }) => {
   const [activeSheetTab, setActiveSheetTab] = useState<'summary' | string>('summary');
@@ -2029,8 +2034,11 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             standardFloor={standardFloor}
             nonStandardFloors={nonStandardFloors}
             scheduleDict={scheduleDict}
+            unitsList={unitsList}
+            allCategories={allCategories}
             customCategories={customCategories}
             onClose={() => setHotspotOpen(false)}
+            onUpdateFloor={onUpdateFloor}
             onToggleAllocation={onToggleHotspotAllocation}
           />
         )}
