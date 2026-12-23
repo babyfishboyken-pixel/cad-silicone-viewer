@@ -5,6 +5,20 @@ export interface PdfOverlayMatrix {
   f: number;
 }
 
+export interface PdfOverlayAdjust {
+  offsetX: number;
+  offsetY: number;
+  scaleFactor: number;
+  rotationDeg: number;
+}
+
+export const DEFAULT_PDF_OVERLAY_ADJUST: PdfOverlayAdjust = {
+  offsetX: 0,
+  offsetY: 0,
+  scaleFactor: 1,
+  rotationDeg: 0,
+};
+
 export interface FloorPdfBasemapRecord {
   key: string; // `${projectId}::${floorId}`
   projectId: string;
@@ -17,6 +31,7 @@ export interface FloorPdfBasemapRecord {
   imageWidth: number;
   imageHeight: number;
   transform: PdfOverlayMatrix;
+  adjust?: PdfOverlayAdjust;
   visible: boolean;
   opacity: number; // 0.15..1.0
   updatedAt: number;
@@ -177,6 +192,41 @@ export function solveTwoPointOverlayMatrix(
     scale,
     rotationDeg,
   };
+}
+
+/**
+ * Applies fine-tune offset, center-anchored scaleFactor, and rotationDeg
+ * on top of the 2-point similarity matrix so scaling/rotating never drifts the image center.
+ */
+export function composePdfOverlayMatrix(
+  base: PdfOverlayMatrix,
+  imageWidth: number,
+  imageHeight: number,
+  adjust?: PdfOverlayAdjust
+): PdfOverlayMatrix {
+  if (!adjust) return base;
+  const s = Number.isFinite(adjust.scaleFactor) && adjust.scaleFactor > 0 ? adjust.scaleFactor : 1;
+  const rad = ((Number.isFinite(adjust.rotationDeg) ? adjust.rotationDeg : 0) * Math.PI) / 180;
+  const ox = Number.isFinite(adjust.offsetX) ? adjust.offsetX : 0;
+  const oy = Number.isFinite(adjust.offsetY) ? adjust.offsetY : 0;
+
+  if (s === 1 && rad === 0 && ox === 0 && oy === 0) {
+    return base;
+  }
+
+  const cxPdf = imageWidth / 2;
+  const cyPdf = imageHeight / 2;
+  const cx = base.a * cxPdf - base.b * cyPdf + base.e;
+  const cy = base.b * cxPdf + base.a * cyPdf + base.f;
+
+  const ka = s * Math.cos(rad);
+  const kb = s * Math.sin(rad);
+  const a = ka * base.a - kb * base.b;
+  const b = kb * base.a + ka * base.b;
+  const e = cx + ox - (a * cxPdf - b * cyPdf);
+  const f = cy + oy - (b * cxPdf + a * cyPdf);
+
+  return { a, b, e, f };
 }
 
 let workerInitialized = false;

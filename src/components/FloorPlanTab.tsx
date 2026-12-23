@@ -75,10 +75,13 @@ import {
   isSubStandardOutdated,
 } from '../utils/standardFloorAlignment';
 import {
+  composePdfOverlayMatrix,
+  DEFAULT_PDF_OVERLAY_ADJUST,
   deleteFloorPdfBasemap,
   getFloorPdfBasemap,
   saveFloorPdfBasemap,
   type FloorPdfBasemapRecord,
+  type PdfOverlayAdjust,
 } from '../utils/floorPdfBasemapCache';
 import { FloorPdfOverlayModal } from './FloorPdfOverlayModal';
 import {
@@ -282,8 +285,16 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [pdfOverlayUrl, setPdfOverlayUrl] = useState<string | null>(null);
   const [pdfOverlayModalOpen, setPdfOverlayModalOpen] = useState(false);
   const [pdfOverlayInitialFile, setPdfOverlayInitialFile] = useState<File | null>(null);
+  const [pdfAdjustOpen, setPdfAdjustOpen] = useState(false);
+  const [pdfAdjustStepMode, setPdfAdjustStepMode] = useState<'coarse' | 'fine'>('fine');
+  const [pdfScaleDraft, setPdfScaleDraft] = useState('100.0');
   const pdfOverlayFileInputRef = useRef<HTMLInputElement | null>(null);
   const pdfOpacitySaveTimerRef = useRef<number | null>(null);
+  const pdfAdjustSaveTimerRef = useRef<number | null>(null);
+  const pdfOverlayRecordRef = useRef<FloorPdfBasemapRecord | null>(null);
+  pdfOverlayRecordRef.current = pdfOverlayRecord;
+  const pdfRepeatDelayRef = useRef<number | null>(null);
+  const pdfRepeatIntervalRef = useRef<number | null>(null);
 
   const effectiveProjectKey = projectName?.trim() || 'default_project';
 
@@ -317,12 +328,82 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   }, [pdfOverlayRecord?.imageBlob]);
 
   useEffect(() => {
+    const sf = pdfOverlayRecord?.adjust?.scaleFactor ?? 1;
+    setPdfScaleDraft((sf * 100).toFixed(1));
+  }, [pdfOverlayRecord?.adjust?.scaleFactor, pdfOverlayRecord?.key]);
+
+  const stopPdfRepeatAdjust = useCallback(() => {
+    if (pdfRepeatDelayRef.current !== null) {
+      window.clearTimeout(pdfRepeatDelayRef.current);
+      pdfRepeatDelayRef.current = null;
+    }
+    if (pdfRepeatIntervalRef.current !== null) {
+      window.clearInterval(pdfRepeatIntervalRef.current);
+      pdfRepeatIntervalRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
     return () => {
       if (pdfOpacitySaveTimerRef.current !== null) {
         window.clearTimeout(pdfOpacitySaveTimerRef.current);
       }
+      if (pdfAdjustSaveTimerRef.current !== null) {
+        window.clearTimeout(pdfAdjustSaveTimerRef.current);
+      }
+      stopPdfRepeatAdjust();
     };
-  }, []);
+  }, [stopPdfRepeatAdjust]);
+
+  const applyPdfOverlayAdjust = useCallback(
+    (updater: (prev: PdfOverlayAdjust) => PdfOverlayAdjust, immediateSave = false) => {
+      const current = pdfOverlayRecordRef.current;
+      if (!current) return;
+      const baseAdj = current.adjust ?? DEFAULT_PDF_OVERLAY_ADJUST;
+      const nextAdj = updater(baseAdj);
+      const nextRec: FloorPdfBasemapRecord = {
+        ...current,
+        adjust: {
+          offsetX: Number.isFinite(nextAdj.offsetX) ? nextAdj.offsetX : 0,
+          offsetY: Number.isFinite(nextAdj.offsetY) ? nextAdj.offsetY : 0,
+          scaleFactor: Math.min(5, Math.max(0.1, Number.isFinite(nextAdj.scaleFactor) ? nextAdj.scaleFactor : 1)),
+          rotationDeg: Number.isFinite(nextAdj.rotationDeg) ? nextAdj.rotationDeg : 0,
+        },
+        updatedAt: Date.now(),
+      };
+      pdfOverlayRecordRef.current = nextRec;
+      setPdfOverlayRecord(nextRec);
+      if (pdfAdjustSaveTimerRef.current !== null) {
+        window.clearTimeout(pdfAdjustSaveTimerRef.current);
+        pdfAdjustSaveTimerRef.current = null;
+      }
+      if (immediateSave) {
+        void saveFloorPdfBasemap(nextRec);
+      } else {
+        pdfAdjustSaveTimerRef.current = window.setTimeout(() => {
+          pdfAdjustSaveTimerRef.current = null;
+          void saveFloorPdfBasemap(nextRec);
+        }, 200);
+      }
+    },
+    []
+  );
+
+  const startPdfRepeatAdjust = useCallback(
+    (stepFn: () => void) => {
+      stopPdfRepeatAdjust();
+      stepFn();
+      pdfRepeatDelayRef.current = window.setTimeout(() => {
+        pdfRepeatIntervalRef.current = window.setInterval(stepFn, 65);
+      }, 320);
+    },
+    [stopPdfRepeatAdjust]
+  );
+
+  const handleResetPdfOverlayAdjust = () => {
+    applyPdfOverlayAdjust(() => ({ ...DEFAULT_PDF_OVERLAY_ADJUST }), true);
+    onNotify?.('info', '已重設底圖微調至兩點對齊初始位置');
+  };
 
   const handleTogglePdfOverlayVisible = () => {
     if (!pdfOverlayRecord) return;
@@ -3146,6 +3227,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   </label>
                   <button
                     type="button"
+                    onClick={() => setPdfAdjustOpen((v) => !v)}
+                    className={`px-1.5 py-0.5 rounded font-bold transition ${
+                      pdfAdjustOpen
+                        ? 'bg-amber-500/25 border border-amber-400/60 text-amber-200'
+                        : 'bg-slate-800 hover:bg-slate-700 text-amber-300'
+                    }`}
+                    title="展開／收合 XY 位移、縮放與旋轉微調面板"
+                  >
+                    微調
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setPdfOverlayInitialFile(null);
                       setPdfOverlayModalOpen(true);
@@ -3419,6 +3512,201 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             </div>
           )}
 
+          {/* Non-blocking Compact PDF Basemap Fine-Tune Strip */}
+          {!isHotspotMode && pdfOverlayRecord && pdfAdjustOpen && (() => {
+            const adj = pdfOverlayRecord.adjust ?? DEFAULT_PDF_OVERLAY_ADJUST;
+            const span = Math.max(vbWidth, vbHeight, 100);
+            const xyStep = pdfAdjustStepMode === 'coarse' ? span * 0.005 : span * 0.0005;
+            const scaleStep = pdfAdjustStepMode === 'coarse' ? 0.01 : 0.001;
+            const rotStep = pdfAdjustStepMode === 'coarse' ? 0.5 : 0.1;
+
+            const holdHandlers = (fn: () => void) => ({
+              onPointerDown: (e: React.PointerEvent) => {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                e.preventDefault();
+                startPdfRepeatAdjust(fn);
+              },
+              onPointerUp: stopPdfRepeatAdjust,
+              onPointerLeave: stopPdfRepeatAdjust,
+              onPointerCancel: stopPdfRepeatAdjust,
+              onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
+            });
+
+            return (
+              <div className="rounded-xl bg-slate-950/95 border border-amber-500/40 px-2.5 py-2 flex flex-wrap items-center gap-2 text-[11px]">
+                <div className="flex items-center gap-1 rounded-lg bg-slate-900 border border-slate-700 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setPdfAdjustStepMode('coarse')}
+                    className={`px-2 py-0.5 rounded font-bold ${
+                      pdfAdjustStepMode === 'coarse'
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    粗調
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPdfAdjustStepMode('fine')}
+                    className={`px-2 py-0.5 rounded font-bold ${
+                      pdfAdjustStepMode === 'fine'
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    細調
+                  </button>
+                </div>
+
+                {/* XY Offset Controls */}
+                <div className="flex items-center gap-1 bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-1">
+                  <span className="text-slate-400 font-semibold mr-0.5">位移</span>
+                  <button
+                    type="button"
+                    {...holdHandlers(() =>
+                      applyPdfOverlayAdjust((p) => ({ ...p, offsetX: p.offsetX - xyStep }))
+                    )}
+                    className="no-select-touch w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold"
+                    title="左移"
+                  >
+                    ←
+                  </button>
+                  <button
+                    type="button"
+                    {...holdHandlers(() =>
+                      applyPdfOverlayAdjust((p) => ({ ...p, offsetY: p.offsetY - xyStep }))
+                    )}
+                    className="no-select-touch w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold"
+                    title="上移"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    {...holdHandlers(() =>
+                      applyPdfOverlayAdjust((p) => ({ ...p, offsetY: p.offsetY + xyStep }))
+                    )}
+                    className="no-select-touch w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold"
+                    title="下移"
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    {...holdHandlers(() =>
+                      applyPdfOverlayAdjust((p) => ({ ...p, offsetX: p.offsetX + xyStep }))
+                    )}
+                    className="no-select-touch w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold"
+                    title="右移"
+                  >
+                    →
+                  </button>
+                  <span className="font-mono text-[10px] text-slate-300 ml-1 whitespace-nowrap">
+                    X:{adj.offsetX >= 0 ? '+' : ''}
+                    {adj.offsetX.toFixed(1)} Y:{adj.offsetY >= 0 ? '+' : ''}
+                    {adj.offsetY.toFixed(1)}
+                  </span>
+                </div>
+
+                {/* Center-Anchored Scale Controls */}
+                <div className="flex items-center gap-1 bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-1">
+                  <span className="text-slate-400 font-semibold">縮放</span>
+                  <button
+                    type="button"
+                    {...holdHandlers(() =>
+                      applyPdfOverlayAdjust((p) => ({
+                        ...p,
+                        scaleFactor: Math.max(0.1, p.scaleFactor - scaleStep),
+                      }))
+                    )}
+                    className="no-select-touch w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold"
+                    title={pdfAdjustStepMode === 'coarse' ? '-1%' : '-0.1%'}
+                  >
+                    −
+                  </button>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={pdfScaleDraft}
+                    onChange={(e) => setPdfScaleDraft(e.target.value)}
+                    onBlur={() => {
+                      const v = Number(pdfScaleDraft);
+                      if (Number.isFinite(v) && v > 0) {
+                        applyPdfOverlayAdjust((p) => ({ ...p, scaleFactor: v / 100 }), true);
+                      } else {
+                        setPdfScaleDraft((adj.scaleFactor * 100).toFixed(1));
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                    }}
+                    className="w-14 text-center font-mono text-[11px] bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-emerald-300"
+                    aria-label="底圖縮放百分比"
+                  />
+                  <span className="text-slate-400">%</span>
+                  <button
+                    type="button"
+                    {...holdHandlers(() =>
+                      applyPdfOverlayAdjust((p) => ({
+                        ...p,
+                        scaleFactor: Math.min(5, p.scaleFactor + scaleStep),
+                      }))
+                    )}
+                    className="no-select-touch w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold"
+                    title={pdfAdjustStepMode === 'coarse' ? '+1%' : '+0.1%'}
+                  >
+                    +
+                  </button>
+                </div>
+
+                {/* Rotation Fine-Tune */}
+                <div className="flex items-center gap-1 bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-1">
+                  <span className="text-slate-400 font-semibold">旋轉</span>
+                  <button
+                    type="button"
+                    {...holdHandlers(() =>
+                      applyPdfOverlayAdjust((p) => ({
+                        ...p,
+                        rotationDeg: p.rotationDeg - rotStep,
+                      }))
+                    )}
+                    className="no-select-touch w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold"
+                    title={`-${rotStep}°`}
+                  >
+                    ↺
+                  </button>
+                  <span className="font-mono text-[10.5px] text-sky-300 w-12 text-center">
+                    {adj.rotationDeg >= 0 ? '+' : ''}
+                    {adj.rotationDeg.toFixed(1)}°
+                  </span>
+                  <button
+                    type="button"
+                    {...holdHandlers(() =>
+                      applyPdfOverlayAdjust((p) => ({
+                        ...p,
+                        rotationDeg: p.rotationDeg + rotStep,
+                      }))
+                    )}
+                    className="no-select-touch w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold"
+                    title={`+${rotStep}°`}
+                  >
+                    ↻
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleResetPdfOverlayAdjust}
+                  className="ml-auto px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 font-bold inline-flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  重設微調
+                </button>
+              </div>
+            );
+          })()}
+
           {/* 2D SVG Architectural Canvas */}
           <div
             ref={canvasContainerRef}
@@ -3432,23 +3720,31 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             }`}
           >
             <div ref={viewportTransformRef} className="relative w-full h-full">
-              {pdfOverlayRecord?.visible && pdfOverlayUrl && (
-                <svg
-                  viewBox={`${curMinX} ${curMinY} ${curW} ${curH}`}
-                  preserveAspectRatio="xMidYMid meet"
-                  className="absolute inset-0 w-full h-full pointer-events-none z-0"
-                >
-                  <image
-                    href={pdfOverlayUrl}
-                    x={0}
-                    y={0}
-                    width={pdfOverlayRecord.imageWidth}
-                    height={pdfOverlayRecord.imageHeight}
-                    opacity={pdfOverlayRecord.opacity}
-                    transform={`matrix(${pdfOverlayRecord.transform.a} ${pdfOverlayRecord.transform.b} ${-pdfOverlayRecord.transform.b} ${pdfOverlayRecord.transform.a} ${pdfOverlayRecord.transform.e} ${pdfOverlayRecord.transform.f})`}
-                  />
-                </svg>
-              )}
+              {pdfOverlayRecord?.visible && pdfOverlayUrl && (() => {
+                const m = composePdfOverlayMatrix(
+                  pdfOverlayRecord.transform,
+                  pdfOverlayRecord.imageWidth,
+                  pdfOverlayRecord.imageHeight,
+                  pdfOverlayRecord.adjust
+                );
+                return (
+                  <svg
+                    viewBox={`${curMinX} ${curMinY} ${curW} ${curH}`}
+                    preserveAspectRatio="xMidYMid meet"
+                    className="absolute inset-0 w-full h-full pointer-events-none z-0"
+                  >
+                    <image
+                      href={pdfOverlayUrl}
+                      x={0}
+                      y={0}
+                      width={pdfOverlayRecord.imageWidth}
+                      height={pdfOverlayRecord.imageHeight}
+                      opacity={pdfOverlayRecord.opacity}
+                      transform={`matrix(${m.a} ${m.b} ${-m.b} ${m.a} ${m.e} ${m.f})`}
+                    />
+                  </svg>
+                );
+              })()}
               <canvas
                 ref={basemapCanvasRef}
                 className="absolute inset-0 w-full h-full pointer-events-none z-[5]"
