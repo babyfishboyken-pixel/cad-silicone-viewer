@@ -252,10 +252,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [pruneModalOpen, setPruneModalOpen] = useState(false);
   const [pendingDeleteMarker, setPendingDeleteMarker] = useState<FloorMarker | null>(null);
   const [addSpaceDraft, setAddSpaceDraft] = useState<{ point: Point2D; name: string } | null>(null);
-  const [pendingDeleteSpace, setPendingDeleteSpace] = useState<{
-    index: number;
-    name: string;
-  } | null>(null);
+  const [pendingDeleteSpace, setPendingDeleteSpace] = useState<
+    | { kind: 'space'; index: number; name: string }
+    | { kind: 'bath'; bathId: string; name: string; unit: string }
+    | null
+  >(null);
 
   // AI Audit state (shared drawer for current & future audit check types)
   const [auditScopeUnit, setAuditScopeUnit] = useState<'ALL' | string>('ALL');
@@ -3441,9 +3442,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       data-cad-y={sp.y}
                       transform={`translate(${exactX}, ${exactY})`}
                       onClick={(e) => {
-                        if (toolMode !== 'delete_space') return;
+                        if (toolMode !== 'delete_space' || gestureRef.current.moved) return;
                         e.stopPropagation();
-                        setPendingDeleteSpace({ index: idx, name: sp.name });
+                        setPendingDeleteSpace({ kind: 'space', index: idx, name: sp.name });
                       }}
                       className={
                         toolMode === 'delete_space'
@@ -3451,6 +3452,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           : 'pointer-events-none select-none'
                       }
                     >
+                      {toolMode === 'delete_space' && (
+                        <rect
+                          x={-pillW * 0.78}
+                          y={-pillH * 0.85}
+                          width={pillW * 1.56}
+                          height={pillH * 1.7}
+                          fill="transparent"
+                        />
+                      )}
                       <rect
                         x={-pillW / 2}
                         y={-pillH / 2}
@@ -3480,8 +3490,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 {/* Bathroom Space Badges — 100% PINNED TO EXACT CAD COORDINATES (ZERO DRIFT) */}
                 {labelVis.bath &&
                   floor.bathrooms.map((b) => {
-                    if (b.deleted && !showDeletedBaths && !highlightBaths) return null;
+                    if (b.deleted && (toolMode === 'delete_space' || (!showDeletedBaths && !highlightBaths))) {
+                      return null;
+                    }
                     const effUnit = getEffectiveBathroomUnit(b, floor.zones);
+                    const isDeleteSpaceMode = toolMode === 'delete_space';
                     const isSelected = selectedBathId === b.id;
                     const isDraftGlow = draftHighlightIds.bathIds.has(b.id);
                     const exactX = b.x;
@@ -3490,29 +3503,42 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
                     const fillCol = b.deleted
                       ? '#475569'
-                      : highlightBaths
-                        ? '#f59e0b'
-                        : '#1e3a8a';
+                      : isDeleteSpaceMode
+                        ? '#881337'
+                        : highlightBaths
+                          ? '#f59e0b'
+                          : '#1e3a8a';
                     const fillOpacity = b.deleted
                       ? 0.48
-                      : highlightBaths
-                        ? 0.94
-                        : 0.62;
+                      : isDeleteSpaceMode
+                        ? 0.85
+                        : highlightBaths
+                          ? 0.94
+                          : 0.62;
                     const strokeCol = isSelected
                       ? '#ffffff'
-                      : isDraftGlow
-                        ? '#fde047'
-                        : highlightBaths
-                          ? b.deleted
-                            ? '#94a3b8'
-                            : '#fef08a'
-                          : '#93c5fd';
-                    const strokeOpacity = isSelected || isDraftGlow || highlightBaths ? 0.95 : 0.6;
+                      : isDeleteSpaceMode
+                        ? '#fda4af'
+                        : isDraftGlow
+                          ? '#fde047'
+                          : highlightBaths
+                            ? b.deleted
+                              ? '#94a3b8'
+                              : '#fef08a'
+                            : '#93c5fd';
+                    const strokeOpacity =
+                      isSelected || isDeleteSpaceMode || isDraftGlow || highlightBaths ? 0.95 : 0.6;
                     const textCol = b.deleted
                       ? '#cbd5e1'
-                      : highlightBaths
-                        ? '#0f172a'
-                        : '#dbeafe';
+                      : isDeleteSpaceMode
+                        ? '#ffe4e6'
+                        : highlightBaths
+                          ? '#0f172a'
+                          : '#dbeafe';
+
+                    const canClickBath =
+                      (isDeleteSpaceMode && !b.deleted) ||
+                      (toolMode === 'browse' && !stampCategory && !layoffMode);
 
                     return (
                       <g
@@ -3523,15 +3549,35 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         data-cad-y={b.y}
                         transform={`translate(${exactX}, ${exactY})`}
                         onClick={(ev) => {
-                          if (toolMode !== 'browse' || stampCategory || layoffMode || gestureRef.current.moved) return;
+                          if (gestureRef.current.moved) return;
+                          if (isDeleteSpaceMode && !b.deleted) {
+                            ev.stopPropagation();
+                            setPendingDeleteSpace({
+                              kind: 'bath',
+                              bathId: b.id,
+                              name: b.label || '浴廁',
+                              unit: effUnit,
+                            });
+                            return;
+                          }
+                          if (toolMode !== 'browse' || stampCategory || layoffMode) return;
                           ev.stopPropagation();
                           setSelectedMarkerId(null);
                           setSelectedZoneId(null);
                           setSelectedBathId(b.id);
                         }}
-                        className={toolMode === 'browse' && !stampCategory && !layoffMode ? 'cursor-pointer' : 'pointer-events-none'}
+                        className={canClickBath ? 'cursor-pointer pointer-events-auto select-none' : 'pointer-events-none select-none'}
                         opacity={b.deleted ? 0.42 : 1}
                       >
+                        {isDeleteSpaceMode && !b.deleted && (
+                          <rect
+                            x={-r * 1.65}
+                            y={-r * 1.15}
+                            width={r * 3.3}
+                            height={r * 2.3}
+                            fill="transparent"
+                          />
+                        )}
                         {highlightBaths && !b.deleted && (
                           <>
                             <circle
@@ -3699,7 +3745,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               )}
 
               {/* LAYER 7 (TOP-MOST): Door & Window Markers — Always unobscured & 100% interactive */}
-              <g data-svg-layer="markers">
+              <g
+                data-svg-layer="markers"
+                className={toolMode === 'delete_space' ? 'pointer-events-none' : undefined}
+              >
               {floor.markers.map((m) => {
                 const spec = getEffectiveMarkerSchedule(m, scheduleDict);
                 const normMarkerCode = normalizeCode(m.code) || m.code;
@@ -6764,25 +6813,54 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
       <ConfirmDeleteModal
         open={Boolean(pendingDeleteSpace)}
-        title={`移除空間標籤「${pendingDeleteSpace?.name || ''}」？`}
+        title={
+          pendingDeleteSpace?.kind === 'bath'
+            ? `移除浴廁標記「${pendingDeleteSpace.name}」？`
+            : `移除空間標籤「${pendingDeleteSpace?.name || ''}」？`
+        }
         description={
           pendingDeleteSpace ? (
-            <>
-              確定要移除「<strong className="text-white">{floor.name}</strong>」上的空間標籤「
-              <strong className="text-rose-300">{pendingDeleteSpace.name}</strong>」？
-            </>
+            pendingDeleteSpace.kind === 'bath' ? (
+              <>
+                確定要移除「<strong className="text-white">{floor.name}</strong>」（
+                {pendingDeleteSpace.unit}）的浴廁標記「
+                <strong className="text-rose-300">{pendingDeleteSpace.name}</strong>」？
+              </>
+            ) : (
+              <>
+                確定要移除「<strong className="text-white">{floor.name}</strong>」上的空間標籤「
+                <strong className="text-rose-300">{pendingDeleteSpace.name}</strong>」？
+              </>
+            )
           ) : null
         }
-        impactNote="移除後可透過頂部「復原」還原。"
-        confirmText="確認移除標籤"
+        impactNote={
+          pendingDeleteSpace?.kind === 'bath'
+            ? '移除後畫面有效標記會即時扣除，並可透過頂部「復原」還原。'
+            : '移除後可透過頂部「復原」還原。'
+        }
+        confirmText={pendingDeleteSpace?.kind === 'bath' ? '確認移除浴廁' : '確認移除標籤'}
         onCancel={() => setPendingDeleteSpace(null)}
         onConfirm={() => {
           if (!pendingDeleteSpace) return;
-          const idx = pendingDeleteSpace.index;
+          const target = pendingDeleteSpace;
           setPendingDeleteSpace(null);
+          if (target.kind === 'bath') {
+            if (selectedBathId === target.bathId) {
+              setSelectedBathId(null);
+            }
+            commitFloorChange((prev) => ({
+              ...prev,
+              bathrooms: prev.bathrooms.map((b) =>
+                b.id === target.bathId ? { ...b, deleted: true } : b
+              ),
+            }));
+            onNotify?.('info', `已移除浴廁標記「${target.name}」`);
+            return;
+          }
           commitFloorChange((prev) => ({
             ...prev,
-            spaces: (prev.spaces || []).filter((_, i) => i !== idx),
+            spaces: (prev.spaces || []).filter((_, i) => i !== target.index),
           }));
           onNotify?.('info', '已移除空間標籤');
         }}
@@ -6800,6 +6878,24 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               if (!clean) return;
               const pt = addSpaceDraft.point;
               setAddSpaceDraft(null);
+              if (classifySpaceLabel(clean) === 'bath') {
+                const detected = detectUnitAtPoint(pt);
+                const newBath: BathroomMarker = {
+                  id: `bath_manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  label: clean,
+                  x: pt.x,
+                  y: pt.y,
+                  unit: detected.unit,
+                  detection_basis: 'manual',
+                  deleted: false,
+                };
+                commitFloorChange((prev) => ({
+                  ...prev,
+                  bathrooms: [...prev.bathrooms, newBath],
+                }));
+                onNotify?.('success', `✓ 已新增浴廁標記「${clean}」（${detected.unit}）`);
+                return;
+              }
               commitFloorChange((prev) => ({
                 ...prev,
                 spaces: [...(prev.spaces || []), { name: clean, x: pt.x, y: pt.y }],
