@@ -2996,26 +2996,6 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           <span className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-semibold text-sky-300 truncate max-w-[160px] sm:max-w-[260px]">
             {floor.name}
           </span>
-          {floor.sourceType === 'pdf' && (
-            <span
-              title={
-                floor.sourceFile
-                  ? `來源：${floor.sourceFile}${floor.sourcePage ? ` P${floor.sourcePage}` : ''}`
-                  : '原生向量 PDF（免對點）'
-              }
-              className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-bold text-emerald-300 whitespace-nowrap shrink-0"
-            >
-              原生已對齊（免對點）
-            </span>
-          )}
-          {floor.hasTextLayer === false && (
-            <span
-              title="此頁無文字層（可能為掃描檔），僅供底圖檢視"
-              className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-[10px] font-bold text-amber-300 whitespace-nowrap shrink-0"
-            >
-              無文字層
-            </span>
-          )}
 
           {/* Floor Multiplier Stepper (Standard Floor Count / Non-Standard Multiplier) */}
           {onChangeStdFloors && (
