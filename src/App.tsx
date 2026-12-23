@@ -29,7 +29,10 @@ import { EquipmentTab } from './components/EquipmentTab';
 import { FloorPlanTab } from './components/FloorPlanTab';
 import { FloorsTab } from './components/FloorsTab';
 import { PdfBasemapModal } from './components/PdfBasemapModal';
-import { ProjectAssetsModal } from './components/ProjectAssetsModal';
+import {
+  ProjectAssetsModal,
+  type PdfPlansBatchImportResult,
+} from './components/ProjectAssetsModal';
 import { QuoteTemplateManagerModal } from './components/QuoteTemplateManagerModal';
 import { ScheduleTab } from './components/ScheduleTab';
 import { SettingsModal } from './components/SettingsModal';
@@ -58,8 +61,10 @@ import {
   detectMobileOrTablet,
   LOCAL_ENGINE_BASE_URL,
   normalizeBaseUrl,
+  normalizePdfSourceName,
   probeEngineOnce,
   type EngineConnectionInfo,
+  type ParsedPdfPlanPage,
 } from './services/localEngineApi';
 import type { DimensionCheckResponse } from './types/audit';
 import type {
@@ -103,6 +108,7 @@ import {
 } from './utils/categories';
 import {
   adaptCloudPayloadToWorkspace,
+  adaptParsedFloorData,
   buildGasSavePayload,
 } from './utils/cloudAdapter';
 import {
@@ -236,6 +242,16 @@ export function App() {
     result: DwgBatchImportResult;
     duplicateFloorNames: string[];
     conflictingCodes: Array<{ code: string; existingSize: string; incomingSize: string }>;
+  } | null>(null);
+  const [pendingPdfAppendConflict, setPendingPdfAppendConflict] = useState<{
+    result: PdfPlansBatchImportResult;
+    duplicates: Array<{
+      key: string;
+      sourceFile: string;
+      pageNumber: number;
+      incomingTitle: string;
+      existingFloorName: string;
+    }>;
   } | null>(null);
   const [pdfBackup, setPdfBackup] = useState<{
     cadLayers?: CadLayer[];
@@ -916,6 +932,289 @@ export function App() {
       return true;
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : '合併解析結果失敗');
+      return false;
+    }
+  };
+
+  const normalizePdfSourcePageKey = (sourceFile?: string, sourcePage?: number): string => {
+    const cleanFile = normalizePdfSourceName(sourceFile || '').toLowerCase();
+    const p = Number.isFinite(Number(sourcePage)) ? Math.floor(Number(sourcePage)) : 0;
+    return cleanFile && p > 0 ? `${cleanFile}::${p}` : '';
+  };
+
+  const convertParsedPdfPageToFloorPlan = (
+    page: ParsedPdfPlanPage,
+    index: number,
+    isStandard: boolean
+  ): FloorPlanData => {
+    const raw: Record<string, unknown> = {
+      ...(page.rawPage || {}),
+      id: `pdf_${Date.now()}_${index + 1}_p${page.pageNumber}`,
+      name: page.floorTitle,
+      is_standard: isStandard,
+      enabled: true,
+      multiplier: 1,
+      ...(page.bounds ? { bounds: page.bounds } : {}),
+      ...(page.yUp !== undefined ? { y_up: page.yUp } : {}),
+      ...(page.walls ? { walls: page.walls } : {}),
+      ...(page.cadLayers ? { cadLayers: page.cadLayers } : {}),
+      ...(page.markers ? { markers: page.markers } : {}),
+      ...(page.spaces ? { spaces: page.spaces } : {}),
+      ...(page.bathrooms ? { bathrooms: page.bathrooms } : {}),
+      ...(page.zones ? { zones: page.zones } : {}),
+      ...(page.unitMarkers ? { unit_markers: page.unitMarkers } : {}),
+    };
+    const floor = adaptParsedFloorData(raw, index, isStandard);
+    return {
+      ...floor,
+      name: page.floorTitle,
+      is_standard: isStandard,
+      enabled: true,
+      multiplier: 1,
+      sourceType: 'pdf',
+      sourceFile: page.sourceFile,
+      sourcePage: page.pageNumber,
+      hasTextLayer: page.hasTextLayer,
+    };
+  };
+
+  const handlePdfPlansImported = (
+    result: PdfPlansBatchImportResult,
+    conflictPolicy?: 'overwrite' | 'new_floor' | 'skip'
+  ): boolean => {
+    if (!result.pages || result.pages.length === 0) return false;
+    try {
+      if (result.mode === 'new') {
+        const floors = result.pages.map((p, idx) =>
+          convertParsedPdfPageToFloorPlan(p, idx, idx === 0)
+        );
+        const standardFloor = floors[0];
+        const nonStandardFloors = floors.slice(1);
+        const allUnitNames = new Set<string>();
+        for (const fl of floors) {
+          for (const m of fl.markers) {
+            if (m.unit && m.unit.trim()) allUnitNames.add(m.unit.trim());
+          }
+          for (const z of fl.zones) {
+            if (z.unit && z.unit.trim()) allUnitNames.add(z.unit.trim());
+          }
+        }
+        const incomingSeed = result.scheduleDict
+          ? adaptCloudPayloadToWorkspace(
+              { schedule_dict: result.scheduleDict },
+              result.projectName
+            )
+          : createDemoWorkspace();
+
+        const basePayloadWs: WorkspaceState = {
+          ...createDemoWorkspace(),
+          project_name: result.projectName,
+          units_list:
+            allUnitNames.size > 0
+              ? Array.from(allUnitNames)
+              : incomingSeed.units_list,
+          schedule_dict: result.scheduleDict ? incomingSeed.schedule_dict : {},
+          standard_floor: standardFloor,
+          non_standard_floors: nonStandardFloors,
+          billing_items: incomingSeed.billing_items,
+        };
+
+        let finalWs = basePayloadWs;
+        let appliedTplName = '';
+        if (result.selectedQuoteTemplateId) {
+          const tpl = quoteTemplates.find((t) => t.id === result.selectedQuoteTemplateId);
+          if (tpl) {
+            finalWs = applyDefaultAllocationsToWorkspace(
+              {
+                ...finalWs,
+                active_quote_template_id: tpl.id,
+                billing_items: buildBillingItemsFromQuoteTemplate(tpl, finalWs.billing_items),
+              },
+              { overwriteExisting: true }
+            );
+            appliedTplName = tpl.name;
+          }
+        } else {
+          finalWs = applyDefaultAllocationsToWorkspace(finalWs, { overwriteExisting: false });
+        }
+
+        setWorkspace(syncCustomCategoriesAndBilling(finalWs));
+        setLastSyncedUpdatedAt('');
+        setIsDemoMode(false);
+        markWorkspaceDirty();
+        setActiveTab(nonStandardFloors.length > 0 ? 'floors' : 'map');
+
+        const noTextCount = floors.filter((f) => f.hasTextLayer === false).length;
+        const warnText =
+          noTextCount > 0 ? `（注意：${noTextCount} 頁無文字層，僅供底圖檢視）` : '';
+        const tplNote = appliedTplName ? `，套用「${appliedTplName}」` : '';
+        showToast(
+          noTextCount > 0 ? 'info' : 'success',
+          `✓ 已匯入原生向量 PDF（共 ${floors.length} 頁獨立樓層・免對點）${tplNote}${warnText}`
+        );
+        return true;
+      }
+
+      // Append mode: deduplicate by sourceFile + sourcePage
+      const existingByKey = new Map<string, FloorPlanData>();
+      const allExistingFloors = [workspace.standard_floor, ...workspace.non_standard_floors];
+      for (const fl of allExistingFloors) {
+        const key = normalizePdfSourcePageKey(fl.sourceFile, fl.sourcePage);
+        if (key && !existingByKey.has(key)) {
+          existingByKey.set(key, fl);
+        }
+      }
+
+      const duplicates: Array<{
+        key: string;
+        sourceFile: string;
+        pageNumber: number;
+        incomingTitle: string;
+        existingFloorName: string;
+      }> = [];
+      for (const p of result.pages) {
+        const key = normalizePdfSourcePageKey(p.sourceFile, p.pageNumber);
+        const hit = key ? existingByKey.get(key) : undefined;
+        if (hit) {
+          duplicates.push({
+            key,
+            sourceFile: p.sourceFile,
+            pageNumber: p.pageNumber,
+            incomingTitle: p.floorTitle,
+            existingFloorName: hit.name,
+          });
+        }
+      }
+
+      if (duplicates.length > 0 && !conflictPolicy) {
+        setPendingPdfAppendConflict({ result, duplicates });
+        return true;
+      }
+
+      let overwrittenCount = 0;
+      let addedCount = 0;
+      let skippedCount = 0;
+
+      mutateWorkspace((prev) => {
+        let nextStd = prev.standard_floor;
+        let nextNonStd = [...prev.non_standard_floors];
+        const existingNames = new Set(
+          [nextStd, ...nextNonStd].map((f) => f.name.trim())
+        );
+
+        const makeUniqueFloorName = (base: string) => {
+          const clean = base.trim() || 'PDF 樓層';
+          if (!existingNames.has(clean)) {
+            existingNames.add(clean);
+            return clean;
+          }
+          let n = 2;
+          while (existingNames.has(`${clean} (${n})`)) n += 1;
+          const unique = `${clean} (${n})`;
+          existingNames.add(unique);
+          return unique;
+        };
+
+        result.pages.forEach((p, idx) => {
+          const key = normalizePdfSourcePageKey(p.sourceFile, p.pageNumber);
+          const converted = convertParsedPdfPageToFloorPlan(p, idx, false);
+          const matchStd =
+            key && normalizePdfSourcePageKey(nextStd.sourceFile, nextStd.sourcePage) === key;
+          const matchNonIdx = key
+            ? nextNonStd.findIndex(
+                (fl) => normalizePdfSourcePageKey(fl.sourceFile, fl.sourcePage) === key
+              )
+            : -1;
+          const isDuplicate = matchStd || matchNonIdx >= 0;
+
+          if (isDuplicate && conflictPolicy === 'skip') {
+            skippedCount += 1;
+            return;
+          }
+
+          if (isDuplicate && conflictPolicy === 'overwrite') {
+            if (matchStd) {
+              nextStd = {
+                ...nextStd,
+                bounds: converted.bounds,
+                walls: converted.walls,
+                cadLayers: converted.cadLayers,
+                markers: converted.markers,
+                spaces: converted.spaces,
+                bathrooms: converted.bathrooms,
+                zones: converted.zones,
+                unit_markers: converted.unit_markers,
+                y_up: converted.y_up,
+                sourceType: 'pdf',
+                sourceFile: p.sourceFile,
+                sourcePage: p.pageNumber,
+                hasTextLayer: p.hasTextLayer,
+              };
+            } else if (matchNonIdx >= 0) {
+              const target = nextNonStd[matchNonIdx];
+              nextNonStd[matchNonIdx] = {
+                ...target,
+                bounds: converted.bounds,
+                walls: converted.walls,
+                cadLayers: converted.cadLayers,
+                markers: converted.markers,
+                spaces: converted.spaces,
+                bathrooms: converted.bathrooms,
+                zones: converted.zones,
+                unit_markers: converted.unit_markers,
+                y_up: converted.y_up,
+                sourceType: 'pdf',
+                sourceFile: p.sourceFile,
+                sourcePage: p.pageNumber,
+                hasTextLayer: p.hasTextLayer,
+              };
+            }
+            overwrittenCount += 1;
+            return;
+          }
+
+          const uniqueName = makeUniqueFloorName(converted.name);
+          nextNonStd = [
+            ...nextNonStd,
+            {
+              ...converted,
+              name: uniqueName,
+              is_standard: false,
+            },
+          ];
+          addedCount += 1;
+        });
+
+        let nextScheduleDict = prev.schedule_dict;
+        if (result.scheduleDict) {
+          const parsedSchedule = adaptCloudPayloadToWorkspace(
+            { schedule_dict: result.scheduleDict },
+            prev.project_name
+          ).schedule_dict;
+          nextScheduleDict = { ...parsedSchedule, ...prev.schedule_dict };
+        }
+
+        return applyDefaultAllocationsToWorkspace(
+          {
+            ...prev,
+            standard_floor: nextStd,
+            non_standard_floors: nextNonStd,
+            schedule_dict: nextScheduleDict,
+          },
+          { overwriteExisting: false }
+        );
+      });
+
+      setActiveTab('floors');
+      showToast(
+        'success',
+        `✓ PDF 追加完成：新增 ${addedCount} 層、覆蓋更新 ${overwrittenCount} 層${
+          skippedCount > 0 ? `、略過 ${skippedCount} 層` : ''
+        }`
+      );
+      return true;
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : '匯入多頁 PDF 失敗');
       return false;
     }
   };
@@ -2821,8 +3120,10 @@ export function App() {
         activeQuoteTemplateName={
           quoteTemplates.find((t) => t.id === workspace.active_quote_template_id)?.name
         }
+        isPurePdfProject={workspace.standard_floor?.sourceType === 'pdf'}
         onSelectProject={handleSelectProject}
         onBatchImported={(res) => handleDwgBatchImported(res)}
+        onPdfPlansImported={(res) => handlePdfPlansImported(res)}
         onClose={() => setProjectAssetsOpen(false)}
         onOpenDwgImport={handleDwgImportClick}
         onOpenPdfBasemapWithFile={(file) => {
@@ -2973,6 +3274,85 @@ export function App() {
                 className="py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold"
               >
                 建立新層並拆分
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PDF Append Deduplication Conflict Modal (覆蓋更新 / 建立新層 / 略過) */}
+      {pendingPdfAppendConflict && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          onClick={() => setPendingPdfAppendConflict(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-slate-900 border border-emerald-500/50 shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                <h3 className="text-sm font-extrabold text-white">
+                  偵測到重複的 PDF 來源頁碼（{pendingPdfAppendConflict.duplicates.length} 頁）
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingPdfAppendConflict(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs text-slate-300">
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-2.5 space-y-1 max-h-40 overflow-y-auto">
+                {pendingPdfAppendConflict.duplicates.map((dup) => (
+                  <div key={dup.key} className="text-[11px] text-slate-300">
+                    • <span className="font-mono text-emerald-300">{dup.sourceFile} P{dup.pageNumber}</span>
+                    ：既有「<strong className="text-white">{dup.existingFloorName}</strong>」
+                  </div>
+                ))}
+              </div>
+              <p className="text-[11px] text-slate-400">
+                為避免產生雙胞胎樓層卡片，請選擇處理重複頁面的方式（不會覆蓋既有請款單價）：
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const pending = pendingPdfAppendConflict;
+                  setPendingPdfAppendConflict(null);
+                  handlePdfPlansImported(pending.result, 'overwrite');
+                }}
+                className="py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold"
+              >
+                覆蓋更新
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pending = pendingPdfAppendConflict;
+                  setPendingPdfAppendConflict(null);
+                  handlePdfPlansImported(pending.result, 'new_floor');
+                }}
+                className="py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold"
+              >
+                建立新層
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pending = pendingPdfAppendConflict;
+                  setPendingPdfAppendConflict(null);
+                  handlePdfPlansImported(pending.result, 'skip');
+                }}
+                className="py-2 px-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-xs font-extrabold"
+              >
+                略過重複頁
               </button>
             </div>
           </div>

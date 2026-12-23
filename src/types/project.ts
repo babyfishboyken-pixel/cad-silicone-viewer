@@ -159,6 +159,10 @@ export interface FloorPlanData {
   bathrooms: BathroomMarker[];
   zones: ZoneShape[];
   deleted_marker_keys?: string[];
+  sourceType?: 'pdf' | 'dwg';
+  sourceFile?: string;
+  sourcePage?: number;
+  hasTextLayer?: boolean;
 }
 
 export type ResponsibilityStatus = 'self' | 'other' | 'pending';

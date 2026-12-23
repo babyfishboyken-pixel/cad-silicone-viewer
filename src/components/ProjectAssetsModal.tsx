@@ -26,18 +26,38 @@ import {
   deleteDoorWindowPdfViaEngine,
   getDoorWindowPdfStatusViaEngine,
   maskUrlForDiagnostic,
+  normalizePdfSourceName,
   parseCadFilesForViewer,
+  parsePdfPlansViaEngine,
   uploadDoorWindowPdfViaEngine,
   wakeUpEngineProbe,
   type EngineConnectionInfo,
+  type ParsedPdfPlanPage,
 } from '../services/localEngineApi';
 import type { DoorWindowPdfStatus } from '../types/audit';
 import type { ProjectListItem, QuoteTemplate } from '../types/project';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import type { DwgBatchImportItemResult, DwgBatchImportResult } from './DwgImportModal';
 
+export interface PdfPlansBatchImportResult {
+  mode: 'new' | 'append';
+  projectName: string;
+  selectedQuoteTemplateId?: string | null;
+  pages: ParsedPdfPlanPage[];
+  scheduleDict?: Record<string, unknown>;
+}
+
 type FlowStep = 'choose' | 'new' | 'append_pick' | 'append';
-type SlotKey = 'plan_dwg' | 'schedule_dwg' | 'basemap_pdf' | 'schedule_pdf';
+type SlotKey = 'plan_pdf' | 'plan_dwg' | 'schedule_dwg' | 'basemap_pdf' | 'schedule_pdf';
+
+interface PdfPlanQueueItem {
+  key: string;
+  file: File;
+  status: 'waiting' | 'parsing' | 'done' | 'failed';
+  error?: string;
+  pages?: ParsedPdfPlanPage[];
+  scheduleDict?: Record<string, unknown>;
+}
 
 interface DwgQueueItem {
   key: string;
@@ -69,8 +89,10 @@ interface ProjectAssetsModalProps {
   defaultQuoteTemplateId?: string | null;
   activeBillingItemCount: number;
   activeQuoteTemplateName?: string;
+  isPurePdfProject?: boolean;
   onSelectProject: (projectName: string) => Promise<void> | void;
   onBatchImported: (result: DwgBatchImportResult) => boolean;
+  onPdfPlansImported?: (result: PdfPlansBatchImportResult) => boolean;
   onClose: () => void;
   onOpenDwgImport: () => void;
   onOpenPdfBasemapWithFile: (file?: File) => void;
@@ -97,8 +119,10 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
   defaultQuoteTemplateId,
   activeBillingItemCount,
   activeQuoteTemplateName,
+  isPurePdfProject = false,
   onSelectProject,
   onBatchImported,
+  onPdfPlansImported,
   onClose,
   onOpenPdfBasemapWithFile,
   onRestorePdfBasemap,
@@ -119,7 +143,13 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
   // Append target picker loading
   const [switchingProject, setSwitchingProject] = useState(false);
 
-  // Slot 1 & 2: DWG queue + optional schedule DWG
+  // Primary Slot: Multi-page Vector PDF Plans
+  const [pdfPlanQueue, setPdfPlanQueue] = useState<PdfPlanQueueItem[]>([]);
+  const [pdfPlanParsing, setPdfPlanParsing] = useState(false);
+  const [pdfPlanProgress, setPdfPlanProgress] = useState('');
+  const [showDwgMixBasemap, setShowDwgMixBasemap] = useState(false);
+
+  // Fallback Slots: DWG queue + optional schedule DWG
   const [planQueue, setPlanQueue] = useState<DwgQueueItem[]>([]);
   const [scheduleDwgFile, setScheduleDwgFile] = useState<File | null>(null);
   const [dwgParsing, setDwgParsing] = useState(false);
@@ -140,11 +170,12 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
   const [slotError, setSlotError] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [wakeupPrompt, setWakeupPrompt] = useState<{
-    kind: 'dwg' | 'schedule_pdf';
+    kind: 'plan_pdf' | 'dwg' | 'schedule_pdf';
     retryKey?: string;
     message: string;
   } | null>(null);
 
+  const planPdfInputRef = useRef<HTMLInputElement | null>(null);
   const planInputRef = useRef<HTMLInputElement | null>(null);
   const scheduleDwgInputRef = useRef<HTMLInputElement | null>(null);
   const basemapPdfInputRef = useRef<HTMLInputElement | null>(null);
@@ -179,6 +210,10 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
       setNewProjectName('');
       setAdvancedOpen(false);
       setPlanQueue([]);
+      setPdfPlanQueue([]);
+      setPdfPlanParsing(false);
+      setPdfPlanProgress('');
+      setShowDwgMixBasemap(false);
       setScheduleDwgFile(null);
       setDwgParsing(false);
       setDwgProgress('');
@@ -197,6 +232,156 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
   }, [open, flowStep, refreshPdfStatus]);
 
   if (!open) return null;
+
+  const handlePlanPdfFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const all = Array.from(fileList);
+    const valid = all.filter(isPdfFile);
+    if (valid.length === 0) {
+      setSlotError('「平面圖 PDF」僅支援 .pdf 格式檔案。');
+      return;
+    }
+    if (valid.length < all.length) {
+      setSlotError('部分檔案非 .pdf 格式，已自動略過。');
+    } else {
+      setSlotError(null);
+    }
+    setPdfPlanQueue((prev) => {
+      const seen = new Set(prev.map((q) => q.key));
+      const next = [...prev];
+      for (const f of valid) {
+        const key = `${f.name}__${f.size}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          next.push({
+            key,
+            file: f,
+            status: 'waiting',
+          });
+        }
+      }
+      return next;
+    });
+    if (flowStep === 'new' && !newProjectName.trim() && valid[0]) {
+      setNewProjectName(normalizePdfSourceName(valid[0].name));
+    }
+  };
+
+  const handleRunPdfPlanParse = async (forceSend = false, retryOnlyKey?: string) => {
+    if (!engineBaseUrl.trim()) {
+      setSlotError('尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址。');
+      return;
+    }
+    if (pdfPlanQueue.length === 0) {
+      setSlotError('請先拖放或選擇至少 1 份「平面圖 PDF」。');
+      return;
+    }
+    const targetName =
+      flowStep === 'new' ? newProjectName.trim() : projectName.trim();
+    if (!targetName) {
+      setSlotError('請先輸入案場名稱。');
+      return;
+    }
+
+    setSlotError(null);
+    setWakeupPrompt(null);
+
+    if (!forceSend && !isEngineOnline) {
+      setPdfPlanParsing(true);
+      setPdfPlanProgress('正在喚醒並檢查電腦轉檔引擎連線...');
+      const health = await wakeUpEngineProbe(engineBaseUrl, 4500);
+      if (!health) {
+        setPdfPlanParsing(false);
+        setPdfPlanProgress('');
+        setWakeupPrompt({
+          kind: 'plan_pdf',
+          retryKey: retryOnlyKey,
+          message: `喚醒電腦引擎逾時或無法連線（目標：${maskUrlForDiagnostic(engineBaseUrl)}），您的 PDF 檔案與設定均已保留，請選擇「重新連線」或「仍要嘗試傳送」。`,
+        });
+        return;
+      }
+    }
+
+    setPdfPlanParsing(true);
+    const snapshot = [...pdfPlanQueue];
+    try {
+      for (let i = 0; i < snapshot.length; i++) {
+        const item = snapshot[i];
+        if (retryOnlyKey && item.key !== retryOnlyKey) continue;
+        if (!retryOnlyKey && item.status === 'done' && item.pages && item.pages.length > 0) {
+          continue;
+        }
+
+        setPdfPlanProgress(`正在解析向量 PDF (${i + 1}/${snapshot.length})：${item.file.name}`);
+        setPdfPlanQueue((prev) =>
+          prev.map((q) =>
+            q.key === item.key ? { ...q, status: 'parsing', error: undefined } : q
+          )
+        );
+        try {
+          const parsed = await parsePdfPlansViaEngine(
+            engineBaseUrl,
+            apiSecret,
+            item.file,
+            targetName
+          );
+          const doneItem: PdfPlanQueueItem = {
+            ...item,
+            status: 'done',
+            error: undefined,
+            pages: parsed.pages,
+            scheduleDict: parsed.scheduleDict,
+          };
+          setPdfPlanQueue((prev) =>
+            prev.map((q) => (q.key === item.key ? doneItem : q))
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'PDF 平面圖解析失敗';
+          const failItem: PdfPlanQueueItem = {
+            ...item,
+            status: 'failed',
+            error: msg,
+          };
+          setPdfPlanQueue((prev) =>
+            prev.map((q) => (q.key === item.key ? failItem : q))
+          );
+        }
+      }
+    } finally {
+      setPdfPlanParsing(false);
+      setPdfPlanProgress('');
+    }
+  };
+
+  const parsedPdfPagesPreview = pdfPlanQueue.flatMap((q) => q.pages || []);
+
+  const handleConfirmImportPdfPlans = () => {
+    if (!onPdfPlansImported) return;
+    const targetName =
+      flowStep === 'new' ? newProjectName.trim() : projectName.trim();
+    if (!targetName) {
+      setSlotError('請先輸入案場名稱。');
+      return;
+    }
+    if (parsedPdfPagesPreview.length === 0) return;
+    const mergedScheduleDict: Record<string, unknown> = {};
+    for (const q of pdfPlanQueue) {
+      if (q.scheduleDict) {
+        Object.assign(mergedScheduleDict, q.scheduleDict);
+      }
+    }
+    const ok = onPdfPlansImported({
+      mode: flowStep === 'new' ? 'new' : 'append',
+      projectName: targetName,
+      selectedQuoteTemplateId: flowStep === 'new' ? selectedTemplateId || null : null,
+      pages: parsedPdfPagesPreview,
+      scheduleDict:
+        Object.keys(mergedScheduleDict).length > 0 ? mergedScheduleDict : undefined,
+    });
+    if (ok) {
+      onClose();
+    }
+  };
 
   const handlePlanFiles = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -586,7 +771,9 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
               onClick={() => {
                 const prompt = wakeupPrompt;
                 setWakeupPrompt(null);
-                if (prompt.kind === 'dwg') {
+                if (prompt.kind === 'plan_pdf') {
+                  void handleRunPdfPlanParse(true, prompt.retryKey);
+                } else if (prompt.kind === 'dwg') {
                   void handleRunDwgParse(true, prompt.retryKey);
                 } else {
                   void handleUploadDoorWindowPdf(true);
@@ -617,7 +804,201 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-        {/* Slot 1: 平面圖 DWG (主體) */}
+        {/* Primary Slot: 平面圖 PDF（主力・支援多頁自動逐頁拆層、免對點） */}
+        <div
+          {...dropHandlers('plan_pdf', handlePlanPdfFiles)}
+          className={`md:col-span-2 rounded-2xl border p-4 flex flex-col justify-between gap-3 transition ${
+            dragOverSlot === 'plan_pdf'
+              ? 'bg-emerald-500/15 border-emerald-400 ring-2 ring-emerald-400/50'
+              : 'bg-slate-950/90 border-emerald-500/40'
+          }`}
+        >
+          <div className="space-y-2.5">
+            <div className="flex items-start justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-emerald-500/20 border border-emerald-500/45 flex items-center justify-center text-emerald-300 shrink-0">
+                  <FileText className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <h3 className="text-xs font-extrabold text-white">
+                      1. 平面圖 PDF（支援多頁自動逐頁拆層）
+                    </h3>
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/45 text-emerald-300 text-[9.5px] font-extrabold">
+                      主力推薦 · 免對點
+                    </span>
+                  </div>
+                  <p className="text-[10.5px] text-slate-400">
+                    {flowStep === 'new'
+                      ? '直接由向量 PDF 逐頁拆出樓層與標點（原生已對齊，無需兩點對齊或輸入比例尺）'
+                      : `追加多頁向量 PDF 至「${projectName}」，自動依檔名＋頁碼去重`}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <input
+              ref={planPdfInputRef}
+              type="file"
+              accept=".pdf"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                handlePlanPdfFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+
+            <button
+              type="button"
+              onClick={() => planPdfInputRef.current?.click()}
+              className="w-full py-3.5 px-3 rounded-xl border border-dashed border-emerald-500/50 hover:border-emerald-400 bg-slate-900/70 hover:bg-slate-900 text-xs text-slate-200 flex flex-col items-center gap-1 transition"
+            >
+              <Upload className="w-4 h-4 text-emerald-400" />
+              <span className="font-bold">點擊選檔或拖曳向量平面圖 .pdf 至此（支援多頁／多檔）</span>
+            </button>
+
+            {pdfPlanQueue.length > 0 && (
+              <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                {pdfPlanQueue.map((item) => (
+                  <div
+                    key={item.key}
+                    className={`rounded-lg border px-2.5 py-1.5 space-y-1 text-[11px] ${
+                      item.status === 'failed'
+                        ? 'bg-rose-950/30 border-rose-500/45'
+                        : item.status === 'done'
+                          ? 'bg-emerald-950/25 border-emerald-500/35'
+                          : 'bg-slate-900 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-slate-200 font-medium flex items-center gap-1.5">
+                        {item.status === 'parsing' && (
+                          <Loader2 className="w-3 h-3 animate-spin text-emerald-400 shrink-0" />
+                        )}
+                        {item.status === 'done' && (
+                          <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                        )}
+                        {item.status === 'failed' && (
+                          <XCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                        )}
+                        <span className="truncate">{item.file.name}</span>
+                        {item.pages && (
+                          <span className="text-[10px] text-emerald-300 font-mono shrink-0">
+                            ({item.pages.length} 頁)
+                          </span>
+                        )}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {item.status === 'failed' && (
+                          <button
+                            type="button"
+                            disabled={pdfPlanParsing}
+                            onClick={() => void handleRunPdfPlanParse(false, item.key)}
+                            className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold text-[10px]"
+                          >
+                            重試此檔
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={pdfPlanParsing}
+                          onClick={() =>
+                            setPdfPlanQueue((prev) => prev.filter((q) => q.key !== item.key))
+                          }
+                          className="text-slate-500 hover:text-rose-400 shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    {item.error && (
+                      <div className="text-[10px] text-rose-300 break-words leading-snug">
+                        {item.error}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {parsedPdfPagesPreview.length > 0 && (
+              <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-extrabold text-emerald-300">
+                    拆層預覽：共 {parsedPdfPagesPreview.length} 頁獨立樓層（免對點）
+                  </span>
+                  {parsedPdfPagesPreview.some((p) => !p.hasTextLayer) && (
+                    <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/45 text-amber-200 font-bold text-[10px]">
+                      ⚠️ 部分頁面無文字層（可能為掃描檔）
+                    </span>
+                  )}
+                </div>
+                <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                  {parsedPdfPagesPreview.map((p, idx) => (
+                    <div
+                      key={`${p.sourceFile}_${p.pageNumber}_${idx}`}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-slate-950/80 border border-slate-800/80 px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px] shrink-0">
+                          P{p.pageNumber}
+                        </span>
+                        <span className="font-bold text-white truncate">{p.floorTitle}</span>
+                        {!p.hasTextLayer && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[9.5px] font-bold shrink-0">
+                            無文字層（僅供底圖）
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-slate-400 font-mono shrink-0">
+                        {p.markers?.length ?? 0} 標點 · {p.cadLayers?.length ?? 0} 圖層
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={pdfPlanParsing || pdfPlanQueue.length === 0}
+              onClick={() => void handleRunPdfPlanParse(false)}
+              className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-1.5 transition"
+            >
+              {pdfPlanParsing ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  {pdfPlanProgress || '正在解析向量 PDF 平面圖...'}
+                </>
+              ) : (
+                <>
+                  <FileText className="w-4 h-4" />
+                  {parsedPdfPagesPreview.length > 0
+                    ? `重新解析未完成 PDF（已就緒 ${parsedPdfPagesPreview.length} 頁）`
+                    : `解析平面圖 PDF（${pdfPlanQueue.length} 份）`}
+                </>
+              )}
+            </button>
+            {parsedPdfPagesPreview.length > 0 && onPdfPlansImported && (
+              <button
+                type="button"
+                disabled={pdfPlanParsing}
+                onClick={handleConfirmImportPdfPlans}
+                className="px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 transition"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {flowStep === 'new'
+                  ? `建立新案場（${parsedPdfPagesPreview.length} 頁）`
+                  : `匯入並追加 ${parsedPdfPagesPreview.length} 頁樓層`}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Fallback Slot 2: 平面圖 DWG (備援 / 混用補件) */}
         <div
           {...dropHandlers('plan_dwg', handlePlanFiles)}
           className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition ${
@@ -634,9 +1015,9 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
                 </div>
                 <div>
                   <div className="flex items-center gap-1.5">
-                    <h3 className="text-xs font-extrabold text-white">1. 平面圖 DWG</h3>
-                    <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-500/40 text-sky-300 text-[9.5px] font-extrabold">
-                      主體
+                    <h3 className="text-xs font-extrabold text-white">2. 平面圖 DWG</h3>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 text-[9.5px] font-extrabold">
+                      備援 / 混用補件
                     </span>
                   </div>
                   <p className="text-[10.5px] text-slate-400">
@@ -748,9 +1129,9 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
                 </div>
                 <div>
                   <div className="flex items-center gap-1.5">
-                    <h3 className="text-xs font-extrabold text-white">2. 門窗詳圖 DWG</h3>
-                    <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-[9.5px] font-extrabold">
-                      字典
+                    <h3 className="text-xs font-extrabold text-white">3. 門窗詳圖 DWG</h3>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 text-[9.5px] font-extrabold">
+                      備援 / 混用補件
                     </span>
                   </div>
                   <p className="text-[10.5px] text-slate-400">
@@ -837,70 +1218,138 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
             )}
         </div>
 
-        {/* Slot 3: 平面圖 PDF（底圖） */}
-        <div
-          {...dropHandlers('basemap_pdf', handleBasemapPdfFiles)}
-          className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition ${
-            dragOverSlot === 'basemap_pdf'
-              ? 'bg-emerald-500/15 border-emerald-400 ring-2 ring-emerald-400/50'
-              : 'bg-slate-950/75 border-slate-800'
-          }`}
-        >
-          <div className="space-y-2.5">
-            <div className="flex items-start gap-2">
-              <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shrink-0">
-                <MapIcon className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <h3 className="text-xs font-extrabold text-white">3. 平面圖 PDF（底圖）</h3>
-                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[9.5px] font-extrabold">
-                    底圖
-                  </span>
+        {/* Slot 4: 外部 PDF 底圖替換（僅 DWG 混用時使用） */}
+        {isPurePdfProject && flowStep === 'append' ? (
+          <div className="rounded-2xl border border-slate-800 bg-slate-950/55 p-4 flex flex-col justify-between gap-2">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <MapIcon className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <h3 className="text-xs font-bold text-slate-200">
+                    進階：DWG 標點混用外部 PDF 底圖
+                  </h3>
                 </div>
-                <p className="text-[10.5px] text-slate-400">
-                  僅替換向量底圖線條（目前 {basemapLayerCount} 層），保留所有標點與報價
-                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowDwgMixBasemap((v) => !v)}
+                  className="text-[11px] font-bold text-sky-300 hover:text-sky-200 inline-flex items-center gap-0.5 shrink-0"
+                >
+                  {showDwgMixBasemap ? (
+                    <>
+                      收合 <ChevronUp className="w-3.5 h-3.5" />
+                    </>
+                  ) : (
+                    <>
+                      展開對齊工具 <ChevronDown className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
               </div>
+              <p className="text-[10.5px] text-slate-400">
+                本案已為原生向量 PDF（免對點），通常無需手動兩點對齊替換底圖。
+              </p>
+            </div>
+            {showDwgMixBasemap && (
+              <div
+                {...dropHandlers('basemap_pdf', handleBasemapPdfFiles)}
+                className="pt-2 border-t border-slate-800 space-y-2"
+              >
+                <input
+                  ref={basemapPdfInputRef}
+                  type="file"
+                  accept=".pdf"
+                  className="hidden"
+                  onChange={(e) => {
+                    handleBasemapPdfFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => basemapPdfInputRef.current?.click()}
+                  className="w-full py-2.5 px-3 rounded-xl border border-dashed border-slate-700 hover:border-emerald-400/70 bg-slate-900/60 text-xs text-slate-300 flex items-center justify-center gap-1.5"
+                >
+                  <Upload className="w-3.5 h-3.5 text-emerald-400" />
+                  點擊選檔或拖曳外部 .pdf 兩點對齊替換底圖
+                </button>
+                {hasBasemapBackup && (
+                  <button
+                    type="button"
+                    onClick={onRestorePdfBasemap}
+                    className="w-full py-1.5 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 font-bold text-[11px] inline-flex items-center justify-center gap-1"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    還原替換前底圖
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div
+            {...dropHandlers('basemap_pdf', handleBasemapPdfFiles)}
+            className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition ${
+              dragOverSlot === 'basemap_pdf'
+                ? 'bg-emerald-500/15 border-emerald-400 ring-2 ring-emerald-400/50'
+                : 'bg-slate-950/75 border-slate-800'
+            }`}
+          >
+            <div className="space-y-2.5">
+              <div className="flex items-start gap-2">
+                <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shrink-0">
+                  <MapIcon className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <h3 className="text-xs font-extrabold text-white">4. 外部 PDF 底圖（兩點對齊）</h3>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 text-[9.5px] font-extrabold">
+                      DWG 混用補件
+                    </span>
+                  </div>
+                  <p className="text-[10.5px] text-slate-400">
+                    僅替換 DWG 案場底圖線條（目前 {basemapLayerCount} 層），保留所有標點與報價
+                  </p>
+                </div>
+              </div>
+
+              <input
+                ref={basemapPdfInputRef}
+                type="file"
+                accept=".pdf"
+                className="hidden"
+                onChange={(e) => {
+                  handleBasemapPdfFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+
+              <button
+                type="button"
+                disabled={flowStep === 'new'}
+                onClick={() => basemapPdfInputRef.current?.click()}
+                className="w-full py-3 px-3 rounded-xl border border-dashed border-slate-700 hover:border-emerald-400/70 disabled:opacity-40 bg-slate-900/60 hover:bg-slate-900 text-xs text-slate-300 flex flex-col items-center gap-1 transition"
+              >
+                <Upload className="w-4 h-4 text-emerald-400" />
+                <span className="font-bold">
+                  {flowStep === 'new'
+                    ? '請先建立案場後再套用外部 PDF 底圖'
+                    : '點擊選檔或拖曳向量 .pdf 替換底圖'}
+                </span>
+              </button>
             </div>
 
-            <input
-              ref={basemapPdfInputRef}
-              type="file"
-              accept=".pdf"
-              className="hidden"
-              onChange={(e) => {
-                handleBasemapPdfFiles(e.target.files);
-                e.target.value = '';
-              }}
-            />
-
-            <button
-              type="button"
-              disabled={flowStep === 'new'}
-              onClick={() => basemapPdfInputRef.current?.click()}
-              className="w-full py-3 px-3 rounded-xl border border-dashed border-slate-700 hover:border-emerald-400/70 disabled:opacity-40 bg-slate-900/60 hover:bg-slate-900 text-xs text-slate-300 flex flex-col items-center gap-1 transition"
-            >
-              <Upload className="w-4 h-4 text-emerald-400" />
-              <span className="font-bold">
-                {flowStep === 'new'
-                  ? '請先建立案場後再套用向量 PDF 底圖'
-                  : '點擊選檔或拖曳向量 .pdf 替換底圖'}
-              </span>
-            </button>
+            {hasBasemapBackup && flowStep !== 'new' && (
+              <button
+                type="button"
+                onClick={onRestorePdfBasemap}
+                className="w-full py-1.5 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 font-bold text-[11px] inline-flex items-center justify-center gap-1 transition"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                還原替換前底圖
+              </button>
+            )}
           </div>
-
-          {hasBasemapBackup && flowStep !== 'new' && (
-            <button
-              type="button"
-              onClick={onRestorePdfBasemap}
-              className="w-full py-1.5 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 font-bold text-[11px] inline-flex items-center justify-center gap-1 transition"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              還原替換前底圖
-            </button>
-          )}
-        </div>
+        )}
 
         {/* Slot 4: 門窗表 PDF (核對) */}
         <div
@@ -919,7 +1368,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
                 </div>
                 <div>
                   <div className="flex items-center gap-1.5">
-                    <h3 className="text-xs font-extrabold text-white">4. 門窗表 PDF</h3>
+                    <h3 className="text-xs font-extrabold text-white">5. 門窗表 PDF</h3>
                     <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-[9.5px] font-extrabold">
                       核對
                     </span>
@@ -1162,7 +1611,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
                     type="text"
                     value={newProjectName}
                     onChange={(e) => setNewProjectName(e.target.value)}
-                    placeholder="輸入新建案名稱（若先拖入 DWG 也會自動帶入檔名）"
+                    placeholder="輸入新建案名稱（若先拖入 PDF / DWG 也會自動帶入檔名）"
                     className="w-full rounded-xl bg-slate-900 border border-slate-700 px-3.5 py-2 text-sm text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
                   />
                 </div>

@@ -189,6 +189,26 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                         )}
                       </>
                     )}
+                    {floor.sourceType === 'pdf' && (
+                      <span
+                        title={
+                          floor.sourceFile
+                            ? `來源：${floor.sourceFile}${floor.sourcePage ? ` 第 ${floor.sourcePage} 頁` : ''}`
+                            : '原生向量 PDF 匯入（免兩點對齊）'
+                        }
+                        className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/35"
+                      >
+                        原生 PDF · 免對點
+                      </span>
+                    )}
+                    {floor.hasTextLayer === false && (
+                      <span
+                        title="此頁無文字層（可能為掃描 PDF），僅供底圖檢視"
+                        className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                      >
+                        無文字層
+                      </span>
+                    )}
                     {floor.is_sub_standard && (
                       <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">
                         <Layers className="w-2.5 h-2.5" />

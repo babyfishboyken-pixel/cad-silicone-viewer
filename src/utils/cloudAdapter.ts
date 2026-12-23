@@ -385,6 +385,23 @@ function parseFloor(
     Boolean(raw.is_standard_floor) ||
     (standardFloorId !== '' && id === standardFloorId);
   const is_sub_standard = Boolean(raw.is_sub_standard);
+  const rawSourceType = raw.sourceType ?? raw.source_type;
+  const sourceType: 'pdf' | 'dwg' | undefined =
+    rawSourceType === 'pdf' || rawSourceType === 'dwg' ? rawSourceType : undefined;
+  const rawSourceFile = raw.sourceFile ?? raw.source_file;
+  const sourceFile =
+    typeof rawSourceFile === 'string' && rawSourceFile.trim() ? rawSourceFile.trim() : undefined;
+  const rawSourcePage = raw.sourcePage ?? raw.source_page;
+  const sourcePage =
+    rawSourcePage !== undefined &&
+    rawSourcePage !== null &&
+    Number.isFinite(Number(rawSourcePage)) &&
+    Number(rawSourcePage) > 0
+      ? Math.floor(Number(rawSourcePage))
+      : undefined;
+  const rawHasTextLayer = raw.hasTextLayer ?? raw.has_text_layer;
+  const hasTextLayer =
+    typeof rawHasTextLayer === 'boolean' ? rawHasTextLayer : undefined;
 
   const enabled =
     raw.enabled !== undefined
@@ -638,11 +655,27 @@ function parseFloor(
     ...(rawDeletedMarkerKeys && rawDeletedMarkerKeys.length > 0
       ? { deleted_marker_keys: rawDeletedMarkerKeys }
       : {}),
+    ...(sourceType ? { sourceType } : {}),
+    ...(sourceFile ? { sourceFile } : {}),
+    ...(sourcePage !== undefined ? { sourcePage } : {}),
+    ...(hasTextLayer !== undefined ? { hasTextLayer } : {}),
     spaces,
     ...(unit_markers.length > 0 ? { unit_markers } : {}),
     markers,
     bathrooms,
     zones,
+  };
+}
+
+export function adaptParsedFloorData(
+  raw: Record<string, unknown>,
+  index: number,
+  isStandard: boolean
+): FloorPlanData {
+  const fl = parseFloor(raw, index, '', true);
+  return {
+    ...fl,
+    is_standard: isStandard,
   };
 }
 
@@ -1560,6 +1593,10 @@ export function buildGasSavePayload(
     name: fl.name,
     is_standard: fl.is_standard,
     ...(fl.is_sub_standard ? { is_sub_standard: true } : {}),
+    ...(fl.sourceType ? { sourceType: fl.sourceType } : {}),
+    ...(fl.sourceFile ? { sourceFile: fl.sourceFile } : {}),
+    ...(fl.sourcePage !== undefined ? { sourcePage: fl.sourcePage } : {}),
+    ...(fl.hasTextLayer !== undefined ? { hasTextLayer: fl.hasTextLayer } : {}),
     is_duplicate_of_standard: Boolean(fl.is_duplicate_standard),
     included: fl.enabled,
     floor_count: fl.is_standard ? space_bases.standard_floors : fl.multiplier,
