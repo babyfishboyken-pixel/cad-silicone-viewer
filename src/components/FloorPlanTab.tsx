@@ -10,7 +10,6 @@ import {
   Hand,
   Layers,
   List,
-  Loader2,
   Maximize2,
   Minimize2,
   Minus,
@@ -446,7 +445,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   };
 
   // AI Audit state (shared drawer for current & future audit check types)
-  const [auditScopeUnit, setAuditScopeUnit] = useState<'ALL' | string>('ALL');
+  const [auditScopeUnit] = useState<'ALL' | string>('ALL');
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
@@ -2033,17 +2032,6 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setAuditWhitelist(nextWl);
   };
 
-  const auditOpenCounts = useMemo(() => {
-    let red = 0;
-    let yellow = 0;
-    for (const iss of auditIssues) {
-      if (iss.status !== 'open') continue;
-      if (iss.severity === 'red') red += 1;
-      else yellow += 1;
-    }
-    return { red, yellow };
-  }, [auditIssues]);
-
   // Compute all unique category__code row keys & category groupings on this floor for Left Rail 👁️ 門窗顯示 popover
   const { allFloorRowKeys, floorDoorCategoryGroups } = useMemo(() => {
     const keys = new Set<string>();
@@ -3203,79 +3191,34 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setPdfOverlayInitialFile(null);
-                  setPdfOverlayModalOpen(true);
+                  if (pdfOverlayRecord) {
+                    setPdfAdjustOpen((v) => !v);
+                  } else {
+                    setPdfOverlayInitialFile(null);
+                    setPdfOverlayModalOpen(true);
+                  }
                 }}
-                className="px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/60 text-emerald-200 text-[11px] font-extrabold inline-flex items-center gap-1 transition whitespace-nowrap"
-                title="開啟 PDF 底圖匯入與兩點對齊工具（僅存本機 IndexedDB，不寫入雲端試算表）"
+                className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-extrabold inline-flex items-center gap-1.5 transition whitespace-nowrap ${
+                  pdfOverlayRecord && pdfAdjustOpen
+                    ? 'bg-emerald-500 text-slate-950 border-emerald-300 shadow'
+                    : 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/60 text-emerald-200'
+                }`}
+                title={
+                  pdfOverlayRecord
+                    ? '開啟本層 PDF 底圖設定（顯示/隱藏、透明度、微調、重新對點、移除）'
+                    : '開啟 PDF 底圖匯入與兩點對齊工具（僅存本機 IndexedDB，不寫入雲端試算表）'
+                }
               >
-                <Layers className="w-3.5 h-3.5 text-emerald-300" />
-                套 PDF 底圖
+                <Layers className="w-3.5 h-3.5 shrink-0" />
+                <span>套 PDF 底圖</span>
+                {pdfOverlayRecord && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      pdfOverlayRecord.visible ? 'bg-emerald-300' : 'bg-slate-400'
+                    }`}
+                  />
+                )}
               </button>
-              {pdfOverlayRecord && (
-                <div className="inline-flex items-center gap-1.5 rounded-xl bg-slate-950 border border-emerald-500/35 px-2 py-1 text-[10.5px]">
-                  <button
-                    type="button"
-                    onClick={handleTogglePdfOverlayVisible}
-                    className={`px-1.5 py-0.5 rounded font-bold inline-flex items-center gap-1 ${
-                      pdfOverlayRecord.visible
-                        ? 'bg-emerald-500/20 text-emerald-200'
-                        : 'bg-slate-800 text-slate-400'
-                    }`}
-                    title={pdfOverlayRecord.visible ? '隱藏本層 PDF 底圖' : '顯示本層 PDF 底圖'}
-                  >
-                    {pdfOverlayRecord.visible ? (
-                      <Eye className="w-3 h-3" />
-                    ) : (
-                      <EyeOff className="w-3 h-3" />
-                    )}
-                    <span>{pdfOverlayRecord.visible ? '顯示底圖' : '已隱藏'}</span>
-                  </button>
-                  <label className="inline-flex items-center gap-1 text-slate-300">
-                    <span className="hidden md:inline">透明度</span>
-                    <input
-                      type="range"
-                      min={15}
-                      max={100}
-                      value={Math.round((pdfOverlayRecord.opacity ?? 0.55) * 100)}
-                      onChange={(e) => handleChangePdfOverlayOpacity(Number(e.target.value) / 100)}
-                      className="w-16 accent-emerald-400 cursor-pointer"
-                      aria-label="PDF 底圖透明度"
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setPdfAdjustOpen((v) => !v)}
-                    className={`px-1.5 py-0.5 rounded font-bold transition ${
-                      pdfAdjustOpen
-                        ? 'bg-amber-500/25 border border-amber-400/60 text-amber-200'
-                        : 'bg-slate-800 hover:bg-slate-700 text-amber-300'
-                    }`}
-                    title="展開／收合 XY 位移、縮放與旋轉微調面板"
-                  >
-                    微調
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPdfOverlayInitialFile(null);
-                      setPdfOverlayModalOpen(true);
-                    }}
-                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold"
-                    title="使用本層已載入的 PDF 重新點選兩點對齊"
-                  >
-                    重新對點
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleRemovePdfOverlay()}
-                    className="px-1.5 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 font-bold"
-                    title="移除本層本機 PDF 底圖"
-                  >
-                    移除底圖
-                  </button>
-                </div>
-              )}
             </>
           )}
           {floor.is_standard && outdatedSubStandardCount > 0 && onResyncAllSubStandard && (
@@ -3320,50 +3263,6 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </button>
             </>
           )}
-          <div className="inline-flex items-center rounded-xl bg-slate-950 border border-cyan-500/35 p-0.5 gap-0.5">
-            <select
-              aria-label="AI 健檢範圍"
-              value={auditScopeUnit}
-              onChange={(e) => setAuditScopeUnit(e.target.value)}
-              className="bg-transparent text-[11px] font-bold text-slate-300 pl-2 pr-1 py-1 focus:outline-none cursor-pointer max-w-[92px] truncate"
-            >
-              <option value="ALL" className="bg-slate-900 text-slate-100">
-                目前樓層
-              </option>
-              {prioritizedUnits.map((u) => (
-                <option key={u} value={u} className="bg-slate-900 text-slate-100">
-                  {u}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={auditLoading}
-              onClick={() => {
-                if (auditSummary !== null && !auditDrawerOpen) {
-                  setAuditDrawerOpen(true);
-                } else {
-                  void handleRunCategoryAudit();
-                }
-              }}
-              aria-label="AI 健檢"
-              className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 disabled:opacity-50 text-cyan-200 text-[11px] font-extrabold inline-flex items-center gap-1.5 transition whitespace-nowrap"
-            >
-              {auditLoading ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
-              )}
-              <span>AI 健檢</span>
-              {auditSummary !== null && !auditLoading && (
-                <span className="inline-flex items-center gap-1 font-mono text-[10.5px] pl-1 border-l border-cyan-500/30">
-                  <span className="text-rose-300">🔴 {auditOpenCounts.red}</span>
-                  <span className="text-amber-300">🟡 {auditOpenCounts.yellow}</span>
-                </span>
-              )}
-            </button>
-          </div>
-
           <div
             role="group"
             aria-label="圖面顯示模式切換"
@@ -3551,7 +3450,55 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             });
 
             return (
-              <div className="rounded-xl bg-slate-950/95 border border-amber-500/40 px-2.5 py-2 flex flex-wrap items-center gap-2 text-[11px]">
+              <div className="rounded-xl bg-slate-950/95 border border-emerald-500/40 px-2.5 py-2 flex flex-wrap items-center gap-2 text-[11px]">
+                {/* Quick Display / Opacity / Re-align / Remove Controls */}
+                <div className="flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-1">
+                  <button
+                    type="button"
+                    onClick={handleTogglePdfOverlayVisible}
+                    className={`px-2 py-0.5 rounded font-bold inline-flex items-center gap-1 ${
+                      pdfOverlayRecord.visible
+                        ? 'bg-emerald-500/20 text-emerald-200'
+                        : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {pdfOverlayRecord.visible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                    <span>{pdfOverlayRecord.visible ? '顯示底圖' : '已隱藏'}</span>
+                  </button>
+                  <label className="inline-flex items-center gap-1 text-slate-300">
+                    <span>透明度</span>
+                    <input
+                      type="range"
+                      min={15}
+                      max={100}
+                      value={Math.round((pdfOverlayRecord.opacity ?? 0.55) * 100)}
+                      onChange={(e) => handleChangePdfOverlayOpacity(Number(e.target.value) / 100)}
+                      className="w-16 accent-emerald-400 cursor-pointer"
+                      aria-label="PDF 底圖透明度"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPdfOverlayInitialFile(null);
+                      setPdfOverlayModalOpen(true);
+                    }}
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold"
+                  >
+                    重新對點
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPdfAdjustOpen(false);
+                      void handleRemovePdfOverlay();
+                    }}
+                    className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 font-bold"
+                  >
+                    移除底圖
+                  </button>
+                </div>
+
                 <div className="flex items-center gap-1 rounded-lg bg-slate-900 border border-slate-700 p-0.5">
                   <button
                     type="button"
@@ -3720,6 +3667,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 >
                   <RotateCcw className="w-3 h-3" />
                   重設微調
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPdfAdjustOpen(false)}
+                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold"
+                >
+                  收合
                 </button>
               </div>
             );
@@ -5460,7 +5414,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             {/* RIGHT VERTICAL FLOATING COLUMN — Operation Modes + Category Stamp Palette */}
             {/* ============================================================= */}
             {!isHotspotMode && (
-            <div className="absolute right-2 top-3 bottom-3 z-20 flex flex-col items-end gap-1.5 pointer-events-none">
+            <div
+              className={`absolute right-2 top-3 bottom-3 z-20 flex pointer-events-none ${
+                fullscreen
+                  ? 'flex-col items-end gap-1.5'
+                  : 'flex-row-reverse items-start gap-2'
+              }`}
+            >
               <div
                 aria-label="操作模式工具列"
                 className="pointer-events-auto flex flex-col items-center gap-1 rounded-2xl bg-slate-950/82 backdrop-blur-md border border-slate-700/75 p-1 shadow-2xl shrink-0"
@@ -5668,7 +5628,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 </button>
               </div>
 
-              {/* Compact 2-Column Scrollable Category Stamp Palette (Visible ONLY in 分類模式; synced across Standard / Non-Standard / Fullscreen) */}
+              {/* Category Stamp Palette: left of right toolbar in normal mode; bottom-right in fullscreen */}
               {displayMode === 'category' && (
                 <div
                   aria-label="分類蓋章表"
@@ -5680,18 +5640,22 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   onWheel={(e) => e.stopPropagation()}
                   onContextMenu={(e) => e.preventDefault()}
                   style={{ touchAction: 'pan-y' }}
-                  className="no-select-touch pointer-events-auto w-[104px] sm:w-[112px] min-h-0 flex-1 max-h-[260px] rounded-2xl bg-slate-950/90 backdrop-blur-md border border-emerald-500/45 p-1.5 shadow-2xl flex flex-col gap-1 overflow-hidden"
+                  className={`no-select-touch pointer-events-auto rounded-2xl bg-slate-950/92 backdrop-blur-md border border-emerald-500/45 p-2 shadow-2xl flex flex-col gap-1.5 overflow-hidden ${
+                    fullscreen
+                      ? 'w-[116px] sm:w-[128px] min-h-0 flex-1 max-h-[260px]'
+                      : 'w-[144px] sm:w-[164px] max-h-full'
+                  }`}
                 >
                   <div className="flex items-center justify-between px-1 pb-0.5 border-b border-slate-800 shrink-0">
-                    <span className="text-[9.5px] font-extrabold text-emerald-300 flex items-center gap-1">
-                      <Stamp className="w-2.5 h-2.5" />
+                    <span className="text-[10px] font-extrabold text-emerald-300 flex items-center gap-1">
+                      <Stamp className="w-3 h-3" />
                       分類表
                     </span>
                     {stampCategory && (
                       <button
                         type="button"
                         onClick={() => setStampCategory(null)}
-                        className="text-[9px] text-slate-400 hover:text-white font-bold"
+                        className="text-[9.5px] text-slate-400 hover:text-white font-bold"
                         title="退出蓋章模式"
                       >
                         退出
@@ -5700,7 +5664,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   </div>
                   <div
                     style={{ touchAction: 'pan-y' }}
-                    className="grid grid-cols-2 gap-1 overflow-y-auto overscroll-contain pr-0.5"
+                    className="grid grid-cols-2 gap-1.5 overflow-y-auto overscroll-contain pr-0.5"
                   >
                     {allCategories.map((cat) => {
                       const shortLbl = getCategoryShortLabel(cat);
@@ -5724,7 +5688,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                               setStampCategory(cat);
                             }
                           }}
-                          className={`px-0.5 py-1.5 rounded-lg border text-[9.5px] sm:text-[10px] tracking-tight font-extrabold leading-none text-center truncate transition active:scale-95 ${
+                          className={`px-1 py-1.5 rounded-lg border text-[10px] sm:text-[10.5px] tracking-tight font-extrabold leading-tight text-center truncate transition active:scale-95 ${
                             isActive ? `${pal.chipActive} ring-1 ring-white shadow` : pal.chipIdle
                           }`}
                         >
@@ -5742,7 +5706,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             {!isHotspotMode && (
             <div
               className={`absolute top-2.5 left-16 ${
-                displayMode === 'category' ? 'right-[108px] sm:right-[118px]' : 'right-16'
+                displayMode === 'category'
+                  ? fullscreen
+                    ? 'right-[128px] sm:right-[140px]'
+                    : 'right-[214px] sm:right-[236px]'
+                  : 'right-16'
               } z-20 flex flex-wrap items-center justify-center gap-1.5 pointer-events-none`}
             >
               {layoffMode && hasCadLayers ? (
@@ -7575,6 +7543,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           };
           pdfOverlayRecordRef.current = rec;
           setPdfOverlayRecord(rec);
+          setPdfAdjustOpen(false);
           void saveFloorPdfBasemap(rec);
           onNotify?.(
             'success',
