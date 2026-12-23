@@ -1,0 +1,262 @@
+export interface PdfOverlayMatrix {
+  a: number;
+  b: number;
+  e: number;
+  f: number;
+}
+
+export interface FloorPdfBasemapRecord {
+  key: string; // `${projectId}::${floorId}`
+  projectId: string;
+  floorId: string;
+  fileName: string;
+  pageNumber: number;
+  totalPages: number;
+  pdfBlob: Blob;
+  imageBlob: Blob;
+  imageWidth: number;
+  imageHeight: number;
+  transform: PdfOverlayMatrix;
+  visible: boolean;
+  opacity: number; // 0.15..1.0
+  updatedAt: number;
+}
+
+export interface Point2 {
+  x: number;
+  y: number;
+}
+
+const DB_NAME = 'cad_silicone_floor_pdf_basemaps_v1';
+const DB_VERSION = 1;
+const STORE_BASEMAPS = 'basemaps';
+
+const memoryFallback = new Map<string, FloorPdfBasemapRecord>();
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
+function isIndexedDbAvailable(): boolean {
+  try {
+    return typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined';
+  } catch {
+    return false;
+  }
+}
+
+function openBasemapDb(): Promise<IDBDatabase | null> {
+  if (!isIndexedDbAvailable()) return Promise.resolve(null);
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    try {
+      const req = window.indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_BASEMAPS)) {
+          db.createObjectStore(STORE_BASEMAPS, { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => resolve(null);
+    } catch {
+      dbPromise = null;
+      resolve(null);
+    }
+  });
+
+  return dbPromise;
+}
+
+export function makeBasemapKey(projectId: string, floorId: string): string {
+  const pid = String(projectId || 'default').trim() || 'default';
+  const fid = String(floorId || 'floor').trim() || 'floor';
+  return `${pid}::${fid}`;
+}
+
+export async function getFloorPdfBasemap(
+  projectId: string,
+  floorId: string
+): Promise<FloorPdfBasemapRecord | null> {
+  const key = makeBasemapKey(projectId, floorId);
+  const db = await openBasemapDb();
+  if (!db) {
+    return memoryFallback.get(key) ?? null;
+  }
+  return new Promise<FloorPdfBasemapRecord | null>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_BASEMAPS, 'readonly');
+      const store = tx.objectStore(STORE_BASEMAPS);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        resolve((req.result as FloorPdfBasemapRecord | undefined) ?? null);
+      };
+      req.onerror = () => resolve(memoryFallback.get(key) ?? null);
+    } catch {
+      resolve(memoryFallback.get(key) ?? null);
+    }
+  });
+}
+
+export async function saveFloorPdfBasemap(record: FloorPdfBasemapRecord): Promise<void> {
+  memoryFallback.set(record.key, record);
+  const db = await openBasemapDb();
+  if (!db) return;
+  return new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_BASEMAPS, 'readwrite');
+      const store = tx.objectStore(STORE_BASEMAPS);
+      store.put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function deleteFloorPdfBasemap(projectId: string, floorId: string): Promise<void> {
+  const key = makeBasemapKey(projectId, floorId);
+  memoryFallback.delete(key);
+  const db = await openBasemapDb();
+  if (!db) return;
+  return new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_BASEMAPS, 'readwrite');
+      tx.objectStore(STORE_BASEMAPS).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
+ * Solves similarity transform (uniform scale + rotation + translation):
+ *   svgX = a * pdfX - b * pdfY + e
+ *   svgY = b * pdfX + a * pdfY + f
+ * Equivalent to SVG transform="matrix(a b -b a e f)".
+ */
+export function solveTwoPointOverlayMatrix(
+  pdfP1: Point2,
+  pdfP2: Point2,
+  svgP1: Point2,
+  svgP2: Point2
+): { matrix: PdfOverlayMatrix; scale: number; rotationDeg: number } | null {
+  const dxP = pdfP2.x - pdfP1.x;
+  const dyP = pdfP2.y - pdfP1.y;
+  const lenP2 = dxP * dxP + dyP * dyP;
+  const dxS = svgP2.x - svgP1.x;
+  const dyS = svgP2.y - svgP1.y;
+  const lenS2 = dxS * dxS + dyS * dyS;
+
+  if (lenP2 < 1e-6 || lenS2 < 1e-9) return null;
+
+  const a = (dxP * dxS + dyP * dyS) / lenP2;
+  const b = (dxP * dyS - dyP * dxS) / lenP2;
+  const e = svgP1.x - (a * pdfP1.x - b * pdfP1.y);
+  const f = svgP1.y - (b * pdfP1.x + a * pdfP1.y);
+
+  const scale = Math.hypot(a, b);
+  const rotationDeg = (Math.atan2(b, a) * 180) / Math.PI;
+
+  return {
+    matrix: { a, b, e, f },
+    scale,
+    rotationDeg,
+  };
+}
+
+let workerInitialized = false;
+
+export async function renderPdfPageToImageBlob(
+  pdfBlob: Blob,
+  requestedPage = 1
+): Promise<{
+  totalPages: number;
+  pageNumber: number;
+  imageBlob: Blob;
+  width: number;
+  height: number;
+}> {
+  const [pdfjsLib, workerModule] = await Promise.all([
+    import('pdfjs-dist'),
+    import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+  ]);
+
+  if (!workerInitialized) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = workerModule.default;
+    workerInitialized = true;
+  }
+
+  const data = new Uint8Array(await pdfBlob.arrayBuffer());
+  const loadingTask = pdfjsLib.getDocument({ data });
+  const pdf = await loadingTask.promise;
+
+  try {
+    const totalPages = Math.max(1, pdf.numPages || 1);
+    const pageNumber = Math.min(totalPages, Math.max(1, Math.floor(requestedPage || 1)));
+    const page = await pdf.getPage(pageNumber);
+
+    const baseViewport = page.getViewport({ scale: 1 });
+    const maxDim = Math.max(baseViewport.width, baseViewport.height, 1);
+    // Keep longest side ~2600px for crisp vector lines without blowing mobile RAM
+    const targetScale = Math.min(3.5, Math.max(1.25, 2600 / maxDim));
+    const viewport = page.getViewport({ scale: targetScale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('無法建立畫布渲染 PDF 頁面');
+    }
+
+    // White background so dark architectural lines remain crisp
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({
+      canvas,
+      canvasContext: ctx,
+      viewport,
+    }).promise;
+
+    const imageBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error('PDF 頁面轉換圖片失敗'));
+        },
+        'image/png',
+        0.92
+      );
+    });
+
+    return {
+      totalPages,
+      pageNumber,
+      imageBlob,
+      width: canvas.width,
+      height: canvas.height,
+    };
+  } finally {
+    try {
+      await loadingTask.destroy();
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}

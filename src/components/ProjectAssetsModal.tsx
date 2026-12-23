@@ -12,10 +12,8 @@ import {
   FolderPlus,
   Layers,
   Loader2,
-  Map as MapIcon,
   Plus,
   RefreshCw,
-  RotateCcw,
   Sparkles,
   Trash2,
   Upload,
@@ -37,7 +35,7 @@ import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import type { DwgBatchImportItemResult, DwgBatchImportResult } from './DwgImportModal';
 
 type FlowStep = 'choose' | 'new' | 'append_pick' | 'append';
-type SlotKey = 'plan_dwg' | 'schedule_dwg' | 'basemap_pdf' | 'schedule_pdf';
+type SlotKey = 'plan_dwg' | 'schedule_dwg' | 'schedule_pdf';
 
 interface DwgQueueItem {
   key: string;
@@ -62,8 +60,8 @@ interface ProjectAssetsModalProps {
   standardFloorName: string;
   nonStandardFloorCount: number;
   scheduleCodeCount: number;
-  basemapLayerCount: number;
-  hasBasemapBackup: boolean;
+  basemapLayerCount?: number;
+  hasBasemapBackup?: boolean;
   projects: ProjectListItem[];
   quoteTemplates: QuoteTemplate[];
   defaultQuoteTemplateId?: string | null;
@@ -73,8 +71,8 @@ interface ProjectAssetsModalProps {
   onBatchImported: (result: DwgBatchImportResult) => boolean;
   onClose: () => void;
   onOpenDwgImport: () => void;
-  onOpenPdfBasemapWithFile: (file?: File) => void;
-  onRestorePdfBasemap: () => void;
+  onOpenPdfBasemapWithFile?: (file?: File) => void;
+  onRestorePdfBasemap?: () => void;
   onOpenAuditCenter: () => void;
   onReconnectEngine?: () => Promise<EngineConnectionInfo>;
   onNotify?: (type: 'success' | 'error' | 'info', text: string) => void;
@@ -90,8 +88,6 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
   standardFloorName,
   nonStandardFloorCount,
   scheduleCodeCount,
-  basemapLayerCount,
-  hasBasemapBackup,
   projects,
   quoteTemplates,
   defaultQuoteTemplateId,
@@ -100,8 +96,6 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
   onSelectProject,
   onBatchImported,
   onClose,
-  onOpenPdfBasemapWithFile,
-  onRestorePdfBasemap,
   onOpenAuditCenter,
   onReconnectEngine,
   onNotify,
@@ -147,7 +141,6 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
 
   const planInputRef = useRef<HTMLInputElement | null>(null);
   const scheduleDwgInputRef = useRef<HTMLInputElement | null>(null);
-  const basemapPdfInputRef = useRef<HTMLInputElement | null>(null);
   const schedulePdfInputRef = useRef<HTMLInputElement | null>(null);
 
   const effectiveProjectName =
@@ -242,18 +235,6 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
     }
     setSlotError(null);
     setScheduleDwgFile(f);
-  };
-
-  const handleBasemapPdfFiles = (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    const f = fileList[0];
-    if (!isPdfFile(f)) {
-      setSlotError('「平面圖 PDF（底圖）」僅支援 .pdf 格式檔案。');
-      return;
-    }
-    setSlotError(null);
-    onClose();
-    onOpenPdfBasemapWithFile(f);
   };
 
   const handleSchedulePdfFiles = (fileList: FileList | null) => {
@@ -837,75 +818,10 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
             )}
         </div>
 
-        {/* Slot 3: 平面圖 PDF（底圖） */}
-        <div
-          {...dropHandlers('basemap_pdf', handleBasemapPdfFiles)}
-          className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition ${
-            dragOverSlot === 'basemap_pdf'
-              ? 'bg-emerald-500/15 border-emerald-400 ring-2 ring-emerald-400/50'
-              : 'bg-slate-950/75 border-slate-800'
-          }`}
-        >
-          <div className="space-y-2.5">
-            <div className="flex items-start gap-2">
-              <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shrink-0">
-                <MapIcon className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <h3 className="text-xs font-extrabold text-white">3. 平面圖 PDF（底圖）</h3>
-                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[9.5px] font-extrabold">
-                    底圖
-                  </span>
-                </div>
-                <p className="text-[10.5px] text-slate-400">
-                  僅替換向量底圖線條（目前 {basemapLayerCount} 層），保留所有標點與報價
-                </p>
-              </div>
-            </div>
-
-            <input
-              ref={basemapPdfInputRef}
-              type="file"
-              accept=".pdf"
-              className="hidden"
-              onChange={(e) => {
-                handleBasemapPdfFiles(e.target.files);
-                e.target.value = '';
-              }}
-            />
-
-            <button
-              type="button"
-              disabled={flowStep === 'new'}
-              onClick={() => basemapPdfInputRef.current?.click()}
-              className="w-full py-3 px-3 rounded-xl border border-dashed border-slate-700 hover:border-emerald-400/70 disabled:opacity-40 bg-slate-900/60 hover:bg-slate-900 text-xs text-slate-300 flex flex-col items-center gap-1 transition"
-            >
-              <Upload className="w-4 h-4 text-emerald-400" />
-              <span className="font-bold">
-                {flowStep === 'new'
-                  ? '請先建立案場後再套用向量 PDF 底圖'
-                  : '點擊選檔或拖曳向量 .pdf 替換底圖'}
-              </span>
-            </button>
-          </div>
-
-          {hasBasemapBackup && flowStep !== 'new' && (
-            <button
-              type="button"
-              onClick={onRestorePdfBasemap}
-              className="w-full py-1.5 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 font-bold text-[11px] inline-flex items-center justify-center gap-1 transition"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              還原替換前底圖
-            </button>
-          )}
-        </div>
-
-        {/* Slot 4: 門窗表 PDF (核對) */}
+        {/* Slot 3: 門窗表 PDF (核對) */}
         <div
           {...dropHandlers('schedule_pdf', handleSchedulePdfFiles)}
-          className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition ${
+          className={`md:col-span-2 rounded-2xl border p-4 flex flex-col justify-between gap-3 transition ${
             dragOverSlot === 'schedule_pdf'
               ? 'bg-cyan-500/15 border-cyan-400 ring-2 ring-cyan-400/50'
               : 'bg-slate-950/75 border-slate-800'
@@ -919,7 +835,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
                 </div>
                 <div>
                   <div className="flex items-center gap-1.5">
-                    <h3 className="text-xs font-extrabold text-white">4. 門窗表 PDF</h3>
+                    <h3 className="text-xs font-extrabold text-white">3. 門窗表 PDF</h3>
                     <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-[9.5px] font-extrabold">
                       核對
                     </span>

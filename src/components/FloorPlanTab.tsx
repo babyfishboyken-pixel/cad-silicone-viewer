@@ -75,6 +75,13 @@ import {
   isSubStandardOutdated,
 } from '../utils/standardFloorAlignment';
 import {
+  deleteFloorPdfBasemap,
+  getFloorPdfBasemap,
+  saveFloorPdfBasemap,
+  type FloorPdfBasemapRecord,
+} from '../utils/floorPdfBasemapCache';
+import { FloorPdfOverlayModal } from './FloorPdfOverlayModal';
+import {
   computeAdaptiveLabelScale,
   computeMarkerOnlyLayout,
   getCollisionZoomBucket,
@@ -269,6 +276,87 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     | { kind: 'bath'; bathId: string; name: string; unit: string }
     | null
   >(null);
+
+  // Per-floor local IndexedDB PDF Basemap Overlay (strictly local, never written to GAS)
+  const [pdfOverlayRecord, setPdfOverlayRecord] = useState<FloorPdfBasemapRecord | null>(null);
+  const [pdfOverlayUrl, setPdfOverlayUrl] = useState<string | null>(null);
+  const [pdfOverlayModalOpen, setPdfOverlayModalOpen] = useState(false);
+  const [pdfOverlayInitialFile, setPdfOverlayInitialFile] = useState<File | null>(null);
+  const pdfOverlayFileInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfOpacitySaveTimerRef = useRef<number | null>(null);
+
+  const effectiveProjectKey = projectName?.trim() || 'default_project';
+
+  useEffect(() => {
+    let cancelled = false;
+    void getFloorPdfBasemap(effectiveProjectKey, floor.id).then((rec) => {
+      if (cancelled) return;
+      setPdfOverlayRecord(rec);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveProjectKey, floor.id]);
+
+  useEffect(() => {
+    if (!pdfOverlayRecord?.imageBlob) {
+      setPdfOverlayUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+    const nextUrl = URL.createObjectURL(pdfOverlayRecord.imageBlob);
+    setPdfOverlayUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return nextUrl;
+    });
+    return () => {
+      URL.revokeObjectURL(nextUrl);
+    };
+  }, [pdfOverlayRecord?.imageBlob]);
+
+  useEffect(() => {
+    return () => {
+      if (pdfOpacitySaveTimerRef.current !== null) {
+        window.clearTimeout(pdfOpacitySaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleTogglePdfOverlayVisible = () => {
+    if (!pdfOverlayRecord) return;
+    const nextRec: FloorPdfBasemapRecord = {
+      ...pdfOverlayRecord,
+      visible: !pdfOverlayRecord.visible,
+      updatedAt: Date.now(),
+    };
+    setPdfOverlayRecord(nextRec);
+    void saveFloorPdfBasemap(nextRec);
+  };
+
+  const handleChangePdfOverlayOpacity = (nextOpacity: number) => {
+    if (!pdfOverlayRecord) return;
+    const clamped = Math.min(1, Math.max(0.15, nextOpacity));
+    const nextRec: FloorPdfBasemapRecord = {
+      ...pdfOverlayRecord,
+      opacity: clamped,
+      updatedAt: Date.now(),
+    };
+    setPdfOverlayRecord(nextRec);
+    if (pdfOpacitySaveTimerRef.current !== null) {
+      window.clearTimeout(pdfOpacitySaveTimerRef.current);
+    }
+    pdfOpacitySaveTimerRef.current = window.setTimeout(() => {
+      void saveFloorPdfBasemap(nextRec);
+    }, 220);
+  };
+
+  const handleRemovePdfOverlay = async () => {
+    await deleteFloorPdfBasemap(effectiveProjectKey, floor.id);
+    setPdfOverlayRecord(null);
+    onNotify?.('info', `已移除「${floor.name}」的本機 PDF 底圖`);
+  };
 
   // AI Audit state (shared drawer for current & future audit check types)
   const [auditScopeUnit, setAuditScopeUnit] = useState<'ALL' | string>('ALL');
@@ -2995,8 +3083,90 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           )}
         </div>
 
-        {/* Right: AI Audit Controls + Segmented [ 🔢 編號模式 | 🏷️ 分類模式 ] Toggle + Optional Close/Exit */}
+        {/* Right: PDF Basemap Overlay + AI Audit Controls + Segmented [ 🔢 編號模式 | 🏷️ 分類模式 ] Toggle + Optional Close/Exit */}
         <div className="flex items-center gap-1.5 ml-auto shrink-0 flex-wrap justify-end">
+          {!isHotspotMode && (
+            <>
+              <input
+                ref={pdfOverlayFileInputRef}
+                type="file"
+                accept=".pdf"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  if (!/\.pdf$/i.test(file.name)) {
+                    onNotify?.('error', '請選擇 .pdf 格式檔案');
+                    return;
+                  }
+                  setPdfOverlayInitialFile(file);
+                  setPdfOverlayModalOpen(true);
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => pdfOverlayFileInputRef.current?.click()}
+                className="px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/60 text-emerald-200 text-[11px] font-extrabold inline-flex items-center gap-1 transition whitespace-nowrap"
+                title="選擇 PDF 並兩點對齊疊合至本層底圖（僅存本機 IndexedDB，不寫入雲端試算表）"
+              >
+                <Layers className="w-3.5 h-3.5 text-emerald-300" />
+                套 PDF 底圖
+              </button>
+              {pdfOverlayRecord && (
+                <div className="inline-flex items-center gap-1.5 rounded-xl bg-slate-950 border border-emerald-500/35 px-2 py-1 text-[10.5px]">
+                  <button
+                    type="button"
+                    onClick={handleTogglePdfOverlayVisible}
+                    className={`px-1.5 py-0.5 rounded font-bold inline-flex items-center gap-1 ${
+                      pdfOverlayRecord.visible
+                        ? 'bg-emerald-500/20 text-emerald-200'
+                        : 'bg-slate-800 text-slate-400'
+                    }`}
+                    title={pdfOverlayRecord.visible ? '隱藏本層 PDF 底圖' : '顯示本層 PDF 底圖'}
+                  >
+                    {pdfOverlayRecord.visible ? (
+                      <Eye className="w-3 h-3" />
+                    ) : (
+                      <EyeOff className="w-3 h-3" />
+                    )}
+                    <span>{pdfOverlayRecord.visible ? '顯示底圖' : '已隱藏'}</span>
+                  </button>
+                  <label className="inline-flex items-center gap-1 text-slate-300">
+                    <span className="hidden md:inline">透明度</span>
+                    <input
+                      type="range"
+                      min={15}
+                      max={100}
+                      value={Math.round((pdfOverlayRecord.opacity ?? 0.55) * 100)}
+                      onChange={(e) => handleChangePdfOverlayOpacity(Number(e.target.value) / 100)}
+                      className="w-16 accent-emerald-400 cursor-pointer"
+                      aria-label="PDF 底圖透明度"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPdfOverlayInitialFile(null);
+                      setPdfOverlayModalOpen(true);
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold"
+                    title="使用本層已載入的 PDF 重新點選兩點對齊"
+                  >
+                    重新對點
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemovePdfOverlay()}
+                    className="px-1.5 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 font-bold"
+                    title="移除本層本機 PDF 底圖"
+                  >
+                    移除底圖
+                  </button>
+                </div>
+              )}
+            </>
+          )}
           {floor.is_standard && outdatedSubStandardCount > 0 && onResyncAllSubStandard && (
             <button
               type="button"
@@ -3262,9 +3432,26 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             }`}
           >
             <div ref={viewportTransformRef} className="relative w-full h-full">
+              {pdfOverlayRecord?.visible && pdfOverlayUrl && (
+                <svg
+                  viewBox={`${curMinX} ${curMinY} ${curW} ${curH}`}
+                  preserveAspectRatio="xMidYMid meet"
+                  className="absolute inset-0 w-full h-full pointer-events-none z-0"
+                >
+                  <image
+                    href={pdfOverlayUrl}
+                    x={0}
+                    y={0}
+                    width={pdfOverlayRecord.imageWidth}
+                    height={pdfOverlayRecord.imageHeight}
+                    opacity={pdfOverlayRecord.opacity}
+                    transform={`matrix(${pdfOverlayRecord.transform.a} ${pdfOverlayRecord.transform.b} ${-pdfOverlayRecord.transform.b} ${pdfOverlayRecord.transform.a} ${pdfOverlayRecord.transform.e} ${pdfOverlayRecord.transform.f})`}
+                  />
+                </svg>
+              )}
               <canvas
                 ref={basemapCanvasRef}
-                className="absolute inset-0 w-full h-full pointer-events-none"
+                className="absolute inset-0 w-full h-full pointer-events-none z-[5]"
               />
               <svg
                 ref={svgRef}
@@ -6984,6 +7171,24 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         onApplySuggestion={handleApplyAuditSuggestion}
         onIgnoreIssue={handleIgnoreAuditIssue}
         onRemoveWhitelistEntry={handleRemoveWhitelistRule}
+      />
+      <FloorPdfOverlayModal
+        open={pdfOverlayModalOpen}
+        projectId={effectiveProjectKey}
+        floor={floor}
+        initialFile={pdfOverlayInitialFile}
+        existingRecord={pdfOverlayInitialFile ? null : pdfOverlayRecord}
+        onClose={() => {
+          setPdfOverlayModalOpen(false);
+          setPdfOverlayInitialFile(null);
+        }}
+        onSaved={(rec) => {
+          setPdfOverlayRecord(rec);
+          onNotify?.(
+            'success',
+            `✓ 已將「${rec.fileName}」第 ${rec.pageNumber} 頁疊合為「${floor.name}」本機底圖`
+          );
+        }}
       />
     </div>
   );
