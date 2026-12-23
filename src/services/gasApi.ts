@@ -1,6 +1,7 @@
 import type {
   BlockDefinition,
   BuilderTemplate,
+  CadLayer,
   GasConfig,
   ProjectListItem,
   QuoteTemplate,
@@ -543,5 +544,138 @@ export async function deleteProjectInCloud(
   return gasPost(config, {
     action: 'delete_project',
     project_name: projectName,
+  });
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunk = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export async function uploadFloorUnderlayToDrive(
+  config: GasConfig,
+  params: {
+    projectName: string;
+    floorId: string;
+    fileName: string;
+    page: number;
+    vectorLayers: CadLayer[];
+    pdfFile?: File | null;
+    updatedAt: string;
+  }
+): Promise<{
+  ok: boolean;
+  assetKey: string;
+  driveFileId: string;
+  layersDriveFileId?: string;
+  updatedAt: string;
+}> {
+  const layersJson = JSON.stringify(params.vectorLayers);
+  const layersBytes = new TextEncoder().encode(layersJson);
+  const layersBase64 = bytesToBase64(layersBytes);
+
+  let pdfBase64 = '';
+  if (params.pdfFile && params.pdfFile.size > 0 && params.pdfFile.size <= 12 * 1024 * 1024) {
+    const buf = new Uint8Array(await params.pdfFile.arrayBuffer());
+    pdfBase64 = bytesToBase64(buf);
+  }
+
+  return gasPost(config, {
+    action: 'upload_floor_underlay',
+    project_name: params.projectName,
+    floor_id: params.floorId,
+    file_name: params.fileName,
+    page: params.page,
+    updated_at: params.updatedAt,
+    layers_json_base64: layersBase64,
+    ...(pdfBase64 ? { pdf_base64: pdfBase64 } : {}),
+  });
+}
+
+export async function downloadFloorUnderlayFromDrive(
+  config: GasConfig,
+  params: {
+    projectName: string;
+    floorId: string;
+    layersDriveFileId?: string;
+    driveFileId?: string;
+  }
+): Promise<{
+  driveFileId: string;
+  fileName: string;
+  vectorLayers?: CadLayer[];
+  pdfBlob?: Blob;
+  updatedAt?: string;
+}> {
+  const targetFileId = params.layersDriveFileId || params.driveFileId || '';
+  const kind = params.layersDriveFileId ? 'layers' : 'pdf';
+  const res = await gasGet<{
+    ok: boolean;
+    driveFileId: string;
+    fileName: string;
+    mimeType?: string;
+    content_base64: string;
+    updatedAt?: string;
+  }>(config, {
+    action: 'get_floor_underlay',
+    project: params.projectName,
+    floor_id: params.floorId,
+    kind,
+    ...(targetFileId ? { file_id: targetFileId } : {}),
+  });
+
+  const bytes = base64ToBytes(res.content_base64 || '');
+  const isJson =
+    kind === 'layers' ||
+    (res.mimeType && res.mimeType.includes('json')) ||
+    (res.fileName && res.fileName.toLowerCase().endsWith('.json'));
+
+  if (isJson) {
+    const jsonText = new TextDecoder().decode(bytes);
+    const parsed = JSON.parse(jsonText);
+    return {
+      driveFileId: res.driveFileId,
+      fileName: res.fileName,
+      vectorLayers: Array.isArray(parsed) ? (parsed as CadLayer[]) : undefined,
+      updatedAt: res.updatedAt,
+    };
+  }
+
+  return {
+    driveFileId: res.driveFileId,
+    fileName: res.fileName,
+    pdfBlob: new Blob([bytes.buffer as ArrayBuffer], { type: res.mimeType || 'application/pdf' }),
+    updatedAt: res.updatedAt,
+  };
+}
+
+export async function deleteFloorUnderlayFromDrive(
+  config: GasConfig,
+  params: {
+    projectName: string;
+    floorId: string;
+    driveFileId?: string;
+    layersDriveFileId?: string;
+  }
+): Promise<{ ok: boolean }> {
+  return gasPost(config, {
+    action: 'delete_floor_underlay',
+    project_name: params.projectName,
+    floor_id: params.floorId,
+    ...(params.driveFileId ? { drive_file_id: params.driveFileId } : {}),
+    ...(params.layersDriveFileId ? { layers_file_id: params.layersDriveFileId } : {}),
   });
 }

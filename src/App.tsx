@@ -2748,6 +2748,8 @@ export function App() {
             spaceBases={computed.space_bases}
             initialHighlightCode={jumpHighlightCode}
             projectName={workspace.project_name}
+            gasConfig={gasConfig}
+            isDemoMode={isDemoMode}
             engineBaseUrl={effectiveEngineBaseUrl}
             isEngineOnline={isEngineOnline}
             onReconnectEngine={() => runSingleEngineProbe(gasConfig.engineUrl, true, false)}
@@ -2890,6 +2892,8 @@ export function App() {
               spaceBases={computed.space_bases}
               initialHighlightCode={jumpHighlightCode}
               projectName={workspace.project_name}
+              gasConfig={gasConfig}
+              isDemoMode={isDemoMode}
               engineBaseUrl={effectiveEngineBaseUrl}
               isEngineOnline={isEngineOnline}
               onReconnectEngine={() => runSingleEngineProbe(gasConfig.engineUrl, true, false)}

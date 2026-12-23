@@ -10,6 +10,7 @@ import type {
   ComputedProjectResult,
   DoorCategory,
   FloorMarker,
+  FloorPdfUnderlayRef,
   FloorPlanData,
   PerimeterMode,
   Point2D,
@@ -655,6 +656,31 @@ function parseFloor(
       : {}),
     spaces,
     ...(unit_markers.length > 0 ? { unit_markers } : {}),
+    ...(asObj(raw.pdf_underlay)
+      ? (() => {
+          const u = asObj(raw.pdf_underlay)!;
+          const ref: FloorPdfUnderlayRef = {
+            assetKey: String(u.assetKey || ''),
+            driveFileId: String(u.driveFileId || ''),
+            ...(typeof u.layersDriveFileId === 'string' && u.layersDriveFileId
+              ? { layersDriveFileId: u.layersDriveFileId }
+              : {}),
+            fileName: String(u.fileName || '底圖.pdf'),
+            page: Math.max(1, num(u.page, 1)),
+            offsetX: num(u.offsetX, 0),
+            offsetY: num(u.offsetY, 0),
+            scale: num(u.scale, 1) > 0 ? num(u.scale, 1) : 1,
+            rotation: num(u.rotation, 0),
+            opacity: Math.min(1, Math.max(0.15, num(u.opacity, 0.9))),
+            visible: u.visible !== undefined ? Boolean(u.visible) : true,
+            ...(Array.isArray(u.hiddenLayers)
+              ? { hiddenLayers: u.hiddenLayers.map((x) => String(x || '')).filter(Boolean) }
+              : {}),
+            updatedAt: String(u.updatedAt || ''),
+          };
+          return { pdf_underlay: ref };
+        })()
+      : {}),
     markers,
     bathrooms,
     zones,
@@ -1578,6 +1604,29 @@ export function buildGasSavePayload(
     ...(fl.standard_updated_at !== undefined ? { standard_updated_at: fl.standard_updated_at } : {}),
     ...(fl.last_synced_standard_version !== undefined
       ? { last_synced_standard_version: fl.last_synced_standard_version }
+      : {}),
+    ...(fl.pdf_underlay
+      ? {
+          pdf_underlay: {
+            assetKey: fl.pdf_underlay.assetKey,
+            driveFileId: fl.pdf_underlay.driveFileId,
+            ...(fl.pdf_underlay.layersDriveFileId
+              ? { layersDriveFileId: fl.pdf_underlay.layersDriveFileId }
+              : {}),
+            fileName: fl.pdf_underlay.fileName,
+            page: fl.pdf_underlay.page,
+            offsetX: fl.pdf_underlay.offsetX,
+            offsetY: fl.pdf_underlay.offsetY,
+            scale: fl.pdf_underlay.scale,
+            rotation: fl.pdf_underlay.rotation,
+            opacity: fl.pdf_underlay.opacity,
+            visible: fl.pdf_underlay.visible,
+            ...(fl.pdf_underlay.hiddenLayers && fl.pdf_underlay.hiddenLayers.length > 0
+              ? { hiddenLayers: fl.pdf_underlay.hiddenLayers }
+              : {}),
+            updatedAt: fl.pdf_underlay.updatedAt,
+          },
+        }
       : {}),
     is_duplicate_of_standard: Boolean(fl.is_duplicate_standard),
     included: fl.enabled,

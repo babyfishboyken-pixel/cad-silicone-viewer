@@ -214,6 +214,57 @@ function doGet(e) {
       return jsonOut({ ok: true, quote_templates: quoteTemplates });
     }
 
+    // 動作：從 Google Drive project_assets 讀取指定樓層 PDF 底圖（或向量圖層 JSON）
+    if (action === 'get_floor_underlay') {
+      const projectName = String(e.parameter.project || e.parameter.project_name || '').trim();
+      const floorId = String(e.parameter.floor_id || '').trim();
+      const fileIdParam = String(e.parameter.file_id || '').trim();
+      const preferKind = String(e.parameter.kind || 'layers').trim(); // 'layers' | 'pdf'
+
+      let targetFile = null;
+      if (fileIdParam) {
+        try {
+          const f = DriveApp.getFileById(fileIdParam);
+          if (f && !f.isTrashed()) targetFile = f;
+        } catch (_) {}
+      }
+
+      let manifestEntry = null;
+      if (projectName && floorId) {
+        const folder = getOrCreateProjectAssetFolder(ss, projectName, false);
+        if (folder) {
+          const manifest = readProjectManifest(folder);
+          manifestEntry = (manifest.underlays && manifest.underlays[floorId]) || null;
+          if (!targetFile && manifestEntry) {
+            const fid =
+              preferKind === 'pdf'
+                ? manifestEntry.driveFileId
+                : (manifestEntry.layersDriveFileId || manifestEntry.driveFileId);
+            if (fid) {
+              try {
+                const f = DriveApp.getFileById(fid);
+                if (f && !f.isTrashed()) targetFile = f;
+              } catch (_) {}
+            }
+          }
+        }
+      }
+
+      if (!targetFile) {
+        return jsonOut({ ok: false, error: '找不到該樓層的雲端 PDF 底圖檔案' });
+      }
+
+      const blob = targetFile.getBlob();
+      return jsonOut({
+        ok: true,
+        driveFileId: targetFile.getId(),
+        fileName: targetFile.getName(),
+        mimeType: blob.getContentType(),
+        content_base64: Utilities.base64Encode(blob.getBytes()),
+        updatedAt: (manifestEntry && manifestEntry.updatedAt) || nowIso()
+      });
+    }
+
     return jsonOut({ ok: false, error: '未知的 action: ' + action });
   } catch (err) {
     return jsonOut({ ok: false, error: String(err) });
@@ -358,6 +409,91 @@ function doPost(e) {
       deleteRowsByKey(sheets.billing, name);
       deleteRowsByKey(sheets.matrix, name);
       return jsonOut({ ok: true, message: '已刪除案場：' + name });
+    }
+
+    // 動作 6：上傳／更新樓層 PDF 底圖至 Google Drive (project_assets/<案場>/ + manifest.json)
+    if (action === 'upload_floor_underlay') {
+      const projectName = String(body.project_name || '').trim();
+      const floorId = String(body.floor_id || '').trim();
+      const fileName = String(body.file_name || 'underlay.pdf').trim();
+      const page = Math.max(1, Number(body.page) || 1);
+      const pdfBase64 = typeof body.pdf_base64 === 'string' ? body.pdf_base64 : '';
+      const layersBase64 = typeof body.layers_json_base64 === 'string' ? body.layers_json_base64 : '';
+      if (!projectName || !floorId) {
+        return jsonOut({ ok: false, error: '缺少 project_name 或 floor_id' });
+      }
+      if (!pdfBase64 && !layersBase64) {
+        return jsonOut({ ok: false, error: '缺少底圖檔案內容 (pdf_base64 / layers_json_base64)' });
+      }
+
+      const folder = getOrCreateProjectAssetFolder(ss, projectName, true);
+      const safeFloorId = sanitizeDriveName(floorId);
+      const manifest = readProjectManifest(folder);
+      manifest.underlays = manifest.underlays || {};
+      const prevEntry = manifest.underlays[floorId] || {};
+
+      let driveFileId = prevEntry.driveFileId || '';
+      if (pdfBase64) {
+        const pdfBytes = Utilities.base64Decode(pdfBase64);
+        const pdfBlob = Utilities.newBlob(pdfBytes, 'application/pdf', 'underlay_' + safeFloorId + '.pdf');
+        driveFileId = upsertDriveFile(folder, 'underlay_' + safeFloorId + '.pdf', pdfBlob);
+      }
+
+      let layersDriveFileId = prevEntry.layersDriveFileId || '';
+      if (layersBase64) {
+        const layerBytes = Utilities.base64Decode(layersBase64);
+        const layerBlob = Utilities.newBlob(layerBytes, 'application/json', 'underlay_' + safeFloorId + '_layers.json');
+        layersDriveFileId = upsertDriveFile(folder, 'underlay_' + safeFloorId + '_layers.json', layerBlob);
+      }
+
+      const ts = String(body.updated_at || nowIso());
+      const assetKey = 'underlay_' + safeFloorId;
+      manifest.project_name = projectName;
+      manifest.updated_at = ts;
+      manifest.underlays[floorId] = {
+        assetKey: assetKey,
+        driveFileId: driveFileId,
+        layersDriveFileId: layersDriveFileId,
+        fileName: fileName,
+        page: page,
+        updatedAt: ts
+      };
+      writeProjectManifest(folder, manifest);
+
+      return jsonOut({
+        ok: true,
+        assetKey: assetKey,
+        driveFileId: driveFileId,
+        layersDriveFileId: layersDriveFileId,
+        updatedAt: ts
+      });
+    }
+
+    // 動作 7：刪除樓層 PDF 底圖（清理 Drive 檔案與 manifest.json）
+    if (action === 'delete_floor_underlay') {
+      const projectName = String(body.project_name || '').trim();
+      const floorId = String(body.floor_id || '').trim();
+      const driveFileId = String(body.drive_file_id || '').trim();
+      const layersFileId = String(body.layers_file_id || '').trim();
+
+      if (driveFileId) trashDriveFileById(driveFileId);
+      if (layersFileId) trashDriveFileById(layersFileId);
+
+      if (projectName && floorId) {
+        const folder = getOrCreateProjectAssetFolder(ss, projectName, false);
+        if (folder) {
+          const manifest = readProjectManifest(folder);
+          if (manifest.underlays && manifest.underlays[floorId]) {
+            const ent = manifest.underlays[floorId];
+            if (ent.driveFileId) trashDriveFileById(ent.driveFileId);
+            if (ent.layersDriveFileId) trashDriveFileById(ent.layersDriveFileId);
+            delete manifest.underlays[floorId];
+            manifest.updated_at = nowIso();
+            writeProjectManifest(folder, manifest);
+          }
+        }
+      }
+      return jsonOut({ ok: true, message: '已清理雲端 PDF 底圖與 manifest 索引' });
     }
 
     return jsonOut({ ok: false, error: '未知的 POST action: ' + action });
@@ -655,4 +791,73 @@ function replaceMatrixRows(sheet, payload) {
     ];
   });
   sheet.getRange(startRow, 1, rows.length, 14).setValues(rows);
+}
+
+// ==================== Google Drive project_assets 與 manifest.json 輔助函式 ====================
+function sanitizeDriveName(name) {
+  return String(name || 'item')
+    .replace(/[\\/:*?"<>|#%]+/g, '_')
+    .replace(/\s+/g, '_')
+    .slice(0, 80) || 'item';
+}
+
+function getOrCreateChildFolder(parentFolder, folderName, createIfMissing) {
+  const it = parentFolder.getFoldersByName(folderName);
+  if (it.hasNext()) return it.next();
+  return createIfMissing ? parentFolder.createFolder(folderName) : null;
+}
+
+function getOrCreateProjectAssetFolder(ss, projectName, createIfMissing) {
+  let rootParent = null;
+  try {
+    const ssFile = DriveApp.getFileById(ss.getId());
+    const parents = ssFile.getParents();
+    if (parents.hasNext()) rootParent = parents.next();
+  } catch (_) {}
+  if (!rootParent) {
+    rootParent = DriveApp.getRootFolder();
+  }
+  const assetsRoot = getOrCreateChildFolder(rootParent, 'project_assets', createIfMissing);
+  if (!assetsRoot) return null;
+  return getOrCreateChildFolder(assetsRoot, sanitizeDriveName(projectName), createIfMissing);
+}
+
+function readProjectManifest(folder) {
+  const it = folder.getFilesByName('manifest.json');
+  if (!it.hasNext()) return { underlays: {} };
+  try {
+    const parsed = JSON.parse(it.next().getBlob().getDataAsString('UTF-8'));
+    return parsed && typeof parsed === 'object' ? parsed : { underlays: {} };
+  } catch (_) {
+    return { underlays: {} };
+  }
+}
+
+function writeProjectManifest(folder, manifest) {
+  const content = JSON.stringify(manifest, null, 2);
+  const it = folder.getFilesByName('manifest.json');
+  if (it.hasNext()) {
+    const file = it.next();
+    file.setContent(content);
+    return file.getId();
+  }
+  const created = folder.createFile('manifest.json', content, MimeType.PLAIN_TEXT);
+  return created.getId();
+}
+
+function upsertDriveFile(folder, fileName, blob) {
+  const it = folder.getFilesByName(fileName);
+  while (it.hasNext()) {
+    try { it.next().setTrashed(true); } catch (_) {}
+  }
+  const created = folder.createFile(blob);
+  return created.getId();
+}
+
+function trashDriveFileById(fileId) {
+  if (!fileId) return;
+  try {
+    const f = DriveApp.getFileById(fileId);
+    if (f && !f.isTrashed()) f.setTrashed(true);
+  } catch (_) {}
 }

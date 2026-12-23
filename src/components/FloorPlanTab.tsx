@@ -39,7 +39,9 @@ import {
   type ComputedSpaceBases,
   type DoorCategory,
   type FloorMarker,
+  type FloorPdfUnderlayRef,
   type FloorPlanData,
+  type GasConfig,
   type Point2D,
   type QuoteAllocation,
   type ScheduleEntry,
@@ -120,6 +122,11 @@ import { renderCadBasemapToCanvas } from '../utils/cadCanvasRenderer';
 import { AiAuditDrawer } from './AiAuditDrawer';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import { runCategoryAuditViaEngine, type EngineConnectionInfo } from '../services/localEngineApi';
+import {
+  deleteFloorUnderlayFromDrive,
+  downloadFloorUnderlayFromDrive,
+  uploadFloorUnderlayToDrive,
+} from '../services/gasApi';
 import type {
   AuditIssue,
   AuditSeverity,
@@ -217,6 +224,8 @@ interface FloorPlanTabProps {
   headerBadge?: string;
   onCloseModal?: () => void;
   projectName?: string;
+  gasConfig?: GasConfig;
+  isDemoMode?: boolean;
   engineBaseUrl?: string;
   isEngineOnline?: boolean;
   onReconnectEngine?: () => Promise<EngineConnectionInfo>;
@@ -253,6 +262,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   headerBadge,
   onCloseModal,
   projectName,
+  gasConfig,
+  isDemoMode = false,
   engineBaseUrl,
   isEngineOnline = false,
   onReconnectEngine,
@@ -302,17 +313,165 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const pdfRepeatIntervalRef = useRef<number | null>(null);
 
   const effectiveProjectKey = projectName?.trim() || 'default_project';
+  const [pdfCloudSyncText, setPdfCloudSyncText] = useState<string | null>(null);
+  const cloudUnderlaySyncTimerRef = useRef<number | null>(null);
+
+  const buildCloudUnderlayRef = useCallback(
+    (rec: FloorPdfBasemapRecord): FloorPdfUnderlayRef => {
+      const adj = rec.adjust ?? DEFAULT_PDF_OVERLAY_ADJUST;
+      return {
+        assetKey: `underlay_${floor.id}`,
+        driveFileId: rec.driveFileId || floor.pdf_underlay?.driveFileId || '',
+        ...(rec.layersDriveFileId || floor.pdf_underlay?.layersDriveFileId
+          ? { layersDriveFileId: rec.layersDriveFileId || floor.pdf_underlay?.layersDriveFileId }
+          : {}),
+        fileName: rec.fileName || '底圖.pdf',
+        page: rec.pageNumber || 1,
+        offsetX: adj.offsetX,
+        offsetY: adj.offsetY,
+        scale: adj.scaleFactor,
+        rotation: adj.rotationDeg,
+        opacity: rec.opacity,
+        visible: rec.visible,
+        ...(rec.hiddenLayers && rec.hiddenLayers.length > 0 ? { hiddenLayers: rec.hiddenLayers } : {}),
+        updatedAt: rec.cloudUpdatedAt || floor.pdf_underlay?.updatedAt || new Date().toISOString(),
+      };
+    },
+    [floor.id, floor.pdf_underlay]
+  );
+
+  const syncUnderlayRefToFloor = useCallback(
+    (rec: FloorPdfBasemapRecord, immediate = false) => {
+      if (cloudUnderlaySyncTimerRef.current !== null) {
+        window.clearTimeout(cloudUnderlaySyncTimerRef.current);
+        cloudUnderlaySyncTimerRef.current = null;
+      }
+      const commitRef = () => {
+        const refObj = buildCloudUnderlayRef(rec);
+        onUpdateFloor((prev) => ({
+          ...prev,
+          pdf_underlay: refObj,
+        }));
+      };
+      if (immediate) {
+        commitRef();
+      } else {
+        cloudUnderlaySyncTimerRef.current = window.setTimeout(() => {
+          cloudUnderlaySyncTimerRef.current = null;
+          commitRef();
+        }, 350);
+      }
+    },
+    [buildCloudUnderlayRef, onUpdateFloor]
+  );
 
   useEffect(() => {
     let cancelled = false;
-    void getFloorPdfBasemap(effectiveProjectKey, floor.id).then((rec) => {
+    const cloudRef = floor.pdf_underlay;
+
+    const loadOrHydrate = async () => {
+      const localRec = await getFloorPdfBasemap(effectiveProjectKey, floor.id);
       if (cancelled) return;
-      setPdfOverlayRecord(rec);
-    });
+
+      const cloudMatchesLocal =
+        Boolean(localRec?.vectorLayers?.length) &&
+        (!cloudRef?.updatedAt || localRec?.cloudUpdatedAt === cloudRef.updatedAt);
+
+      if (localRec && (cloudMatchesLocal || !cloudRef)) {
+        const mergedRec: FloorPdfBasemapRecord = cloudRef
+          ? {
+              ...localRec,
+              visible: cloudRef.visible,
+              opacity: cloudRef.opacity,
+              hiddenLayers: cloudRef.hiddenLayers ?? localRec.hiddenLayers,
+              driveFileId: cloudRef.driveFileId || localRec.driveFileId,
+              layersDriveFileId: cloudRef.layersDriveFileId || localRec.layersDriveFileId,
+              cloudUpdatedAt: cloudRef.updatedAt || localRec.cloudUpdatedAt,
+              adjust: {
+                offsetX: cloudRef.offsetX,
+                offsetY: cloudRef.offsetY,
+                scaleFactor: cloudRef.scale,
+                rotationDeg: cloudRef.rotation,
+              },
+            }
+          : localRec;
+        setPdfOverlayRecord(mergedRec);
+        return;
+      }
+
+      if (
+        cloudRef &&
+        !isDemoMode &&
+        gasConfig?.url &&
+        (cloudRef.layersDriveFileId || cloudRef.driveFileId)
+      ) {
+        setPdfCloudSyncText('正在從雲端 Drive 載入本層 PDF 底圖...');
+        try {
+          const downloaded = await downloadFloorUnderlayFromDrive(gasConfig, {
+            projectName: effectiveProjectKey,
+            floorId: floor.id,
+            layersDriveFileId: cloudRef.layersDriveFileId,
+            driveFileId: cloudRef.driveFileId,
+          });
+          if (cancelled) return;
+          if (downloaded.vectorLayers && downloaded.vectorLayers.length > 0) {
+            const hydrated: FloorPdfBasemapRecord = {
+              key: makeBasemapKey(effectiveProjectKey, floor.id),
+              projectId: effectiveProjectKey,
+              floorId: floor.id,
+              fileName: cloudRef.fileName || downloaded.fileName || '底圖.pdf',
+              pageNumber: cloudRef.page || 1,
+              totalPages: cloudRef.page || 1,
+              vectorLayers: downloaded.vectorLayers,
+              hiddenLayers: cloudRef.hiddenLayers || [],
+              driveFileId: cloudRef.driveFileId,
+              layersDriveFileId: cloudRef.layersDriveFileId || downloaded.driveFileId,
+              cloudUpdatedAt: cloudRef.updatedAt || downloaded.updatedAt || '',
+              adjust: {
+                offsetX: cloudRef.offsetX,
+                offsetY: cloudRef.offsetY,
+                scaleFactor: cloudRef.scale,
+                rotationDeg: cloudRef.rotation,
+              },
+              visible: cloudRef.visible,
+              opacity: cloudRef.opacity,
+              updatedAt: Date.now(),
+            };
+            pdfOverlayRecordRef.current = hydrated;
+            setPdfOverlayRecord(hydrated);
+            await saveFloorPdfBasemap(hydrated);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            onNotify?.(
+              'info',
+              `雲端 PDF 底圖載入失敗（可重新「套 PDF 底圖」）：${
+                err instanceof Error ? err.message : '網路錯誤'
+              }`
+            );
+          }
+        } finally {
+          if (!cancelled) setPdfCloudSyncText(null);
+        }
+        return;
+      }
+
+      setPdfOverlayRecord(localRec);
+    };
+
+    void loadOrHydrate();
     return () => {
       cancelled = true;
     };
-  }, [effectiveProjectKey, floor.id]);
+  }, [
+    effectiveProjectKey,
+    floor.id,
+    floor.pdf_underlay?.updatedAt,
+    floor.pdf_underlay?.layersDriveFileId,
+    floor.pdf_underlay?.driveFileId,
+    gasConfig,
+    isDemoMode,
+  ]);
 
   useEffect(() => {
     if (!pdfOverlayRecord?.imageBlob) {
@@ -356,6 +515,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       if (pdfAdjustSaveTimerRef.current !== null) {
         window.clearTimeout(pdfAdjustSaveTimerRef.current);
       }
+      if (cloudUnderlaySyncTimerRef.current !== null) {
+        window.clearTimeout(cloudUnderlaySyncTimerRef.current);
+      }
       stopPdfRepeatAdjust();
     };
   }, [stopPdfRepeatAdjust]);
@@ -384,14 +546,16 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       }
       if (immediateSave) {
         void saveFloorPdfBasemap(nextRec);
+        syncUnderlayRefToFloor(nextRec, true);
       } else {
         pdfAdjustSaveTimerRef.current = window.setTimeout(() => {
           pdfAdjustSaveTimerRef.current = null;
           void saveFloorPdfBasemap(nextRec);
         }, 200);
+        syncUnderlayRefToFloor(nextRec, false);
       }
     },
-    []
+    [syncUnderlayRefToFloor]
   );
 
   const startPdfRepeatAdjust = useCallback(
@@ -419,6 +583,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     };
     setPdfOverlayRecord(nextRec);
     void saveFloorPdfBasemap(nextRec);
+    syncUnderlayRefToFloor(nextRec, true);
   };
 
   const handleChangePdfOverlayOpacity = (nextOpacity: number) => {
@@ -436,12 +601,28 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     pdfOpacitySaveTimerRef.current = window.setTimeout(() => {
       void saveFloorPdfBasemap(nextRec);
     }, 220);
+    syncUnderlayRefToFloor(nextRec, false);
   };
 
   const handleRemovePdfOverlay = async () => {
+    const prevRec = pdfOverlayRecordRef.current;
+    const prevCloudRef = floor.pdf_underlay;
     await deleteFloorPdfBasemap(effectiveProjectKey, floor.id);
+    pdfOverlayRecordRef.current = null;
     setPdfOverlayRecord(null);
-    onNotify?.('info', `已移除「${floor.name}」的本機 PDF 底圖`);
+    onUpdateFloor((prev) => ({
+      ...prev,
+      pdf_underlay: undefined,
+    }));
+    if (!isDemoMode && gasConfig?.url && (prevCloudRef || prevRec?.driveFileId || prevRec?.layersDriveFileId)) {
+      void deleteFloorUnderlayFromDrive(gasConfig, {
+        projectName: effectiveProjectKey,
+        floorId: floor.id,
+        driveFileId: prevCloudRef?.driveFileId || prevRec?.driveFileId,
+        layersDriveFileId: prevCloudRef?.layersDriveFileId || prevRec?.layersDriveFileId,
+      }).catch(() => {});
+    }
+    onNotify?.('info', `已移除「${floor.name}」的 PDF 底圖（本機與雲端參照已清除）`);
   };
 
   // AI Audit state (shared drawer for current & future audit check types)
@@ -924,6 +1105,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         pdfOverlayRecordRef.current = nextRec;
         setPdfOverlayRecord(nextRec);
         void saveFloorPdfBasemap(nextRec);
+        syncUnderlayRefToFloor(nextRec, false);
         return;
       }
       onUpdateFloor((prev) => ({
@@ -955,6 +1137,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       pdfOverlayRecordRef.current = nextRec;
       setPdfOverlayRecord(nextRec);
       void saveFloorPdfBasemap(nextRec);
+      syncUnderlayRefToFloor(nextRec, true);
     } else {
       onUpdateFloor((prev) => ({
         ...prev,
@@ -982,6 +1165,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       pdfOverlayRecordRef.current = nextRec;
       setPdfOverlayRecord(nextRec);
       void saveFloorPdfBasemap(nextRec);
+      syncUnderlayRefToFloor(nextRec, true);
     } else {
       onUpdateFloor((prev) => ({
         ...prev,
@@ -3247,11 +3431,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 title={
                   pdfOverlayRecord
                     ? '開啟本層 PDF 底圖設定（顯示/隱藏、透明度、微調、重新對點、移除）'
-                    : '開啟 PDF 底圖匯入與兩點對齊工具（僅存本機 IndexedDB，不寫入雲端試算表）'
+                    : '開啟 PDF 底圖匯入與兩點對齊工具（PDF 存於 Drive project_assets，本機 IndexedDB 快取）'
                 }
               >
                 <Layers className="w-3.5 h-3.5 shrink-0" />
-                <span>套 PDF 底圖</span>
+                <span>{pdfCloudSyncText ? '同步底圖中...' : '套 PDF 底圖'}</span>
                 {pdfOverlayRecord && (
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
@@ -7569,6 +7753,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           setPdfOverlayInitialFile(null);
         }}
         onApply={(layers, meta) => {
+          const cloudUpdatedAt = new Date().toISOString();
           const rec: FloorPdfBasemapRecord = {
             key: makeBasemapKey(effectiveProjectKey, floor.id),
             projectId: effectiveProjectKey,
@@ -7577,6 +7762,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             pageNumber: meta?.page || 1,
             totalPages: meta?.page || 1,
             vectorLayers: layers,
+            hiddenLayers: [],
+            cloudUpdatedAt,
             adjust: { ...DEFAULT_PDF_OVERLAY_ADJUST },
             visible: true,
             opacity: meta?.opacity ?? 0.9,
@@ -7586,10 +7773,52 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           setPdfOverlayRecord(rec);
           setPdfAdjustOpen(false);
           void saveFloorPdfBasemap(rec);
-          onNotify?.(
-            'success',
-            `✓ 已將「${rec.fileName}」第 ${rec.pageNumber} 頁（${layers.length} 圖層）套用為「${floor.name}」本機底圖`
-          );
+          syncUnderlayRefToFloor(rec, true);
+
+          if (!isDemoMode && gasConfig?.url) {
+            setPdfCloudSyncText('正在上傳 PDF 底圖至 Drive...');
+            void uploadFloorUnderlayToDrive(gasConfig, {
+              projectName: effectiveProjectKey,
+              floorId: floor.id,
+              fileName: rec.fileName,
+              page: rec.pageNumber,
+              vectorLayers: layers,
+              pdfFile: meta?.pdfFile,
+              updatedAt: cloudUpdatedAt,
+            })
+              .then((upRes) => {
+                const syncedRec: FloorPdfBasemapRecord = {
+                  ...rec,
+                  driveFileId: upRes.driveFileId,
+                  layersDriveFileId: upRes.layersDriveFileId,
+                  cloudUpdatedAt: upRes.updatedAt || cloudUpdatedAt,
+                };
+                pdfOverlayRecordRef.current = syncedRec;
+                setPdfOverlayRecord(syncedRec);
+                void saveFloorPdfBasemap(syncedRec);
+                syncUnderlayRefToFloor(syncedRec, true);
+                onNotify?.(
+                  'success',
+                  `✓ 已套用「${rec.fileName}」並同步至雲端 Drive（${layers.length} 圖層）`
+                );
+              })
+              .catch((err) => {
+                onNotify?.(
+                  'info',
+                  `已套用本機底圖，但雲端 Drive 上傳失敗（請確認已更新並重新部署 Code.gs）：${
+                    err instanceof Error ? err.message : '網路錯誤'
+                  }`
+                );
+              })
+              .finally(() => {
+                setPdfCloudSyncText(null);
+              });
+          } else {
+            onNotify?.(
+              'success',
+              `✓ 已將「${rec.fileName}」第 ${rec.pageNumber} 頁（${layers.length} 圖層）套用為「${floor.name}」底圖`
+            );
+          }
         }}
         onRestore={() => {
           void handleRemovePdfOverlay();

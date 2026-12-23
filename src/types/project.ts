@@ -132,6 +132,22 @@ export interface AiAuditDecision {
   updatedAt?: string;
 }
 
+export interface FloorPdfUnderlayRef {
+  assetKey: string;
+  driveFileId: string;
+  layersDriveFileId?: string;
+  fileName: string;
+  page: number;
+  offsetX: number;
+  offsetY: number;
+  scale: number;
+  rotation: number;
+  opacity: number;
+  visible: boolean;
+  hiddenLayers?: string[];
+  updatedAt: string;
+}
+
 export interface FloorPlanData {
   id: string;
   name: string;
@@ -139,6 +155,7 @@ export interface FloorPlanData {
   is_sub_standard?: boolean;
   standard_updated_at?: number;
   last_synced_standard_version?: number;
+  pdf_underlay?: FloorPdfUnderlayRef | null;
   enabled: boolean;
   multiplier: number;
   is_duplicate_standard?: boolean;

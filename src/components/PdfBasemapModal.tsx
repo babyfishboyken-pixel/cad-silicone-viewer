@@ -300,7 +300,10 @@ interface PdfBasemapModalProps {
   hasBackup: boolean;
   initialFile?: File | null;
   onClose: () => void;
-  onApply: (layers: CadLayer[], meta?: { fileName: string; page: number; opacity: number }) => void;
+  onApply: (
+    layers: CadLayer[],
+    meta?: { fileName: string; page: number; opacity: number; pdfFile?: File | null }
+  ) => void;
   onRestore: () => void;
 }
 
@@ -536,6 +539,7 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
           fileName: file?.name || '底圖.pdf',
           page,
           opacity,
+          pdfFile: file,
         });
         onClose();
       } finally {
