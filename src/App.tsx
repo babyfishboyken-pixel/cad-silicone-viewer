@@ -170,6 +170,9 @@ export function App() {
   const savingInFlightRef = useRef(false);
   const inFlightSavePromiseRef = useRef<Promise<boolean> | null>(null);
   const pendingDirtyRef = useRef(false);
+  const conflictActiveRef = useRef(false);
+  const [forcingOverwrite, setForcingOverwrite] = useState(false);
+  const [autoSavePausedByConflict, setAutoSavePausedByConflict] = useState(false);
 
   const clearAutoSaveTimer = useCallback(() => {
     if (autoSaveTimerRef.current !== null) {
@@ -959,6 +962,10 @@ export function App() {
 
     clearAutoSaveTimer();
     pendingDirtyRef.current = false;
+    conflictActiveRef.current = false;
+    setSaveConflict(null);
+    setAutoSavePausedByConflict(false);
+    setForcingOverwrite(false);
     setAutoSaveError(null);
 
     if (projectName === '__demo__') {
@@ -1112,12 +1119,26 @@ export function App() {
     ): Promise<boolean> => {
       clearAutoSaveTimer();
 
-      if (savingInFlightRef.current) {
-        pendingDirtyRef.current = true;
-        if (inFlightSavePromiseRef.current) {
-          return inFlightSavePromiseRef.current;
-        }
+      if (!forceOverwrite && conflictActiveRef.current) {
         return false;
+      }
+
+      if (savingInFlightRef.current) {
+        if (!forceOverwrite) {
+          pendingDirtyRef.current = true;
+          if (inFlightSavePromiseRef.current) {
+            return inFlightSavePromiseRef.current;
+          }
+          return false;
+        }
+        // Force overwrite must wait for any in-flight save to finish instead of being dropped
+        if (inFlightSavePromiseRef.current) {
+          try {
+            await inFlightSavePromiseRef.current;
+          } catch {
+            // proceed to force overwrite
+          }
+        }
       }
 
       const targetState = overrideState ?? workspaceRef.current;
@@ -1143,6 +1164,9 @@ export function App() {
         savingInFlightRef.current = true;
         pendingDirtyRef.current = false;
         setSavingCloud(true);
+        if (forceOverwrite) {
+          setForcingOverwrite(true);
+        }
         setAutoSaveState('saving');
         setAutoSaveError(null);
         try {
@@ -1156,7 +1180,9 @@ export function App() {
             setLastSyncedUpdatedAt(newTs);
           }
           setLastCloudSyncDisplay(new Date().toLocaleTimeString('zh-TW', { hour12: false }));
+          conflictActiveRef.current = false;
           setSaveConflict(null);
+          setAutoSavePausedByConflict(false);
           setCloudNewerNotice(null);
           if (!pendingDirtyRef.current) {
             setHasUnsavedChanges(false);
@@ -1205,6 +1231,14 @@ export function App() {
           return true;
         } catch (err) {
           if (err instanceof SaveConflictError) {
+            conflictActiveRef.current = true;
+            pendingDirtyRef.current = false;
+            clearAutoSaveTimer();
+            savingInFlightRef.current = false;
+            inFlightSavePromiseRef.current = null;
+            setSavingCloud(false);
+            setForcingOverwrite(false);
+            setAutoSavePausedByConflict(true);
             setSaveConflict({
               cloud_updated_at: err.cloud_updated_at,
               cloud_source: err.cloud_source,
@@ -1224,7 +1258,8 @@ export function App() {
           savingInFlightRef.current = false;
           inFlightSavePromiseRef.current = null;
           setSavingCloud(false);
-          if (pendingDirtyRef.current) {
+          setForcingOverwrite(false);
+          if (pendingDirtyRef.current && !conflictActiveRef.current) {
             pendingDirtyRef.current = false;
             window.setTimeout(() => {
               void handleSaveToCloud(workspaceRef.current, false, true);
@@ -1240,9 +1275,18 @@ export function App() {
     [clearAutoSaveTimer, isDemoMode, gasConfig, showToast]
   );
 
-  // 3-second debounced auto-save whenever user edits occur
+  // 3-second debounced auto-save whenever user edits occur (paused while conflict guard is active)
   useEffect(() => {
-    if (dirtySeq === 0 || !hasUnsavedChanges || isDemoMode || !gasConfig.url) {
+    if (
+      saveConflict ||
+      autoSavePausedByConflict ||
+      conflictActiveRef.current ||
+      dirtySeq === 0 ||
+      !hasUnsavedChanges ||
+      isDemoMode ||
+      !gasConfig.url
+    ) {
+      clearAutoSaveTimer();
       return;
     }
     clearAutoSaveTimer();
@@ -1253,13 +1297,23 @@ export function App() {
     setAutoSaveState('pending');
     autoSaveTimerRef.current = window.setTimeout(() => {
       autoSaveTimerRef.current = null;
+      if (conflictActiveRef.current) return;
       void handleSaveToCloud(workspaceRef.current, false, true);
     }, 3000);
 
     return () => {
       clearAutoSaveTimer();
     };
-  }, [dirtySeq, hasUnsavedChanges, isDemoMode, gasConfig.url, clearAutoSaveTimer, handleSaveToCloud]);
+  }, [
+    saveConflict,
+    autoSavePausedByConflict,
+    dirtySeq,
+    hasUnsavedChanges,
+    isDemoMode,
+    gasConfig.url,
+    clearAutoSaveTimer,
+    handleSaveToCloud,
+  ]);
 
   // Warn user before closing/refreshing tab while changes are pending or syncing
   useEffect(() => {
@@ -3077,12 +3131,17 @@ export function App() {
       {/* Cloud Save Conflict Protection Modal */}
       {saveConflict && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => setSaveConflict(null)}
+          className="fixed inset-0 z-[120] pointer-events-auto flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+          onClick={() => {
+            if (forcingOverwrite) return;
+            conflictActiveRef.current = false;
+            setSaveConflict(null);
+            setAutoSavePausedByConflict(true);
+          }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-amber-500/60 shadow-2xl p-5 space-y-4 safe-bottom"
+            className="w-full sm:max-w-md pointer-events-auto rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-amber-500/60 shadow-2xl p-5 space-y-4 safe-bottom"
           >
             <div className="flex items-start gap-3">
               <div className="p-2.5 rounded-xl bg-amber-500/20 text-amber-300 shrink-0">
@@ -3122,13 +3181,17 @@ export function App() {
             <div className="space-y-2 pt-1">
               <button
                 type="button"
-                disabled={loadingProject}
+                disabled={loadingProject || forcingOverwrite}
                 onClick={() => {
                   const projectName = saveConflict.pendingState.project_name;
+                  clearAutoSaveTimer();
+                  pendingDirtyRef.current = false;
+                  conflictActiveRef.current = false;
                   setSaveConflict(null);
+                  setAutoSavePausedByConflict(false);
                   void handleSelectProject(projectName);
                 }}
-                className="w-full py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
+                className="w-full py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 transition touch-manipulation"
               >
                 <RefreshCw className="w-4 h-4" />
                 🔄 放棄本地修改，載入雲端最新版
@@ -3136,21 +3199,26 @@ export function App() {
 
               <button
                 type="button"
-                disabled={savingCloud}
+                disabled={forcingOverwrite}
                 onClick={() => {
-                  const stateToForce = saveConflict.pendingState;
-                  void handleSaveToCloud(stateToForce, true);
+                  const stateToForce = workspaceRef.current || saveConflict.pendingState;
+                  void handleSaveToCloud(stateToForce, true, false);
                 }}
-                className="w-full py-3 px-4 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/50 text-rose-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition"
+                className="w-full py-3 px-4 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-500/50 text-rose-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition touch-manipulation"
               >
                 <AlertTriangle className="w-4 h-4" />
-                ⚠️ 確認以目前畫面強制覆蓋雲端
+                {forcingOverwrite ? '正在強制覆蓋雲端...' : '⚠️ 確認以目前畫面強制覆蓋雲端'}
               </button>
 
               <button
                 type="button"
-                onClick={() => setSaveConflict(null)}
-                className="w-full py-2 text-xs text-slate-400 hover:text-white"
+                disabled={forcingOverwrite}
+                onClick={() => {
+                  conflictActiveRef.current = false;
+                  setSaveConflict(null);
+                  setAutoSavePausedByConflict(true);
+                }}
+                className="w-full py-2 text-xs text-slate-400 hover:text-white touch-manipulation"
               >
                 暫時取消，返回畫面檢視
               </button>
