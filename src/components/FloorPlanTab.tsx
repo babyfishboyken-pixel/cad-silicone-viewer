@@ -6485,13 +6485,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             ? effectiveAllocRes.allocations
             : dictEntry?.quoteAllocations ?? effectiveAllocRes.allocations;
 
-        const floorsScope = allFloors && allFloors.length > 0 ? allFloors : [floor];
-        const codeCounts = countCodeOccurrencesAcrossFloors(
-          floorsScope,
-          spaceBases.standard_floors,
-          selectedMarker.code
+        const floorSameCodeMarkers = floor.markers.filter(
+          (m) => (normalizeCode(m.code) || m.code) === displayCode
         );
-        const projectCodeTotal = codeCounts.displayTotal;
+        const floorCodeCount = floorSameCodeMarkers.length;
+        const allFloorCodeIgnored =
+          floorSameCodeMarkers.length > 0 &&
+          floorSameCodeMarkers.every((m) => Boolean(m.ignored));
 
         const displayedCategory: DoorCategory =
           markerEditScope === 'code'
@@ -6508,13 +6508,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               `✓ 僅更新此處 ${displayCode} 請款品項（共 ${nextAllocs.length} 項）`
             );
           } else {
-            // Atomically updates schedule_dict AND clears stale per-marker allocation overrides across ALL floors
+            // Atomically updates schedule_dict AND clears stale per-marker allocation overrides
             onUpdateScheduleEntry(selectedMarker.code, {
               quoteAllocations: nextAllocs,
             });
             onNotify?.(
               'success',
-              `✓ 已將全案 ${projectCodeTotal} 處 ${displayCode} 同步更新請款品項（共 ${nextAllocs.length} 項）`
+              `✓ 已將本圖 ${floorCodeCount} 處 ${displayCode} 同步更新請款品項（共 ${nextAllocs.length} 項）`
             );
           }
         };
@@ -6558,7 +6558,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </button>
             </div>
 
-            {/* Dual-Scope Toggle: 🌐 套用全案 (共 X 處) vs 📍 僅修改此位置 */}
+            {/* Dual-Scope Toggle: 🌐 套用本圖 (共 X 處) vs 📍 僅修改此位置 */}
             <div className="rounded-xl bg-slate-950 border border-slate-800 p-0.5 grid grid-cols-2 gap-1">
               <button
                 type="button"
@@ -6569,7 +6569,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                🌐 套用全案 (共 {projectCodeTotal} 處)
+                🌐 套用本圖 (共 {floorCodeCount} 處)
               </button>
               <button
                 type="button"
@@ -6589,11 +6589,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 <div className="min-w-0">
                   <div>
                     {markerEditScope === 'code'
-                      ? '此處原為局部設定（修改分類/品項將統一覆蓋全案）'
+                      ? '此處原為局部設定（修改分類/品項將統一覆蓋本圖）'
                       : '此處原為局部設定（僅影響本標點）'}
                   </div>
                   <div className="text-[9.5px] text-amber-300/80 truncate">
-                    局部：{spec.category} ｜ 全案：{dictEntry?.category || '未分類'}
+                    局部：{spec.category} ｜ 本圖：{dictEntry?.category || '未分類'}
                   </div>
                 </div>
                 <button
@@ -6612,11 +6612,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       ),
                     }));
                     setMarkerEditScope('code');
-                    onNotify?.('info', `✓ 已將此處 ${displayCode} 恢復跟隨全案設定`);
+                    onNotify?.('info', `✓ 已將此處 ${displayCode} 恢復跟隨本圖設定`);
                   }}
                   className="shrink-0 px-2 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 font-bold"
                 >
-                  恢復跟隨全案
+                  恢復跟隨本圖
                 </button>
               </div>
             )}
@@ -6657,7 +6657,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 分類
                 <span className="ml-1.5 text-[10px] font-normal text-slate-400">
                   {markerEditScope === 'code'
-                    ? `（將同步更新全案 ${projectCodeTotal} 處）`
+                    ? `（將同步更新本圖 ${floorCodeCount} 處）`
                     : '（僅此位置）'}
                 </span>
               </label>
@@ -6691,7 +6691,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       });
                       onNotify?.(
                         'success',
-                        `✓ 已將全案 ${projectCodeTotal} 處 ${displayCode} 統一改為「${nextCat}」`
+                        `✓ 已將本圖 ${floorCodeCount} 處 ${displayCode} 統一改為「${nextCat}」`
                       );
                     } else {
                       updateMarker(selectedMarker.id, {
@@ -6729,7 +6729,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 title={
                   markerEditScope === 'single'
                     ? `本位置（${effUnit}）掛載請款品項`
-                    : `全案 ${selectedMarker.code} 掛載請款品項`
+                    : `本圖 ${selectedMarker.code} 掛載請款品項`
                 }
               />
               <div className="text-[10px] text-slate-500">
@@ -6737,31 +6737,81 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               </div>
             </div>
 
-            {/* Ignore Toggle & Done */}
+            {/* Ignore Toggle & Done (linked to markerEditScope, strictly scoped to current floor) */}
             <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() =>
-                  updateMarker(selectedMarker.id, { ignored: !selectedMarker.ignored })
-                }
-                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition ${
-                  selectedMarker.ignored
-                    ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
-                    : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                }`}
-              >
-                {selectedMarker.ignored ? (
-                  <>
-                    <Eye className="w-3.5 h-3.5" />
-                    取消忽略
-                  </>
-                ) : (
-                  <>
-                    <EyeOff className="w-3.5 h-3.5" />
-                    標記忽略
-                  </>
-                )}
-              </button>
+              {markerEditScope === 'code' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextIgnored = !allFloorCodeIgnored;
+                    commitFloorChange((prev) => ({
+                      ...prev,
+                      markers: prev.markers.map((m) =>
+                        (normalizeCode(m.code) || m.code) === displayCode
+                          ? {
+                              ...m,
+                              ignored: nextIgnored,
+                              ...(!prev.is_standard && prev.is_sub_standard
+                                ? {
+                                    isInheritedFromStandard: false,
+                                    aligned_to_standard: false,
+                                    inheritedFromStandardMarkerId: undefined,
+                                  }
+                                : {}),
+                            }
+                          : m
+                      ),
+                    }));
+                    onNotify?.(
+                      nextIgnored ? 'info' : 'success',
+                      nextIgnored
+                        ? `已忽略本圖 ${displayCode}（共 ${floorCodeCount} 處），可隨時點頂部「復原」或標點恢復`
+                        : `✓ 已恢復本圖 ${displayCode}（共 ${floorCodeCount} 處）`
+                    );
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition ${
+                    allFloorCodeIgnored
+                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                      : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                  }`}
+                >
+                  {allFloorCodeIgnored ? (
+                    <>
+                      <Eye className="w-3.5 h-3.5" />
+                      恢復本圖 {displayCode}
+                    </>
+                  ) : (
+                    <>
+                      <EyeOff className="w-3.5 h-3.5" />
+                      忽略本圖 {displayCode} (共 {floorCodeCount} 處)
+                    </>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateMarker(selectedMarker.id, { ignored: !selectedMarker.ignored })
+                  }
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition ${
+                    selectedMarker.ignored
+                      ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                      : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                  }`}
+                >
+                  {selectedMarker.ignored ? (
+                    <>
+                      <Eye className="w-3.5 h-3.5" />
+                      恢復此標點
+                    </>
+                  ) : (
+                    <>
+                      <EyeOff className="w-3.5 h-3.5" />
+                      僅忽略此標點
+                    </>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"

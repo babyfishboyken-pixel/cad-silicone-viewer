@@ -235,7 +235,7 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
           className="w-full py-2 px-3 rounded-xl border border-dashed border-slate-700 hover:border-sky-500/60 bg-slate-950/40 hover:bg-sky-500/10 disabled:opacity-40 text-xs font-bold text-sky-300 flex items-center justify-center gap-1.5 transition"
         >
           <Plus className="w-3.5 h-3.5" />
-          ＋ 掛載其他請款品項
+          掛載其他請款品項
         </button>
       ) : (
         <div className="rounded-xl bg-slate-950 border border-sky-500/45 p-2.5 space-y-2">
