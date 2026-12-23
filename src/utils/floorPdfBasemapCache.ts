@@ -29,6 +29,7 @@ export interface FloorPdfBasemapRecord {
   pageNumber: number;
   totalPages: number;
   vectorLayers?: CadLayer[];
+  hiddenLayers?: string[];
   pdfBlob?: Blob;
   imageBlob?: Blob;
   imageWidth?: number;

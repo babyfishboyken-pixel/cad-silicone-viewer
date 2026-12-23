@@ -767,8 +767,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const cadLayers = activePdfVectorLayers ?? (floor.cadLayers || []);
   const hasCadLayers = cadLayers.length > 0;
   const hiddenLayersList = useMemo(
-    () => (activePdfVectorLayers ? [] : getInitialHiddenLayerNames(floor)),
-    [activePdfVectorLayers, floor]
+    () =>
+      activePdfVectorLayers
+        ? pdfOverlayRecord?.hiddenLayers ?? []
+        : getInitialHiddenLayerNames(floor),
+    [activePdfVectorLayers, pdfOverlayRecord?.hiddenLayers, floor]
   );
   const hiddenLayerSet = useMemo(() => new Set(hiddenLayersList), [hiddenLayersList]);
   const visibleCadLayers = useMemo(
@@ -906,13 +909,26 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   const applyHiddenLayers = useCallback(
     (nextHidden: string[], recordLayoffUndo = false) => {
+      const deduped = Array.from(new Set(nextHidden));
       if (recordLayoffUndo) {
         const snapshot = [...hiddenLayersList];
         setLayoffUndoStack((prev) => [...prev.slice(-24), snapshot]);
       }
+      const curOverlay = pdfOverlayRecordRef.current;
+      if (curOverlay?.visible && curOverlay.vectorLayers?.length) {
+        const nextRec: FloorPdfBasemapRecord = {
+          ...curOverlay,
+          hiddenLayers: deduped,
+          updatedAt: Date.now(),
+        };
+        pdfOverlayRecordRef.current = nextRec;
+        setPdfOverlayRecord(nextRec);
+        void saveFloorPdfBasemap(nextRec);
+        return;
+      }
       onUpdateFloor((prev) => ({
         ...prev,
-        hiddenLayers: Array.from(new Set(nextHidden)),
+        hiddenLayers: deduped,
       }));
     },
     [hiddenLayersList, onUpdateFloor]
@@ -929,10 +945,22 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     if (layoffUndoStack.length === 0) return;
     const prevHidden = layoffUndoStack[layoffUndoStack.length - 1];
     setLayoffUndoStack((stk) => stk.slice(0, -1));
-    onUpdateFloor((prev) => ({
-      ...prev,
-      hiddenLayers: prevHidden,
-    }));
+    const curOverlay = pdfOverlayRecordRef.current;
+    if (curOverlay?.visible && curOverlay.vectorLayers?.length) {
+      const nextRec: FloorPdfBasemapRecord = {
+        ...curOverlay,
+        hiddenLayers: prevHidden,
+        updatedAt: Date.now(),
+      };
+      pdfOverlayRecordRef.current = nextRec;
+      setPdfOverlayRecord(nextRec);
+      void saveFloorPdfBasemap(nextRec);
+    } else {
+      onUpdateFloor((prev) => ({
+        ...prev,
+        hiddenLayers: prevHidden,
+      }));
+    }
     onNotify?.('info', '↩️ 已復原上一步隱藏圖層');
   }, [layoffUndoStack, onUpdateFloor, onNotify]);
 
@@ -943,11 +971,24 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     }
     const est = pruneEstimate;
     const removeSet = new Set(est.layerNames);
-    onUpdateFloor((prev) => ({
-      ...prev,
-      cadLayers: (prev.cadLayers || []).filter((l) => !removeSet.has(l.name)),
-      hiddenLayers: (prev.hiddenLayers || []).filter((n) => !removeSet.has(n)),
-    }));
+    const curOverlay = pdfOverlayRecordRef.current;
+    if (curOverlay?.visible && curOverlay.vectorLayers?.length) {
+      const nextRec: FloorPdfBasemapRecord = {
+        ...curOverlay,
+        vectorLayers: curOverlay.vectorLayers.filter((l) => !removeSet.has(l.name)),
+        hiddenLayers: (curOverlay.hiddenLayers || []).filter((n) => !removeSet.has(n)),
+        updatedAt: Date.now(),
+      };
+      pdfOverlayRecordRef.current = nextRec;
+      setPdfOverlayRecord(nextRec);
+      void saveFloorPdfBasemap(nextRec);
+    } else {
+      onUpdateFloor((prev) => ({
+        ...prev,
+        cadLayers: (prev.cadLayers || []).filter((l) => !removeSet.has(l.name)),
+        hiddenLayers: (prev.hiddenLayers || []).filter((n) => !removeSet.has(n)),
+      }));
+    }
     setLayoffUndoStack([]);
     setPruneModalOpen(false);
     setZoom(1);
