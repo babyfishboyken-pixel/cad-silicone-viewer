@@ -99,6 +99,8 @@ export interface FloorMarker {
   height_m?: number;
   raw_category?: string;
   aligned_to_standard?: boolean;
+  isInheritedFromStandard?: boolean;
+  inheritedFromStandardMarkerId?: string;
 }
 
 export interface BathroomMarker {
@@ -135,6 +137,8 @@ export interface FloorPlanData {
   name: string;
   is_standard: boolean;
   is_sub_standard?: boolean;
+  standard_updated_at?: number;
+  last_synced_standard_version?: number;
   enabled: boolean;
   multiplier: number;
   is_duplicate_standard?: boolean;

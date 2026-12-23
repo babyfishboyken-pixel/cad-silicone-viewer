@@ -9,17 +9,20 @@ import {
   Minus,
   Pencil,
   Plus,
+  RefreshCw,
   Star,
   Trash2,
   X,
 } from 'lucide-react';
 import type { FloorPlanData, ScheduleEntry } from '../types/project';
 import { computeFloorBathStats, getEffectiveMarkerSchedule, roundTo } from '../utils/calcEngine';
+import { isSubStandardOutdated } from '../utils/standardFloorAlignment';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 
 interface FloorsTabProps {
   standardFloorName: string;
   standardFloorMultiplier: number;
+  standardFloor?: FloorPlanData;
   floors: FloorPlanData[];
   scheduleDict: Record<string, ScheduleEntry>;
   onToggleFloor: (floorId: string, enabled: boolean) => void;
@@ -29,11 +32,13 @@ interface FloorsTabProps {
   onDeleteFloor?: (floorId: string) => void;
   onRenameFloor?: (floorId: string, nextName: string) => void;
   onToggleSubStandard?: (floorId: string) => void;
+  onResyncSubStandard?: (floorId: string) => void;
 }
 
 export const FloorsTab: React.FC<FloorsTabProps> = ({
   standardFloorName,
   standardFloorMultiplier,
+  standardFloor,
   floors,
   scheduleDict,
   onToggleFloor,
@@ -43,6 +48,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
   onDeleteFloor,
   onRenameFloor,
   onToggleSubStandard,
+  onResyncSubStandard,
 }) => {
   const [confirmDeleteFloor, setConfirmDeleteFloor] = useState<FloorPlanData | null>(null);
   const [renamingFloorId, setRenamingFloorId] = useState<string | null>(null);
@@ -119,6 +125,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
             }
           }
           const activeBaths = computeFloorBathStats(floor, scheduleDict, []).bathsPerFloor;
+          const isOutdatedSubStandard = isSubStandardOutdated(floor, standardFloor);
 
           return (
             <div
@@ -193,6 +200,11 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                       <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">
                         <Layers className="w-2.5 h-2.5" />
                         次標準層
+                      </span>
+                    )}
+                    {isOutdatedSubStandard && (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/45">
+                        標準層已更新
                       </span>
                     )}
                     {floor.is_duplicate_standard && (
@@ -281,6 +293,18 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                     <Star className="w-3 h-3 fill-amber-400/80 shrink-0" />
                     ⭐ 設為標準層
                   </button>
+
+                  {isOutdatedSubStandard && onResyncSubStandard && (
+                    <button
+                      type="button"
+                      onClick={() => onResyncSubStandard(floor.id)}
+                      className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-extrabold whitespace-nowrap transition"
+                      title="僅更新反灰繼承標點，保護保留本層手動修改的亮色標點"
+                    >
+                      <RefreshCw className="w-3 h-3 shrink-0" />
+                      同步標準層變更
+                    </button>
+                  )}
 
                   {onToggleSubStandard && (
                     <button

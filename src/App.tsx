@@ -121,6 +121,11 @@ import {
   buildBillingItemsFromQuoteTemplate,
   mergeWithBuiltinQuoteTemplates,
 } from './utils/quoteTemplates';
+import {
+  getStandardFloorVersion,
+  isSubStandardOutdated,
+  resyncSubStandardFloorWithStandard,
+} from './utils/standardFloorAlignment';
 
 type ActiveTab = 'map' | 'floors' | 'schedule' | 'equipment' | 'billing';
 
@@ -1672,10 +1677,18 @@ export function App() {
 
   // Tab 2 & 3 floor handlers
   const handleUpdateStandardFloor = (updater: (prev: FloorPlanData) => FloorPlanData) => {
-    mutateWorkspace((prev) => ({
-      ...prev,
-      standard_floor: updater(prev.standard_floor),
-    }));
+    mutateWorkspace((prev) => {
+      const nextStd = updater(prev.standard_floor);
+      const markersChanged = nextStd.markers !== prev.standard_floor.markers;
+      const nextVersion = markersChanged
+        ? Math.max(Date.now(), getStandardFloorVersion(prev.standard_floor) + 1)
+        : nextStd.standard_updated_at;
+      return {
+        ...prev,
+        standard_floor:
+          nextVersion !== undefined ? { ...nextStd, standard_updated_at: nextVersion } : nextStd,
+      };
+    });
   };
 
   const handleApplyPdfBasemap = (layers: CadLayer[]) => {
@@ -1797,6 +1810,67 @@ export function App() {
         : `已取消「${target.name}」的次標準層標記`
     );
   };
+
+  const handleResyncSubStandardFloor = (floorId: string) => {
+    const target = workspace.non_standard_floors.find((fl) => fl.id === floorId);
+    if (!target || !target.is_sub_standard) return;
+    const res = resyncSubStandardFloorWithStandard(target, workspace.standard_floor);
+    mutateWorkspace((prev) => ({
+      ...prev,
+      non_standard_floors: prev.non_standard_floors.map((fl) =>
+        fl.id === floorId ? res.updatedFloor : fl
+      ),
+    }));
+    const detachNote =
+      res.detachedCount > 0
+        ? `，另有 ${res.detachedCount} 處標準層已刪除的標點已轉為亮色提醒確認`
+        : '';
+    showToast(
+      'success',
+      `✓ 「${target.name}」已同步更新 ${res.syncedCount} 處繼承標點，保護保留 ${res.protectedCount} 處本層手動修改${detachNote}`
+    );
+  };
+
+  const handleResyncAllSubStandardFloors = () => {
+    const targets = workspace.non_standard_floors.filter((fl) =>
+      isSubStandardOutdated(fl, workspace.standard_floor)
+    );
+    if (targets.length === 0) {
+      showToast('info', '所有已對齊的次標準層皆已是最新狀態');
+      return;
+    }
+    let totalSynced = 0;
+    let totalProtected = 0;
+    let totalDetached = 0;
+    const updatedMap = new Map<string, FloorPlanData>();
+    for (const fl of targets) {
+      const res = resyncSubStandardFloorWithStandard(fl, workspace.standard_floor);
+      totalSynced += res.syncedCount;
+      totalProtected += res.protectedCount;
+      totalDetached += res.detachedCount;
+      updatedMap.set(fl.id, res.updatedFloor);
+    }
+    mutateWorkspace((prev) => ({
+      ...prev,
+      non_standard_floors: prev.non_standard_floors.map((fl) => updatedMap.get(fl.id) ?? fl),
+    }));
+    const detachNote =
+      totalDetached > 0
+        ? `，另有 ${totalDetached} 處標準層已刪除的標點轉為亮色`
+        : '';
+    showToast(
+      'success',
+      `✓ 已批次同步 ${targets.length} 個次標準層：更新 ${totalSynced} 處繼承標點，保護保留 ${totalProtected} 處本層手動修改${detachNote}`
+    );
+  };
+
+  const outdatedSubStandardCount = useMemo(
+    () =>
+      workspace.non_standard_floors.filter((fl) =>
+        isSubStandardOutdated(fl, workspace.standard_floor)
+      ).length,
+    [workspace.non_standard_floors, workspace.standard_floor]
+  );
 
   const handleUpdateUnitsList = (nextUnits: string[]) => {
     mutateWorkspace((prev) => {
@@ -2635,11 +2709,14 @@ export function App() {
             onChangeStdFloors={(n) =>
               handleUpdateStandardFloor((prev) => ({ ...prev, multiplier: n }))
             }
+            outdatedSubStandardCount={outdatedSubStandardCount}
+            onResyncAllSubStandard={handleResyncAllSubStandardFloors}
           />
         )}
 
         {activeTab === 'floors' && (
           <FloorsTab
+            standardFloor={workspace.standard_floor}
             standardFloorName={workspace.standard_floor.name}
             standardFloorMultiplier={workspace.standard_floor.multiplier}
             floors={workspace.non_standard_floors}
@@ -2658,6 +2735,7 @@ export function App() {
             onDeleteFloor={handleDeleteNonStandardFloor}
             onRenameFloor={handleRenameFloor}
             onToggleSubStandard={handleToggleSubStandardFloor}
+            onResyncSubStandard={handleResyncSubStandardFloor}
           />
         )}
 
@@ -2745,6 +2823,7 @@ export function App() {
             <FloorPlanTab
               floor={inspectedFloor}
               standardFloorRef={workspace.standard_floor}
+              onResyncFromStandard={() => handleResyncSubStandardFloor(inspectedFloor.id)}
               allFloors={[workspace.standard_floor, ...workspace.non_standard_floors]}
               unitsList={workspace.units_list}
               deletedUnits={workspace.deletedUnits || []}

@@ -19,6 +19,7 @@ import {
   Plus,
   PlusCircle,
   Redo2,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings2,
@@ -68,6 +69,11 @@ import {
   getCategoryShortLabel,
   getCategorySvgPalette,
 } from '../utils/categories';
+import {
+  alignSubStandardFloorWithStandard,
+  isMarkerInherited,
+  isSubStandardOutdated,
+} from '../utils/standardFloorAlignment';
 import {
   computeAdaptiveLabelScale,
   computeMarkerOnlyLayout,
@@ -205,6 +211,9 @@ interface FloorPlanTabProps {
   triggerCategoryAuditNonce?: number;
   hotspotConfig?: FloorPlanHotspotConfig;
   standardFloorRef?: FloorPlanData;
+  outdatedSubStandardCount?: number;
+  onResyncAllSubStandard?: () => void;
+  onResyncFromStandard?: () => void;
 }
 
 export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
@@ -236,6 +245,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   triggerCategoryAuditNonce,
   hotspotConfig,
   standardFloorRef,
+  outdatedSubStandardCount = 0,
+  onResyncAllSubStandard,
+  onResyncFromStandard,
 }) => {
   const isHotspotMode = Boolean(hotspotConfig);
   const [toolMode, setToolMode] = useState<ToolMode>('browse');
@@ -1915,9 +1927,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const detectedActiveBathsRaw = floor.bathrooms.filter((b) => !b.deleted).length;
 
   const updateMarker = (markerId: string, patch: Partial<FloorMarker>) => {
+    const isSubStd = !floor.is_standard && Boolean(floor.is_sub_standard);
+    const manualPatch: Partial<FloorMarker> = isSubStd
+      ? {
+          ...patch,
+          isInheritedFromStandard: false,
+          aligned_to_standard: false,
+          inheritedFromStandardMarkerId: undefined,
+        }
+      : patch;
     commitFloorChange((prev) => ({
       ...prev,
-      markers: prev.markers.map((m) => (m.id === markerId ? { ...m, ...patch } : m)),
+      markers: prev.markers.map((m) => (m.id === markerId ? { ...m, ...manualPatch } : m)),
     }));
   };
 
@@ -1959,80 +1980,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   const handleAlignWithStandardFloor = () => {
     if (!standardFloorRef || floor.is_standard || !floor.is_sub_standard) return;
-    const stdMarkers = (standardFloorRef.markers || []).filter((sm) => !sm.ignored);
-    if (stdMarkers.length === 0) {
+    const stdActive = (standardFloorRef.markers || []).filter((sm) => !sm.ignored);
+    if (stdActive.length === 0) {
       onNotify?.('info', '標準層目前沒有可用於對齊的門窗標點');
       return;
     }
 
-    const tol = Math.max(Math.max(vbWidth, vbHeight) * 0.04, 320);
-    // Estimate median offset between same-code markers across the two floors (if origins differ)
-    const dxs: number[] = [];
-    const dys: number[] = [];
-    for (const m of floor.markers) {
-      if (m.ignored) continue;
-      const norm = normalizeCode(m.code);
-      let best: FloorMarker | null = null;
-      let bestD = Infinity;
-      for (const sm of stdMarkers) {
-        if (normalizeCode(sm.code) !== norm) continue;
-        const d = Math.hypot(sm.x - m.x, sm.y - m.y);
-        if (d < bestD) {
-          bestD = d;
-          best = sm;
-        }
-      }
-      if (best && bestD <= tol * 3) {
-        dxs.push(best.x - m.x);
-        dys.push(best.y - m.y);
-      }
-    }
-    dxs.sort((a, b) => a - b);
-    dys.sort((a, b) => a - b);
-    const dx = dxs.length > 0 ? dxs[Math.floor(dxs.length / 2)] : 0;
-    const dy = dys.length > 0 ? dys[Math.floor(dys.length / 2)] : 0;
-
-    let alignedCount = 0;
-    let unalignedCount = 0;
-
-    commitFloorChange((prev) => ({
-      ...prev,
-      markers: prev.markers.map((m) => {
-        if (m.ignored) return m;
-        const norm = normalizeCode(m.code);
-        let matched: FloorMarker | null = null;
-        let bestDist = Infinity;
-        for (const sm of stdMarkers) {
-          if (normalizeCode(sm.code) !== norm) continue;
-          const d = Math.hypot(sm.x - (m.x + dx), sm.y - (m.y + dy));
-          if (d <= tol && d < bestDist) {
-            bestDist = d;
-            matched = sm;
-          }
-        }
-        if (matched) {
-          alignedCount += 1;
-          return {
-            ...m,
-            unit: matched.unit,
-            override_unit: matched.override_unit,
-            override_category: matched.override_category,
-            override_interior_caulk: matched.override_interior_caulk,
-            override_quote_allocations: matched.override_quote_allocations,
-            aligned_to_standard: true,
-          };
-        }
-        unalignedCount += 1;
-        return {
-          ...m,
-          aligned_to_standard: false,
-        };
-      }),
-    }));
+    const res = alignSubStandardFloorWithStandard(floor, standardFloorRef);
+    commitFloorChange(() => res.updatedFloor);
 
     onNotify?.(
       'success',
-      `✓ 已與標準層對齊：${alignedCount} 處相同位置與編號已套用並反灰，${unalignedCount} 處差異標點維持亮色`
+      `✓ 已與標準層按戶別對齊（有效 ${res.totalActiveCount} 處）：${res.alignedCount} 處相同已套用並反灰，${res.unalignedCount} 處差異維持亮色`
     );
   };
 
@@ -2682,6 +2641,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 override_category: stampCategory,
                 override_quote_allocations: nextAllocs,
                 raw_category: undefined,
+                ...(!floor.is_standard && floor.is_sub_standard
+                  ? {
+                      isInheritedFromStandard: false,
+                      aligned_to_standard: false,
+                      inheritedFromStandardMarkerId: undefined,
+                    }
+                  : {}),
               }
             : m
         ),
@@ -3031,16 +2997,47 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
         {/* Right: AI Audit Controls + Segmented [ 🔢 編號模式 | 🏷️ 分類模式 ] Toggle + Optional Close/Exit */}
         <div className="flex items-center gap-1.5 ml-auto shrink-0 flex-wrap justify-end">
-          {!floor.is_standard && floor.is_sub_standard && standardFloorRef && (
+          {floor.is_standard && outdatedSubStandardCount > 0 && onResyncAllSubStandard && (
             <button
               type="button"
-              onClick={handleAlignWithStandardFloor}
-              className="px-2.5 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/60 text-cyan-200 text-[11px] font-extrabold inline-flex items-center gap-1 transition whitespace-nowrap"
-              title="比對標準層同位置且同編號門窗，套用標準層設定並反灰已對齊標點"
+              onClick={onResyncAllSubStandard}
+              className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/60 text-amber-200 text-[11px] font-extrabold inline-flex items-center gap-1 transition whitespace-nowrap"
+              title="僅更新各次標準層中反灰的繼承點，亮色手動特例點強制保護不覆蓋"
             >
-              <Layers className="w-3.5 h-3.5 text-cyan-300" />
-              與標準層對齊
+              <RefreshCw className="w-3.5 h-3.5 text-amber-300" />
+              同步至所有次標準層 ({outdatedSubStandardCount})
             </button>
+          )}
+          {!floor.is_standard && floor.is_sub_standard && standardFloorRef && (
+            <>
+              {isSubStandardOutdated(floor, standardFloorRef) && (
+                <>
+                  <span className="px-2 py-1 rounded-lg bg-amber-500/20 border border-amber-400/50 text-amber-200 text-[10.5px] font-extrabold whitespace-nowrap">
+                    標準層已更新
+                  </span>
+                  {onResyncFromStandard && (
+                    <button
+                      type="button"
+                      onClick={onResyncFromStandard}
+                      className="px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-extrabold inline-flex items-center gap-1 transition whitespace-nowrap"
+                      title="僅同步反灰的繼承標點，亮色的本層手動修改強制保留"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      同步標準層變更
+                    </button>
+                  )}
+                </>
+              )}
+              <button
+                type="button"
+                onClick={handleAlignWithStandardFloor}
+                className="px-2.5 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/60 text-cyan-200 text-[11px] font-extrabold inline-flex items-center gap-1 transition whitespace-nowrap"
+                title="按戶別與分棟公設中心點相對座標比對標準層，套用相同設定並反灰繼承標點"
+              >
+                <Layers className="w-3.5 h-3.5 text-cyan-300" />
+                與標準層對齊
+              </button>
+            </>
           )}
           <div className="inline-flex items-center rounded-xl bg-slate-950 border border-cyan-500/35 p-0.5 gap-0.5">
             <select
@@ -3895,7 +3892,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     : {};
 
                 const isSubAlignedDimmed =
-                  !isHotspotMode && Boolean(floor.is_sub_standard) && Boolean(m.aligned_to_standard);
+                  !isHotspotMode && Boolean(floor.is_sub_standard) && isMarkerInherited(m);
                 const circleFill = isHotspotMode
                   ? isHotspotMounted
                     ? '#10b981'

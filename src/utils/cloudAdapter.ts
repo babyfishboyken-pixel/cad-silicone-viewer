@@ -501,6 +501,14 @@ function parseFloor(
         height_m: o.height_m !== undefined ? num(o.height_m) : undefined,
         raw_category: rawCat,
         ...(o.aligned_to_standard ? { aligned_to_standard: true } : {}),
+        ...(typeof o.isInheritedFromStandard === 'boolean'
+          ? { isInheritedFromStandard: o.isInheritedFromStandard }
+          : o.aligned_to_standard
+            ? { isInheritedFromStandard: true }
+            : {}),
+        ...(typeof o.inheritedFromStandardMarkerId === 'string' && o.inheritedFromStandardMarkerId
+          ? { inheritedFromStandardMarkerId: o.inheritedFromStandardMarkerId }
+          : {}),
       };
     })
     .filter((m): m is FloorMarker => m !== null);
@@ -612,6 +620,13 @@ function parseFloor(
     name,
     is_standard,
     ...(is_sub_standard ? { is_sub_standard: true } : {}),
+    ...(raw.standard_updated_at !== undefined && Number.isFinite(Number(raw.standard_updated_at))
+      ? { standard_updated_at: Number(raw.standard_updated_at) }
+      : {}),
+    ...(raw.last_synced_standard_version !== undefined &&
+    Number.isFinite(Number(raw.last_synced_standard_version))
+      ? { last_synced_standard_version: Number(raw.last_synced_standard_version) }
+      : {}),
     enabled,
     multiplier,
     is_duplicate_standard,
@@ -1560,6 +1575,10 @@ export function buildGasSavePayload(
     name: fl.name,
     is_standard: fl.is_standard,
     ...(fl.is_sub_standard ? { is_sub_standard: true } : {}),
+    ...(fl.standard_updated_at !== undefined ? { standard_updated_at: fl.standard_updated_at } : {}),
+    ...(fl.last_synced_standard_version !== undefined
+      ? { last_synced_standard_version: fl.last_synced_standard_version }
+      : {}),
     is_duplicate_of_standard: Boolean(fl.is_duplicate_standard),
     included: fl.enabled,
     floor_count: fl.is_standard ? space_bases.standard_floors : fl.multiplier,
@@ -1647,6 +1666,12 @@ export function buildGasSavePayload(
         height_m: roundTo(spec.height, 3),
         ignored: Boolean(m.ignored),
         ...(m.aligned_to_standard ? { aligned_to_standard: true } : {}),
+        ...(typeof m.isInheritedFromStandard === 'boolean'
+          ? { isInheritedFromStandard: m.isInheritedFromStandard }
+          : {}),
+        ...(m.inheritedFromStandardMarkerId
+          ? { inheritedFromStandardMarkerId: m.inheritedFromStandardMarkerId }
+          : {}),
       };
     }),
     baths: fl.bathrooms.map((b) => ({
