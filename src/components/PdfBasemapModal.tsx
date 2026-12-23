@@ -300,7 +300,7 @@ interface PdfBasemapModalProps {
   hasBackup: boolean;
   initialFile?: File | null;
   onClose: () => void;
-  onApply: (layers: CadLayer[]) => void;
+  onApply: (layers: CadLayer[], meta?: { fileName: string; page: number; opacity: number }) => void;
   onRestore: () => void;
 }
 
@@ -532,7 +532,11 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
           );
           return;
         }
-        onApply(layers);
+        onApply(layers, {
+          fileName: file?.name || '底圖.pdf',
+          page,
+          opacity,
+        });
         onClose();
       } finally {
         setApplying(false);
@@ -593,7 +597,7 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
       <div className="w-full max-w-6xl h-full sm:h-[94vh] flex flex-col rounded-none sm:rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="text-sm font-extrabold text-white">替換 PDF 底圖（標準層）</div>
+            <div className="text-sm font-extrabold text-white">套 PDF 底圖 — {floor.name}</div>
             <div className="flex flex-wrap gap-1 mt-1">
               {STEP_LABELS.map(([s, label]) => (
                 <span
@@ -1132,7 +1136,7 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
                   確認套用底圖（保留標點與報價）
                 </button>
                 <p className="text-[11px] text-slate-500">
-                  套用後只替換底圖並標記「未儲存」，不會自動寫入雲端；確認沒跑位再按「儲存至雲端」。
+                  套用後僅存於本機 IndexedDB（只作用於本層，不寫入雲端試算表）；門窗標點、尺寸與報價不受影響。
                 </p>
               </div>
             )}

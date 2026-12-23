@@ -1,3 +1,5 @@
+import type { CadLayer, CadLineTuple } from '../types/project';
+
 export interface PdfOverlayMatrix {
   a: number;
   b: number;
@@ -26,11 +28,12 @@ export interface FloorPdfBasemapRecord {
   fileName: string;
   pageNumber: number;
   totalPages: number;
-  pdfBlob: Blob;
-  imageBlob: Blob;
-  imageWidth: number;
-  imageHeight: number;
-  transform: PdfOverlayMatrix;
+  vectorLayers?: CadLayer[];
+  pdfBlob?: Blob;
+  imageBlob?: Blob;
+  imageWidth?: number;
+  imageHeight?: number;
+  transform?: PdfOverlayMatrix;
   adjust?: PdfOverlayAdjust;
   visible: boolean;
   opacity: number; // 0.15..1.0
@@ -227,6 +230,67 @@ export function composePdfOverlayMatrix(
   const f = cy + oy - (b * cxPdf + a * cyPdf);
 
   return { a, b, e, f };
+}
+
+/**
+ * Applies fine-tune offset, center-anchored scaleFactor, and rotationDeg to vector CadLayer[]
+ * for high-DPI canvas rendering without mutating the stored base alignment.
+ */
+export function transformVectorLayersByAdjust(
+  layers: CadLayer[],
+  adjust?: PdfOverlayAdjust,
+  yUp = false
+): CadLayer[] {
+  if (!adjust || layers.length === 0) return layers;
+  const s = Number.isFinite(adjust.scaleFactor) && adjust.scaleFactor > 0 ? adjust.scaleFactor : 1;
+  const rotDeg = Number.isFinite(adjust.rotationDeg) ? adjust.rotationDeg : 0;
+  const ox = Number.isFinite(adjust.offsetX) ? adjust.offsetX : 0;
+  // Note: UI "up" (negative offsetY in screen space) means +Y when yUp=true
+  const oy = Number.isFinite(adjust.offsetY) ? (yUp ? -adjust.offsetY : adjust.offsetY) : 0;
+
+  if (s === 1 && rotDeg === 0 && ox === 0 && oy === 0) {
+    return layers;
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const l of layers) {
+    for (const [x1, y1, x2, y2] of l.lines) {
+      if (x1 < minX) minX = x1;
+      if (x1 > maxX) maxX = x1;
+      if (x2 < minX) minX = x2;
+      if (x2 > maxX) maxX = x2;
+      if (y1 < minY) minY = y1;
+      if (y1 > maxY) maxY = y1;
+      if (y2 < minY) minY = y2;
+      if (y2 > maxY) maxY = y2;
+    }
+  }
+  if (!Number.isFinite(minX)) return layers;
+
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  // Clockwise visual rotation when yUp=true corresponds to negative math angle
+  const rad = ((yUp ? -rotDeg : rotDeg) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const txPt = (x: number, y: number): [number, number] => {
+    const dx = (x - cx) * s;
+    const dy = (y - cy) * s;
+    return [cx + ox + (dx * cos - dy * sin), cy + oy + (dx * sin + dy * cos)];
+  };
+
+  return layers.map((layer) => ({
+    ...layer,
+    lines: layer.lines.map(([x1, y1, x2, y2]): CadLineTuple => {
+      const [nx1, ny1] = txPt(x1, y1);
+      const [nx2, ny2] = txPt(x2, y2);
+      return [nx1, ny1, nx2, ny2];
+    }),
+  }));
 }
 
 let workerInitialized = false;

@@ -267,7 +267,7 @@ export const FloorPdfOverlayModal: React.FC<FloorPdfOverlayModalProps> = ({
       setFileName(initialFile.name);
       setOpacity(0.55);
       void loadPage(initialFile, 1);
-    } else if (existingRecord) {
+    } else if (existingRecord?.pdfBlob) {
       setPdfBlob(existingRecord.pdfBlob);
       setFileName(existingRecord.fileName);
       setOpacity(existingRecord.opacity || 0.55);

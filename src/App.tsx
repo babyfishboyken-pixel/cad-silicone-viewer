@@ -2748,7 +2748,9 @@ export function App() {
             spaceBases={computed.space_bases}
             initialHighlightCode={jumpHighlightCode}
             projectName={workspace.project_name}
-            engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
+            engineBaseUrl={effectiveEngineBaseUrl}
+            isEngineOnline={isEngineOnline}
+            onReconnectEngine={() => runSingleEngineProbe(gasConfig.engineUrl, true, false)}
             apiSecret={gasConfig.secret}
             triggerCategoryAuditNonce={categoryAuditNonce}
             onUpdateFloor={handleUpdateStandardFloor}
@@ -2888,7 +2890,9 @@ export function App() {
               spaceBases={computed.space_bases}
               initialHighlightCode={jumpHighlightCode}
               projectName={workspace.project_name}
-              engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
+              engineBaseUrl={effectiveEngineBaseUrl}
+              isEngineOnline={isEngineOnline}
+              onReconnectEngine={() => runSingleEngineProbe(gasConfig.engineUrl, true, false)}
               apiSecret={gasConfig.secret}
               onUpdateFloor={(updater) =>
                 handleUpdateNonStandardFloor(inspectedFloor.id, updater)

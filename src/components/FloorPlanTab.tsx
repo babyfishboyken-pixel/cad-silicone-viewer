@@ -79,11 +79,13 @@ import {
   DEFAULT_PDF_OVERLAY_ADJUST,
   deleteFloorPdfBasemap,
   getFloorPdfBasemap,
+  makeBasemapKey,
   saveFloorPdfBasemap,
+  transformVectorLayersByAdjust,
   type FloorPdfBasemapRecord,
   type PdfOverlayAdjust,
 } from '../utils/floorPdfBasemapCache';
-import { FloorPdfOverlayModal } from './FloorPdfOverlayModal';
+import { PdfBasemapModal } from './PdfBasemapModal';
 import {
   computeAdaptiveLabelScale,
   computeMarkerOnlyLayout,
@@ -118,7 +120,7 @@ import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPres
 import { renderCadBasemapToCanvas } from '../utils/cadCanvasRenderer';
 import { AiAuditDrawer } from './AiAuditDrawer';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
-import { runCategoryAuditViaEngine } from '../services/localEngineApi';
+import { runCategoryAuditViaEngine, type EngineConnectionInfo } from '../services/localEngineApi';
 import type {
   AuditIssue,
   AuditSeverity,
@@ -217,6 +219,8 @@ interface FloorPlanTabProps {
   onCloseModal?: () => void;
   projectName?: string;
   engineBaseUrl?: string;
+  isEngineOnline?: boolean;
+  onReconnectEngine?: () => Promise<EngineConnectionInfo>;
   apiSecret?: string;
   triggerCategoryAuditNonce?: number;
   hotspotConfig?: FloorPlanHotspotConfig;
@@ -251,6 +255,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   onCloseModal,
   projectName,
   engineBaseUrl,
+  isEngineOnline = false,
+  onReconnectEngine,
   apiSecret,
   triggerCategoryAuditNonce,
   hotspotConfig,
@@ -749,12 +755,21 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // CAD Multi-Layer geometry & persisted hiddenLayers
-  const cadLayers = floor.cadLayers || [];
+  // CAD Multi-Layer geometry & persisted hiddenLayers (with local IndexedDB vector PDF basemap override when visible)
+  const activePdfVectorLayers = useMemo(() => {
+    if (!pdfOverlayRecord?.visible || !pdfOverlayRecord.vectorLayers?.length) return null;
+    return transformVectorLayersByAdjust(
+      pdfOverlayRecord.vectorLayers,
+      pdfOverlayRecord.adjust,
+      Boolean(floor.y_up)
+    );
+  }, [pdfOverlayRecord, floor.y_up]);
+
+  const cadLayers = activePdfVectorLayers ?? (floor.cadLayers || []);
   const hasCadLayers = cadLayers.length > 0;
   const hiddenLayersList = useMemo(
-    () => getInitialHiddenLayerNames(floor),
-    [floor.hiddenLayers, floor.cadLayers]
+    () => (activePdfVectorLayers ? [] : getInitialHiddenLayerNames(floor)),
+    [activePdfVectorLayers, floor]
   );
   const hiddenLayerSet = useMemo(() => new Set(hiddenLayersList), [hiddenLayersList]);
   const visibleCadLayers = useMemo(
@@ -3187,9 +3202,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               />
               <button
                 type="button"
-                onClick={() => pdfOverlayFileInputRef.current?.click()}
+                onClick={() => {
+                  setPdfOverlayInitialFile(null);
+                  setPdfOverlayModalOpen(true);
+                }}
                 className="px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/60 text-emerald-200 text-[11px] font-extrabold inline-flex items-center gap-1 transition whitespace-nowrap"
-                title="選擇 PDF 並兩點對齊疊合至本層底圖（僅存本機 IndexedDB，不寫入雲端試算表）"
+                title="開啟 PDF 底圖匯入與兩點對齊工具（僅存本機 IndexedDB，不寫入雲端試算表）"
               >
                 <Layers className="w-3.5 h-3.5 text-emerald-300" />
                 套 PDF 底圖
@@ -3720,7 +3738,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             }`}
           >
             <div ref={viewportTransformRef} className="relative w-full h-full">
-              {pdfOverlayRecord?.visible && pdfOverlayUrl && (() => {
+              {pdfOverlayRecord?.visible &&
+                !pdfOverlayRecord.vectorLayers?.length &&
+                pdfOverlayUrl &&
+                pdfOverlayRecord.transform &&
+                pdfOverlayRecord.imageWidth &&
+                pdfOverlayRecord.imageHeight && (() => {
                 const m = composePdfOverlayMatrix(
                   pdfOverlayRecord.transform,
                   pdfOverlayRecord.imageWidth,
@@ -3747,6 +3770,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               })()}
               <canvas
                 ref={basemapCanvasRef}
+                style={
+                  pdfOverlayRecord?.visible && pdfOverlayRecord.vectorLayers?.length
+                    ? { opacity: pdfOverlayRecord.opacity }
+                    : undefined
+                }
                 className="absolute inset-0 w-full h-full pointer-events-none z-[5]"
               />
               <svg
@@ -7518,22 +7546,43 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         onIgnoreIssue={handleIgnoreAuditIssue}
         onRemoveWhitelistEntry={handleRemoveWhitelistRule}
       />
-      <FloorPdfOverlayModal
+      <PdfBasemapModal
         open={pdfOverlayModalOpen}
-        projectId={effectiveProjectKey}
         floor={floor}
+        engineBaseUrl={engineBaseUrl || ''}
+        isEngineOnline={isEngineOnline}
+        onReconnectEngine={onReconnectEngine}
+        apiSecret={apiSecret || ''}
+        hasBackup={Boolean(pdfOverlayRecord)}
         initialFile={pdfOverlayInitialFile}
-        existingRecord={pdfOverlayInitialFile ? null : pdfOverlayRecord}
         onClose={() => {
           setPdfOverlayModalOpen(false);
           setPdfOverlayInitialFile(null);
         }}
-        onSaved={(rec) => {
+        onApply={(layers, meta) => {
+          const rec: FloorPdfBasemapRecord = {
+            key: makeBasemapKey(effectiveProjectKey, floor.id),
+            projectId: effectiveProjectKey,
+            floorId: floor.id,
+            fileName: meta?.fileName || '底圖.pdf',
+            pageNumber: meta?.page || 1,
+            totalPages: meta?.page || 1,
+            vectorLayers: layers,
+            adjust: { ...DEFAULT_PDF_OVERLAY_ADJUST },
+            visible: true,
+            opacity: meta?.opacity ?? 0.9,
+            updatedAt: Date.now(),
+          };
+          pdfOverlayRecordRef.current = rec;
           setPdfOverlayRecord(rec);
+          void saveFloorPdfBasemap(rec);
           onNotify?.(
             'success',
-            `✓ 已將「${rec.fileName}」第 ${rec.pageNumber} 頁疊合為「${floor.name}」本機底圖`
+            `✓ 已將「${rec.fileName}」第 ${rec.pageNumber} 頁（${layers.length} 圖層）套用為「${floor.name}」本機底圖`
           );
+        }}
+        onRestore={() => {
+          void handleRemovePdfOverlay();
         }}
       />
     </div>
