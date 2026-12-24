@@ -45,6 +45,41 @@ interface PanZoomCanvasProps {
   render: (unit: number) => React.ReactNode;
 }
 
+type ViewBox = { x: number; y: number; w: number; h: number };
+
+function clientToSvgPure(cx: number, cy: number, v: ViewBox, rect: DOMRect): Pt {
+  const rw = Math.max(1, rect.width);
+  const rh = Math.max(1, rect.height);
+  const u = Math.max(v.w / rw, v.h / rh);
+  const ox = (rw - v.w / u) / 2;
+  const oy = (rh - v.h / u) / 2;
+  return {
+    x: v.x + (cx - rect.left - ox) * u,
+    y: v.y + (cy - rect.top - oy) * u,
+  };
+}
+
+function computeAnchoredView(
+  anchorSvg: Pt,
+  targetClientX: number,
+  targetClientY: number,
+  nextW: number,
+  nextH: number,
+  rect: DOMRect
+): ViewBox {
+  const rw = Math.max(1, rect.width);
+  const rh = Math.max(1, rect.height);
+  const u = Math.max(nextW / rw, nextH / rh);
+  const ox = (rw - nextW / u) / 2;
+  const oy = (rh - nextH / u) / 2;
+  return {
+    x: anchorSvg.x - (targetClientX - rect.left - ox) * u,
+    y: anchorSvg.y - (targetClientY - rect.top - oy) * u,
+    w: nextW,
+    h: nextH,
+  };
+}
+
 const PanZoomCanvas: React.FC<PanZoomCanvasProps> = ({
   bounds,
   flipY,
@@ -57,16 +92,43 @@ const PanZoomCanvas: React.FC<PanZoomCanvasProps> = ({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [size, setSize] = useState({ w: 600, h: 400 });
-  const [view, setView] = useState({ x: 0, y: 0, w: 100, h: 100 });
+  const [view, setView] = useState<ViewBox>({ x: 0, y: 0, w: 100, h: 100 });
+  const viewRef = useRef<ViewBox>({ x: 0, y: 0, w: 100, h: 100 });
+  const baseViewRef = useRef<ViewBox>({ x: 0, y: 0, w: 100, h: 100 });
+  viewRef.current = view;
   const [dragRect, setDragRect] = useState<Rect | null>(null);
   const pointers = useRef(new Map<number, { x: number; y: number }>());
-  const gesture = useRef({
+  const gesture = useRef<{
+    mode: 'idle' | 'single' | 'pinch' | 'pinch_cooldown';
+    moved: boolean;
+    startX: number;
+    startY: number;
+    startView: ViewBox;
+    startDist: number;
+    startMidSvg: Pt;
+  }>({
+    mode: 'idle',
     moved: false,
     startX: 0,
     startY: 0,
     startView: { x: 0, y: 0, w: 100, h: 100 },
-    pinchDist: 0,
+    startDist: 0,
+    startMidSvg: { x: 0, y: 0 },
   });
+
+  const commitView = useCallback((next: ViewBox) => {
+    viewRef.current = next;
+    setView(next);
+  }, []);
+
+  const clampZoomSize = useCallback((w: number, h: number): { w: number; h: number } => {
+    const base = baseViewRef.current;
+    const minW = Math.max(1e-4, base.w / 25);
+    const maxW = base.w * 4;
+    const clampedW = Math.min(maxW, Math.max(minW, w));
+    const ratio = base.w > 1e-6 ? base.h / base.w : 1;
+    return { w: clampedW, h: clampedW * ratio || h };
+  }, []);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -85,35 +147,26 @@ const PanZoomCanvas: React.FC<PanZoomCanvasProps> = ({
     const padX = w * 0.06;
     const padY = h * 0.06;
     const y0 = flipY ? -bounds.maxY : bounds.minY;
-    setView({ x: bounds.minX - padX, y: y0 - padY, w: w + padX * 2, h: h + padY * 2 });
+    const fit: ViewBox = { x: bounds.minX - padX, y: y0 - padY, w: w + padX * 2, h: h + padY * 2 };
+    baseViewRef.current = fit;
+    commitView(fit);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fitKey]);
 
   const unit = Math.max(view.w / size.w, view.h / size.h);
-
-  const clientToSvg = (cx: number, cy: number): Pt | null => {
-    const svg = svgRef.current;
-    const ctm = svg?.getScreenCTM();
-    if (!svg || !ctm) return null;
-    const pt = svg.createSVGPoint();
-    pt.x = cx;
-    pt.y = cy;
-    const r = pt.matrixTransform(ctm.inverse());
-    return { x: r.x, y: r.y };
-  };
   const svgToWorld = (p: Pt): Pt => ({ x: p.x, y: flipY ? -p.y : p.y });
 
-  const zoomAt = useCallback((cx: number, cy: number, factor: number) => {
-    const p = clientToSvg(cx, cy);
-    if (!p) return;
-    setView((v) => ({
-      x: p.x - (p.x - v.x) * factor,
-      y: p.y - (p.y - v.y) * factor,
-      w: v.w * factor,
-      h: v.h * factor,
-    }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const zoomAt = useCallback(
+    (cx: number, cy: number, factor: number) => {
+      const rect = wrapRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const cur = viewRef.current;
+      const anchor = clientToSvgPure(cx, cy, cur, rect);
+      const { w: nextW, h: nextH } = clampZoomSize(cur.w * factor, cur.h * factor);
+      commitView(computeAnchoredView(anchor, cx, cy, nextW, nextH, rect));
+    },
+    [clampZoomSize, commitView]
+  );
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -127,18 +180,26 @@ const PanZoomCanvas: React.FC<PanZoomCanvasProps> = ({
   }, [zoomAt]);
 
   const onPointerDown = (e: React.PointerEvent) => {
+    const rect = wrapRef.current?.getBoundingClientRect();
     (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     const g = gesture.current;
     if (pointers.current.size === 1) {
+      g.mode = 'single';
       g.moved = false;
       g.startX = e.clientX;
       g.startY = e.clientY;
-      g.startView = view;
-    } else if (pointers.current.size === 2) {
-      g.moved = true;
+      g.startView = viewRef.current;
+    } else if (pointers.current.size >= 2 && rect) {
       const [a, b] = Array.from(pointers.current.values());
-      g.pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const midX = (a.x + b.x) / 2;
+      const midY = (a.y + b.y) / 2;
+      g.mode = 'pinch';
+      g.moved = true;
+      g.startView = viewRef.current;
+      g.startDist = Math.max(10, dist);
+      g.startMidSvg = clientToSvgPure(midX, midY, g.startView, rect);
       setDragRect(null);
     }
   };
@@ -147,35 +208,47 @@ const PanZoomCanvas: React.FC<PanZoomCanvasProps> = ({
     if (!pointers.current.has(e.pointerId)) return;
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     const g = gesture.current;
-    if (pointers.current.size >= 2) {
+    const rect = wrapRef.current?.getBoundingClientRect();
+    if (!rect) return;
+
+    if (g.mode === 'pinch_cooldown') return;
+
+    if (pointers.current.size >= 2 && g.mode === 'pinch') {
       const [a, b] = Array.from(pointers.current.values());
       const dist = Math.hypot(a.x - b.x, a.y - b.y);
-      if (g.pinchDist > 0 && dist > 0) {
-        zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, g.pinchDist / dist);
-        g.pinchDist = dist;
+      if (g.startDist > 0 && dist > 5) {
+        const midX = (a.x + b.x) / 2;
+        const midY = (a.y + b.y) / 2;
+        const factor = g.startDist / dist;
+        const { w: nextW, h: nextH } = clampZoomSize(
+          g.startView.w * factor,
+          g.startView.h * factor
+        );
+        commitView(computeAnchoredView(g.startMidSvg, midX, midY, nextW, nextH, rect));
       }
       return;
     }
+
+    if (g.mode !== 'single') return;
     const dx = e.clientX - g.startX;
     const dy = e.clientY - g.startY;
     if (!g.moved && Math.hypot(dx, dy) >= 8) g.moved = true;
     if (!g.moved) return;
+
     if (rectMode) {
-      const a = clientToSvg(g.startX, g.startY);
-      const b = clientToSvg(e.clientX, e.clientY);
-      if (a && b) {
-        const wa = svgToWorld(a);
-        const wb = svgToWorld(b);
-        setDragRect([
-          Math.min(wa.x, wb.x),
-          Math.min(wa.y, wb.y),
-          Math.max(wa.x, wb.x),
-          Math.max(wa.y, wb.y),
-        ]);
-      }
+      const a = clientToSvgPure(g.startX, g.startY, viewRef.current, rect);
+      const b = clientToSvgPure(e.clientX, e.clientY, viewRef.current, rect);
+      const wa = svgToWorld(a);
+      const wb = svgToWorld(b);
+      setDragRect([
+        Math.min(wa.x, wb.x),
+        Math.min(wa.y, wb.y),
+        Math.max(wa.x, wb.x),
+        Math.max(wa.y, wb.y),
+      ]);
     } else {
-      const u = Math.max(g.startView.w / size.w, g.startView.h / size.h);
-      setView({
+      const u = Math.max(g.startView.w / Math.max(1, rect.width), g.startView.h / Math.max(1, rect.height));
+      commitView({
         ...g.startView,
         x: g.startView.x - dx * u,
         y: g.startView.y - dy * u,
@@ -188,19 +261,34 @@ const PanZoomCanvas: React.FC<PanZoomCanvasProps> = ({
     pointers.current.delete(e.pointerId);
     if (!had) return;
     const g = gesture.current;
-    if (pointers.current.size > 0) return;
-    if (!g.moved) {
-      const p = clientToSvg(e.clientX, e.clientY);
-      if (p && onTap) onTap(svgToWorld(p));
-    } else if (rectMode && dragRect && onRect) {
-      onRect(dragRect);
+    if (pointers.current.size > 0) {
+      // Transition cleanly to cooldown so lifting 1 of 2 fingers never jumps the canvas
+      if (g.mode === 'pinch') {
+        g.mode = 'pinch_cooldown';
+        g.moved = true;
+      }
+      return;
+    }
+    const prevMode = g.mode;
+    g.mode = 'idle';
+    if (prevMode === 'single') {
+      if (!g.moved) {
+        const rect = wrapRef.current?.getBoundingClientRect();
+        if (rect && onTap) {
+          onTap(svgToWorld(clientToSvgPure(e.clientX, e.clientY, viewRef.current, rect)));
+        }
+      } else if (rectMode && dragRect && onRect) {
+        onRect(dragRect);
+      }
     }
     setDragRect(null);
   };
 
   const onPointerCancel = (e: React.PointerEvent) => {
     pointers.current.delete(e.pointerId);
-    gesture.current.moved = true;
+    const g = gesture.current;
+    g.moved = true;
+    g.mode = pointers.current.size > 0 ? 'pinch_cooldown' : 'idle';
     setDragRect(null);
   };
 
