@@ -3,6 +3,7 @@ import { FileUp, Loader2, RotateCcw, X } from 'lucide-react';
 import type { CadLayer, FloorPlanData } from '../types/project';
 import {
   maskUrlForDiagnostic,
+  materializeUploadFile,
   parseVectorPdfViaEngine,
   wakeUpEngineProbe,
   type EngineConnectionInfo,
@@ -410,6 +411,7 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
 }) => {
   const [step, setStep] = useState<Step>('upload');
   const [file, setFile] = useState<File | null>(null);
+  const [readingFile, setReadingFile] = useState(false);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
@@ -926,18 +928,42 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
                   accept="application/pdf,.pdf"
                   className="hidden"
                   onChange={(e) => {
-                    setFile(e.target.files?.[0] ?? null);
+                    const picked = e.target.files?.[0] ?? null;
+                    e.target.value = '';
                     setPage(1);
                     setResult(null);
                     setWakeupPrompt(null);
+                    setError('');
+                    if (!picked) {
+                      setFile(null);
+                      return;
+                    }
+                    setReadingFile(true);
+                    void materializeUploadFile(picked)
+                      .then((safeFile) => {
+                        setFile(safeFile);
+                      })
+                      .catch((err) => {
+                        setFile(null);
+                        setError(err instanceof Error ? err.message : '無法讀取所選檔案');
+                      })
+                      .finally(() => {
+                        setReadingFile(false);
+                      });
                   }}
                 />
                 <button
                   type="button"
+                  disabled={readingFile}
                   onClick={() => fileInputRef.current?.click()}
-                  className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 text-xs font-bold"
+                  className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 border border-slate-600 text-slate-100 text-xs font-bold inline-flex items-center justify-center gap-1.5"
                 >
-                  {file ? `已選：${file.name}` : '選擇 PDF 檔案'}
+                  {readingFile && <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-300" />}
+                  {readingFile
+                    ? '正在從雲端讀取檔案...'
+                    : file
+                      ? `已選：${file.name}`
+                      : '選擇 PDF 檔案'}
                 </button>
                 <label className="flex items-center gap-2 text-xs text-slate-300">
                   頁碼
@@ -952,7 +978,7 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
                 </label>
                 <button
                   type="button"
-                  disabled={!file || loading}
+                  disabled={!file || loading || readingFile}
                   onClick={() => void handleParse(false)}
                   className="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 text-xs font-extrabold flex items-center justify-center gap-2"
                 >

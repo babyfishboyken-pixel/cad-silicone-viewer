@@ -50,6 +50,49 @@ export function maskUrlForDiagnostic(rawUrl: string): string {
   }
 }
 
+const MAX_MATERIALIZE_BYTES = 80 * 1024 * 1024; // 80 MB safety cap for in-memory copy
+
+/**
+ * Reads a File completely into an in-memory snapshot File so Android/iOS cloud-provider
+ * content:// URIs (Google Drive, OneDrive, etc.) never fail with ERR_UPLOAD_FILE_CHANGED /
+ * TypeError: Failed to fetch during FormData upload.
+ */
+export async function materializeUploadFile(file: File): Promise<File> {
+  if (!file || file.size <= 0) {
+    throw new Error(
+      `檔案「${file?.name || '未命名'}」大小為 0（可能尚未從雲端下載完成），請先下載至本機後再上傳。`
+    );
+  }
+  if (file.size > MAX_MATERIALIZE_BYTES) {
+    await validateUploadFileReadable(file);
+    return file;
+  }
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const buf = await file.arrayBuffer();
+      if (!buf || buf.byteLength === 0) {
+        throw new Error('empty_array_buffer');
+      }
+      return new File([buf], file.name, {
+        type: file.type || 'application/octet-stream',
+        lastModified: Date.now(),
+      });
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => window.setTimeout(r, 300));
+      }
+    }
+  }
+
+  const reason = lastErr instanceof Error ? `（${lastErr.name}）` : '';
+  throw new Error(
+    `無法讀取雲端檔案「${file.name}」${reason}（可能尚未從雲端同步完成或暫存權限已失效），請重新選取檔案或先下載至本機後再上傳。`
+  );
+}
+
 export async function validateUploadFileReadable(file: File): Promise<void> {
   if (!file || file.size <= 0) {
     throw new Error(
@@ -259,18 +302,19 @@ export async function parseCadFilesForViewer(
     throw new Error('尚未設定電腦轉檔引擎網址，請先點右上角「⚙️ 設定」填入 Tailscale 電腦網址。');
   }
 
-  if (params.scheduleFile) {
-    await validateUploadFileReadable(params.scheduleFile);
-  }
+  const safeScheduleFile = params.scheduleFile
+    ? await materializeUploadFile(params.scheduleFile)
+    : null;
+  const safePlanFiles: File[] = [];
   for (const pf of params.planFiles) {
-    await validateUploadFileReadable(pf);
+    safePlanFiles.push(await materializeUploadFile(pf));
   }
 
   const fd = new FormData();
-  if (params.scheduleFile) {
-    fd.append('schedule_file', params.scheduleFile);
+  if (safeScheduleFile) {
+    fd.append('schedule_file', safeScheduleFile);
   }
-  for (const pf of params.planFiles) {
+  for (const pf of safePlanFiles) {
     fd.append('plan_files', pf);
   }
   if (params.projectName.trim()) {
@@ -445,10 +489,10 @@ export async function parseVectorPdfViaEngine(
   if (!baseUrl) {
     throw new Error('尚未設定電腦轉檔引擎網址，請先於右上角「⚙️ 設定」確認連線。');
   }
-  await validateUploadFileReadable(file);
+  const safeFile = await materializeUploadFile(file);
 
   const fd = new FormData();
-  fd.append('file', file);
+  fd.append('file', safeFile);
   fd.append('page', String(page));
   const headers: Record<string, string> = {};
   if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
@@ -626,13 +670,14 @@ export async function uploadDoorWindowPdfViaEngine(
     throw new Error('請先選擇至少一份門窗表 PDF 檔案。');
   }
 
+  const safeFiles: File[] = [];
   for (const f of params.files) {
-    await validateUploadFileReadable(f);
+    safeFiles.push(await materializeUploadFile(f));
   }
 
   const fd = new FormData();
   fd.append('project_name', params.projectName.trim());
-  for (const f of params.files) {
+  for (const f of safeFiles) {
     fd.append('files', f);
   }
   if (params.selectedPages && params.selectedPages.trim()) {
