@@ -27,6 +27,8 @@ interface FloorsTabProps {
   floors: FloorPlanData[];
   scheduleDict: Record<string, ScheduleEntry>;
   onToggleFloor: (floorId: string, enabled: boolean) => void;
+  onToggleCompleted?: (floorId: string, completed: boolean) => void;
+  onReorderFloors?: (orderedIds: string[]) => void;
   onChangeMultiplier: (floorId: string, multiplier: number) => void;
   onInspectFloor: (floorId: string) => void;
   onSetAsStandardFloor: (floorId: string) => void;
@@ -43,6 +45,8 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
   floors,
   scheduleDict,
   onToggleFloor,
+  onToggleCompleted,
+  onReorderFloors,
   onChangeMultiplier,
   onInspectFloor,
   onSetAsStandardFloor,
@@ -56,6 +60,124 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
   const [renameDraft, setRenameDraft] = useState('');
   const [standardPickerOpen, setStandardPickerOpen] = useState(false);
   const standardPickerRef = useRef<HTMLDivElement | null>(null);
+
+  // Long-press drag-to-reorder state (touch & mouse friendly without breaking scroll)
+  const [draggingFloorId, setDraggingFloorId] = useState<string | null>(null);
+  const [draftOrderIds, setDraftOrderIds] = useState<string[] | null>(null);
+  const pressTimerRef = useRef<number | null>(null);
+  const dragStateRef = useRef<{
+    active: boolean;
+    floorId: string | null;
+    startX: number;
+    startY: number;
+    latestOrder: string[];
+    origOrder: string[];
+  }>({
+    active: false,
+    floorId: null,
+    startX: 0,
+    startY: 0,
+    latestOrder: [],
+    origOrder: [],
+  });
+
+  const clearPressTimer = () => {
+    if (pressTimerRef.current !== null) {
+      window.clearTimeout(pressTimerRef.current);
+      pressTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const ds = dragStateRef.current;
+      if (!ds.floorId) return;
+      if (!ds.active) {
+        if (Math.hypot(e.clientX - ds.startX, e.clientY - ds.startY) >= 8) {
+          clearPressTimer();
+          ds.floorId = null;
+        }
+        return;
+      }
+      const hitEl = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+      const cardEl = hitEl?.closest?.('[data-floor-card-id]') as HTMLElement | null;
+      const targetId = cardEl?.getAttribute('data-floor-card-id');
+      if (!targetId || targetId === ds.floorId) return;
+
+      const cur = ds.latestOrder;
+      const fromIdx = cur.indexOf(ds.floorId);
+      const toIdx = cur.indexOf(targetId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+
+      const next = [...cur];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      ds.latestOrder = next;
+      setDraftOrderIds(next);
+    };
+
+    const finishDrag = () => {
+      clearPressTimer();
+      const ds = dragStateRef.current;
+      if (ds.active && onReorderFloors) {
+        const changed = ds.latestOrder.some((id, idx) => id !== ds.origOrder[idx]);
+        if (changed) {
+          onReorderFloors(ds.latestOrder);
+        }
+      }
+      ds.active = false;
+      ds.floorId = null;
+      setDraggingFloorId(null);
+      setDraftOrderIds(null);
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (dragStateRef.current.active) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+    window.addEventListener('touchmove', onTouchMove, { passive: false });
+    return () => {
+      clearPressTimer();
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+      window.removeEventListener('touchmove', onTouchMove);
+    };
+  }, [onReorderFloors]);
+
+  const startCardLongPress = (e: React.PointerEvent, floorId: string) => {
+    if (!onReorderFloors) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, select, textarea, a, form, [role="switch"]')) return;
+
+    clearPressTimer();
+    const curIds = floors.map((f) => f.id);
+    dragStateRef.current = {
+      active: false,
+      floorId,
+      startX: e.clientX,
+      startY: e.clientY,
+      latestOrder: curIds,
+      origOrder: curIds,
+    };
+    pressTimerRef.current = window.setTimeout(() => {
+      pressTimerRef.current = null;
+      dragStateRef.current.active = true;
+      setDraggingFloorId(floorId);
+      setDraftOrderIds(dragStateRef.current.latestOrder);
+      try {
+        navigator.vibrate?.(15);
+      } catch {
+        // ignore unsupported vibrate
+      }
+    }, 350);
+  };
 
   useEffect(() => {
     if (!standardPickerOpen) return;
@@ -71,20 +193,24 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [standardPickerOpen]);
   const activeCount = floors.filter((f) => f.enabled).length;
+  const completedCount = floors.filter((f) => Boolean(f.is_completed)).length;
   const totalLayers = floors.reduce((sum, f) => sum + (f.enabled ? f.multiplier : 0), 0);
 
-  // Always sort enabled floors to the top, disabled floors to the bottom, preserving original order within each group
-  const sortedFloors = useMemo(() => {
-    return floors
-      .map((floor, idx) => ({ floor, idx }))
-      .sort((a, b) => {
-        if (a.floor.enabled !== b.floor.enabled) {
-          return a.floor.enabled ? -1 : 1;
-        }
-        return a.idx - b.idx;
-      })
-      .map((item) => item.floor);
-  }, [floors]);
+  // Preserve user-defined drag order (using draftOrderIds during active drag)
+  const orderedFloors = useMemo(() => {
+    if (!draftOrderIds) return floors;
+    const byId = new Map(floors.map((f) => [f.id, f]));
+    const out: FloorPlanData[] = [];
+    for (const id of draftOrderIds) {
+      const f = byId.get(id);
+      if (f) {
+        out.push(f);
+        byId.delete(id);
+      }
+    }
+    for (const rest of byId.values()) out.push(rest);
+    return out;
+  }, [floors, draftOrderIds]);
 
   return (
     <div className="space-y-3 pb-6">
@@ -96,7 +222,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
             非標準層管理
           </h2>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            已啟用樓層自動置頂；可由右上角切換標準層，或調整層數與點入微調 2D 圖
+            長按卡片可拖曳排序；綠鈕標記已完成、藍鈕控制併入總表，可由右上角切換標準層
           </p>
         </div>
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -155,8 +281,13 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
             )}
           </div>
           <div className="px-2.5 py-1 rounded-xl bg-slate-950 border border-slate-800 text-[11px]">
+            <span className="text-slate-400">完成 </span>
+            <strong className="text-emerald-400 font-mono">{completedCount}</strong>
+            <span className="text-slate-500 font-mono">/{floors.length}</span>
+          </div>
+          <div className="px-2.5 py-1 rounded-xl bg-slate-950 border border-slate-800 text-[11px]">
             <span className="text-slate-400">啟用 </span>
-            <strong className="text-emerald-400 font-mono">{activeCount}</strong>
+            <strong className="text-sky-400 font-mono">{activeCount}</strong>
             <span className="text-slate-500 font-mono">/{floors.length}</span>
           </div>
           <div className="px-2.5 py-1 rounded-xl bg-slate-950 border border-slate-800 text-[11px]">
@@ -169,7 +300,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
 
       {/* Compact Non-Standard Floor Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-        {sortedFloors.map((floor) => {
+        {orderedFloors.map((floor) => {
           const activeMarkers = floor.markers.filter((m) => !m.ignored);
           let alumM = 0;
           let fireCnt = 0;
@@ -190,13 +321,24 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
           const activeBaths = computeFloorBathStats(floor, scheduleDict, []).bathsPerFloor;
           const isOutdatedSubStandard = isSubStandardOutdated(floor, standardFloor);
 
+          const isDragging = draggingFloorId === floor.id;
+
           return (
             <div
               key={floor.id}
-              className={`rounded-xl border p-3 space-y-2 transition ${
-                floor.enabled
-                  ? 'bg-slate-900 border-sky-500/40 shadow-sm shadow-sky-950/20'
-                  : 'bg-slate-900/50 border-slate-800/80 opacity-75'
+              data-floor-card-id={floor.id}
+              onPointerDown={(e) => startCardLongPress(e, floor.id)}
+              onContextMenu={(e) => {
+                if (draggingFloorId) e.preventDefault();
+              }}
+              className={`rounded-xl border p-3 space-y-2 transition select-none ${
+                isDragging
+                  ? 'bg-slate-800 border-cyan-400 ring-2 ring-cyan-400/60 scale-[1.015] shadow-2xl shadow-cyan-950/60 z-20 relative cursor-grabbing'
+                  : floor.is_completed
+                    ? 'bg-slate-900 border-emerald-500/50 shadow-sm shadow-emerald-950/20'
+                    : floor.enabled
+                      ? 'bg-slate-900 border-sky-500/40 shadow-sm shadow-sky-950/20'
+                      : 'bg-slate-900/50 border-slate-800/80 opacity-75'
               }`}
             >
               {/* Top Row: Title & Toggle */}
@@ -288,18 +430,49 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => onToggleFloor(floor.id, !floor.enabled)}
-                  role="switch"
-                  aria-checked={floor.enabled}
-                  aria-label={`切換 ${floor.name} 併入總表`}
-                  className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center ${
-                    floor.enabled ? 'bg-sky-500 justify-end' : 'bg-slate-700 justify-start'
-                  }`}
-                >
-                  <span className="w-5 h-5 rounded-full bg-white shadow block" />
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onToggleCompleted && (
+                    <div className="flex flex-col items-center gap-0.5">
+                      <span className="text-[9px] font-bold text-emerald-300/80 leading-none">
+                        完成
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onToggleCompleted(floor.id, !floor.is_completed)}
+                        role="switch"
+                        aria-checked={Boolean(floor.is_completed)}
+                        aria-label={`標記 ${floor.name} 是否已完成`}
+                        title={floor.is_completed ? '已標記完成（點擊取消）' : '標記此層已設置完成'}
+                        className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center ${
+                          floor.is_completed
+                            ? 'bg-emerald-500 justify-end'
+                            : 'bg-slate-700 justify-start'
+                        }`}
+                      >
+                        <span className="w-5 h-5 rounded-full bg-white shadow block" />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col items-center gap-0.5">
+                    <span className="text-[9px] font-bold text-sky-300/80 leading-none">
+                      併入
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onToggleFloor(floor.id, !floor.enabled)}
+                      role="switch"
+                      aria-checked={floor.enabled}
+                      aria-label={`切換 ${floor.name} 併入總表`}
+                      title={floor.enabled ? '已併入總表（點擊關閉）' : '點擊併入總表'}
+                      className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center ${
+                        floor.enabled ? 'bg-sky-500 justify-end' : 'bg-slate-700 justify-start'
+                      }`}
+                    >
+                      <span className="w-5 h-5 rounded-full bg-white shadow block" />
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {/* Compact Single-Line Info Strip */}

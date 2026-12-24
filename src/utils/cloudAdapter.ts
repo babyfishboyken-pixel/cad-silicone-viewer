@@ -629,6 +629,7 @@ function parseFloor(
       ? { last_synced_standard_version: Number(raw.last_synced_standard_version) }
       : {}),
     enabled,
+    ...(raw.is_completed ? { is_completed: true } : {}),
     multiplier,
     is_duplicate_standard,
     hint:
@@ -1630,6 +1631,7 @@ export function buildGasSavePayload(
       : {}),
     is_duplicate_of_standard: Boolean(fl.is_duplicate_standard),
     included: fl.enabled,
+    ...(fl.is_completed ? { is_completed: true } : {}),
     floor_count: fl.is_standard ? space_bases.standard_floors : fl.multiplier,
     y_up: Boolean(fl.y_up),
     ...(fl.bath_count_override != null ? { bath_count_override: fl.bath_count_override } : {}),

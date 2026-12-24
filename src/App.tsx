@@ -1865,6 +1865,28 @@ export function App() {
     );
   };
 
+  const handleReorderNonStandardFloors = (orderedIds: string[]) => {
+    if (orderedIds.length === 0) return;
+    mutateWorkspace((prev) => {
+      const byId = new Map(prev.non_standard_floors.map((fl) => [fl.id, fl]));
+      const next: FloorPlanData[] = [];
+      for (const id of orderedIds) {
+        const fl = byId.get(id);
+        if (fl) {
+          next.push(fl);
+          byId.delete(id);
+        }
+      }
+      for (const remaining of byId.values()) {
+        next.push(remaining);
+      }
+      return {
+        ...prev,
+        non_standard_floors: next,
+      };
+    });
+  };
+
   const handleResyncSubStandardFloor = (floorId: string) => {
     const target = workspace.non_standard_floors.find((fl) => fl.id === floorId);
     if (!target || !target.is_sub_standard) return;
@@ -2782,6 +2804,10 @@ export function App() {
             onToggleFloor={(id, enabled) =>
               handleUpdateNonStandardFloor(id, (prev) => ({ ...prev, enabled }))
             }
+            onToggleCompleted={(id, completed) =>
+              handleUpdateNonStandardFloor(id, (prev) => ({ ...prev, is_completed: completed }))
+            }
+            onReorderFloors={handleReorderNonStandardFloors}
             onChangeMultiplier={(id, multiplier) =>
               handleUpdateNonStandardFloor(id, (prev) => ({ ...prev, multiplier }))
             }

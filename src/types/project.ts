@@ -157,6 +157,7 @@ export interface FloorPlanData {
   last_synced_standard_version?: number;
   pdf_underlay?: FloorPdfUnderlayRef | null;
   enabled: boolean;
+  is_completed?: boolean;
   multiplier: number;
   is_duplicate_standard?: boolean;
   hint?: string;
