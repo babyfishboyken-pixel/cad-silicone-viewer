@@ -17,6 +17,7 @@
  *   - delete_project                      -> 刪除指定案場
  */
 const API_SECRET = 'YOUR_API_SECRET'; // 👈 部署前請在 Google Apps Script 編輯器改成你的專屬密碼（切勿寫死在公開原始碼）
+const PROJECT_ASSETS_PATH = ['數量計算APP資料', 'project_assets'];
 
 const SHEETS = {
   OVERVIEW: '1_案場總覽',
@@ -807,19 +808,13 @@ function getOrCreateChildFolder(parentFolder, folderName, createIfMissing) {
   return createIfMissing ? parentFolder.createFolder(folderName) : null;
 }
 
-function getOrCreateProjectAssetFolder(ss, projectName, createIfMissing) {
-  let rootParent = null;
-  try {
-    const ssFile = DriveApp.getFileById(ss.getId());
-    const parents = ssFile.getParents();
-    if (parents.hasNext()) rootParent = parents.next();
-  } catch (_) {}
-  if (!rootParent) {
-    rootParent = DriveApp.getRootFolder();
+function getOrCreateProjectAssetFolder(_ss, projectName, createIfMissing) {
+  let current = DriveApp.getRootFolder();
+  for (let i = 0; i < PROJECT_ASSETS_PATH.length; i++) {
+    current = getOrCreateChildFolder(current, PROJECT_ASSETS_PATH[i], createIfMissing);
+    if (!current) return null;
   }
-  const assetsRoot = getOrCreateChildFolder(rootParent, 'project_assets', createIfMissing);
-  if (!assetsRoot) return null;
-  return getOrCreateChildFolder(assetsRoot, sanitizeDriveName(projectName), createIfMissing);
+  return getOrCreateChildFolder(current, sanitizeDriveName(projectName), createIfMissing);
 }
 
 function readProjectManifest(folder) {
