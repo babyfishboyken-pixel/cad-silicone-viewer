@@ -412,18 +412,6 @@ function parseFloor(
     raw.is_duplicate_standard ?? raw.is_duplicate_of_standard ?? raw.is_covered_by_standard
   );
 
-  // Walls: tuple [x1,y1,x2,y2][] or WallSegment[]
-  const rawWalls = Array.isArray(raw.walls)
-    ? raw.walls
-    : Array.isArray(raw.wall_segments)
-      ? raw.wall_segments
-      : [];
-  const walls: WallSegment[] = [];
-  for (const w of rawWalls) {
-    const parsed = parseWall(w);
-    if (parsed) walls.push(parsed);
-  }
-
   // Modern multi-layer CAD geometry + per-floor hiddenLayers (backward-compatible with legacy cloud saves)
   const cadLayers = parseCadLayers(raw.cadLayers ?? raw.cad_layers);
   const rawHidden = raw.hiddenLayers ?? raw.hidden_layers;
@@ -437,6 +425,20 @@ function parseFloor(
     hiddenLayers = cadLayers
       .filter((l) => !l.defaultVisible)
       .map((l) => l.name);
+  }
+
+  // Walls: strip redundant duplicate wall array whenever modern cadLayers is present
+  const walls: WallSegment[] = [];
+  if (!cadLayers || cadLayers.length === 0) {
+    const rawWalls = Array.isArray(raw.walls)
+      ? raw.walls
+      : Array.isArray(raw.wall_segments)
+        ? raw.wall_segments
+        : [];
+    for (const w of rawWalls) {
+      const parsed = parseWall(w);
+      if (parsed) walls.push(parsed);
+    }
   }
 
   // Spaces
@@ -586,6 +588,12 @@ function parseFloor(
   ) {
     const xs: number[] = [];
     const ys: number[] = [];
+    for (const layer of cadLayers || []) {
+      for (const [x1, y1, x2, y2] of layer.lines) {
+        xs.push(x1, x2);
+        ys.push(y1, y2);
+      }
+    }
     for (const w of walls) {
       xs.push(w.x1, w.x2);
       ys.push(w.y1, w.y2);
@@ -1709,22 +1717,25 @@ export function buildGasSavePayload(
       : {}),
     units: state.units_list,
     bounds: fl.bounds,
-    walls: fl.walls.map((w) =>
-      w.layerType
-        ? ([
-            roundTo(w.x1, 1),
-            roundTo(w.y1, 1),
-            roundTo(w.x2, 1),
-            roundTo(w.y2, 1),
-            w.layerType,
-          ] as [number, number, number, number, 'wall' | 'detail'])
-        : ([
-            roundTo(w.x1, 1),
-            roundTo(w.y1, 1),
-            roundTo(w.x2, 1),
-            roundTo(w.y2, 1),
-          ] as [number, number, number, number])
-    ),
+    walls:
+      fl.cadLayers && fl.cadLayers.length > 0
+        ? []
+        : fl.walls.map((w) =>
+            w.layerType
+              ? ([
+                  roundTo(w.x1, 1),
+                  roundTo(w.y1, 1),
+                  roundTo(w.x2, 1),
+                  roundTo(w.y2, 1),
+                  w.layerType,
+                ] as [number, number, number, number, 'wall' | 'detail'])
+              : ([
+                  roundTo(w.x1, 1),
+                  roundTo(w.y1, 1),
+                  roundTo(w.x2, 1),
+                  roundTo(w.y2, 1),
+                ] as [number, number, number, number])
+          ),
     ...(fl.cadLayers && fl.cadLayers.length > 0
       ? {
           cadLayers: fl.cadLayers.map((layer) => ({

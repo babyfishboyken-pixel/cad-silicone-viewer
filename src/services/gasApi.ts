@@ -174,6 +174,65 @@ function markUncertainTransport(err: Error): Error {
   return err;
 }
 
+const gasVersionCache = new Map<string, string>();
+
+function recordGasVersionFromResponse(url: string, json: unknown, actionHint?: string): void {
+  const key = String(url || '').trim();
+  if (!key || !json || typeof json !== 'object' || Array.isArray(json)) return;
+  const obj = json as Record<string, unknown>;
+  if (typeof obj.gas_version === 'string' && obj.gas_version.trim()) {
+    gasVersionCache.set(key, obj.gas_version.trim());
+    return;
+  }
+  if (actionHint === 'ping' || actionHint === 'list') {
+    if (!gasVersionCache.has(key)) {
+      gasVersionCache.set(key, '3.0');
+    }
+  }
+}
+
+export function getDetectedGasVersion(url: string): string | null {
+  const key = String(url || '').trim();
+  if (!key) return null;
+  return gasVersionCache.get(key) ?? null;
+}
+
+export function isGasV4OrNewer(url: string): boolean {
+  const v = getDetectedGasVersion(url);
+  if (!v) return false;
+  const major = parseInt(v.split('.')[0], 10);
+  return Number.isFinite(major) && major >= 4;
+}
+
+export function supportsBrowserGzip(): boolean {
+  try {
+    return (
+      typeof CompressionStream === 'function' &&
+      typeof DecompressionStream === 'function' &&
+      typeof Response === 'function' &&
+      typeof Blob === 'function'
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function gzipStringToBase64(text: string): Promise<string> {
+  const rawBytes = new TextEncoder().encode(text);
+  const cs = new CompressionStream('gzip');
+  const stream = new Blob([rawBytes]).stream().pipeThrough(cs);
+  const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+  return bytesToBase64(buf);
+}
+
+async function gunzipBase64ToString(b64: string): Promise<string> {
+  const bytes = base64ToBytes(b64);
+  const ds = new DecompressionStream('gzip');
+  const stream = new Blob([bytes.buffer as ArrayBuffer]).stream().pipeThrough(ds);
+  const buf = await new Response(stream).arrayBuffer();
+  return new TextDecoder('utf-8').decode(buf);
+}
+
 /**
  * Mandatory GAS CORS convention:
  * POST uses Content-Type: text/plain;charset=utf-8, JSON.stringify body, redirect: 'follow'.
@@ -181,7 +240,7 @@ function markUncertainTransport(err: Error): Error {
 async function gasPost<T>(
   config: GasConfig,
   body: Record<string, unknown>,
-  timeoutMs = 45000
+  timeoutMs = 60000
 ): Promise<T> {
   if (!config.url) {
     throw new Error('尚未設定 Google Apps Script 網址');
@@ -231,6 +290,7 @@ async function gasPost<T>(
   const text = await response.text();
   try {
     const json = JSON.parse(text);
+    recordGasVersionFromResponse(config.url, json, String(body.action || ''));
     if (json && json.ok === false) {
       if (json.code === 'CONFLICT') {
         const rawTotal = json.cloud_confirmed_total ?? json.cloudConfirmedTotal;
@@ -307,6 +367,7 @@ async function gasGet<T>(
   const text = await response.text();
   try {
     const json = JSON.parse(text);
+    recordGasVersionFromResponse(config.url, json, params.action);
     if (json && json.ok === false) {
       throw new Error(json.error || json.message || 'GAS 驗證或讀取失敗');
     }
@@ -325,8 +386,20 @@ async function gasGet<T>(
 
 export async function pingGas(
   config: GasConfig
-): Promise<{ ok: boolean; message: string; time: string }> {
-  return gasGet<{ ok: boolean; message: string; time: string }>(config, {
+): Promise<{
+  ok: boolean;
+  message: string;
+  time: string;
+  gas_version?: string;
+  capabilities?: string[];
+}> {
+  return gasGet<{
+    ok: boolean;
+    message: string;
+    time: string;
+    gas_version?: string;
+    capabilities?: string[];
+  }>(config, {
     action: 'ping',
   });
 }
@@ -370,18 +443,26 @@ function normalizeListItem(raw: Record<string, unknown>): ProjectListItem | null
   };
 }
 
-export async function fetchProjectList(config: GasConfig): Promise<ProjectListResponse> {
+export async function fetchProjectList(
+  config: GasConfig,
+  options?: { timeoutMs?: number }
+): Promise<ProjectListResponse> {
   const res = await gasGet<
     | {
         ok?: boolean;
         mode?: string;
+        gas_version?: string;
         projects?: unknown[];
         data?: unknown[];
       }
     | unknown[]
-  >(config, {
-    action: 'list',
-  });
+  >(
+    config,
+    {
+      action: 'list',
+    },
+    options?.timeoutMs ?? 30000
+  );
 
   const rawArray = Array.isArray(res)
     ? res
@@ -423,21 +504,39 @@ export async function fetchProjectState(
   config: GasConfig,
   projectId: string
 ): Promise<{ workspace: WorkspaceState; serverUpdatedAt: string }> {
-  // Send BOTH `id` (new v3.0 Code.gs) and `project` (legacy Code.gs) for 100% seamless compatibility
-  const res = await gasGet<{
-    ok: boolean;
-    mode?: string;
-    updatedAt?: string;
-    updated_at?: string;
-    project?: unknown;
-    data?: unknown;
-  }>(config, {
+  // Send BOTH `id` (new v3/v4 Code.gs) and `project` (legacy Code.gs) for seamless compatibility
+  const params: Record<string, string> = {
     action: 'get',
     id: projectId,
     project: projectId,
-  });
+  };
+  if (supportsBrowserGzip()) {
+    params.accept_gz = '1';
+  }
+  const res = await gasGet<{
+    ok: boolean;
+    mode?: string;
+    encoding?: string;
+    gas_version?: string;
+    updatedAt?: string;
+    updated_at?: string;
+    project_gz_b64?: string;
+    project?: unknown;
+    data?: unknown;
+  }>(config, params, 60000);
 
-  const payload = res.project !== undefined && res.project !== null ? res.project : res.data;
+  let payload: unknown =
+    res.project !== undefined && res.project !== null ? res.project : res.data;
+
+  if (
+    typeof res.project_gz_b64 === 'string' &&
+    res.project_gz_b64 &&
+    (res.encoding === 'gzip_base64' || payload === undefined || payload === null)
+  ) {
+    const jsonText = await gunzipBase64ToString(res.project_gz_b64);
+    payload = JSON.parse(jsonText);
+  }
+
   if (payload === undefined || payload === null) {
     throw new Error(
       `雲端找不到案場「${projectId}」的資料（回傳最外層 keys: [${Object.keys(res).join(', ')}]）`
@@ -529,6 +628,7 @@ export async function saveProjectToCloud(
   }
 ): Promise<{
   ok: boolean;
+  gas_version?: string;
   message?: string;
   id?: string;
   project_name?: string;
@@ -537,9 +637,7 @@ export async function saveProjectToCloud(
   summary?: Record<string, unknown>;
 }> {
   const isForce = options?.force_overwrite === true;
-  return gasPost(config, {
-    action: 'save_project',
-    payload,
+  const metaOpts: Record<string, unknown> = {
     ...(isForce
       ? { force_overwrite: true, forceOverwrite: true }
       : options?.expected_updated_at
@@ -547,7 +645,54 @@ export async function saveProjectToCloud(
         : {}),
     ...(options?.client_save_id ? { client_save_id: options.client_save_id } : {}),
     ...(options?.device_id ? { device_id: options.device_id } : {}),
-  });
+  };
+
+  const payloadJson = JSON.stringify(payload);
+  const detectedVer = getDetectedGasVersion(config.url);
+  const shouldTryGzip =
+    supportsBrowserGzip() &&
+    (isGasV4OrNewer(config.url) || (detectedVer === null && payloadJson.length >= 200_000));
+
+  if (shouldTryGzip) {
+    const gzB64 = await gzipStringToBase64(payloadJson);
+    try {
+      return await gasPost(
+        config,
+        {
+          action: 'save_project',
+          payload_gz_b64: gzB64,
+          ...metaOpts,
+        },
+        90000
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      // Seamless fallback if deployed GAS is still legacy v3.0 and ignores payload_gz_b64
+      if (msg.includes('缺少案場名稱')) {
+        gasVersionCache.set(config.url.trim(), '3.0');
+        return gasPost(
+          config,
+          {
+            action: 'save_project',
+            payload,
+            ...metaOpts,
+          },
+          90000
+        );
+      }
+      throw err;
+    }
+  }
+
+  return gasPost(
+    config,
+    {
+      action: 'save_project',
+      payload,
+      ...metaOpts,
+    },
+    90000
+  );
 }
 
 export async function updateItemStatusInCloud(

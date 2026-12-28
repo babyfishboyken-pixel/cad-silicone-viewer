@@ -41,6 +41,8 @@ import {
   fetchCloudTemplates,
   fetchProjectList,
   fetchProjectState,
+  getDetectedGasVersion,
+  isGasV4OrNewer,
   loadCachedCustomBlocks,
   loadCachedQuoteTemplates,
   loadCachedTemplates,
@@ -148,6 +150,7 @@ import {
   getDeviceIdentity,
   isCloudTimestampNewer,
   isLikelyOwnUncertainSave,
+  parseTimestampMs,
   recordUncertainSelfSave,
 } from './utils/syncUtils';
 import {
@@ -2331,8 +2334,79 @@ export function App() {
                 });
             }
           } else {
-            const msg = err instanceof Error ? err.message : '儲存至雲端失敗';
-            if ((err as { isUncertainTransport?: boolean })?.isUncertainTransport) {
+            let msg = err instanceof Error ? err.message : '儲存至雲端失敗';
+            const isUncertain = Boolean(
+              (err as { isUncertainTransport?: boolean })?.isUncertainTransport
+            );
+            if (isUncertain) {
+              // Verify if GAS actually finished writing before reporting timeout failure
+              try {
+                const { projects: verifyList } = await fetchProjectList(gasConfig, {
+                  timeoutMs: 12000,
+                });
+                const verifyMeta = verifyList.find(
+                  (p) => p.project_name === targetState.project_name
+                );
+                const verifyMs = parseTimestampMs(verifyMeta?.updated_at);
+                const committedBySelf =
+                  Boolean(verifyMeta?.updated_at) &&
+                  verifyMs !== null &&
+                  verifyMs >= startedAtMs - 15_000 &&
+                  (!verifyMeta?.source || verifyMeta.source === device.label);
+
+                if (committedBySelf && verifyMeta?.updated_at) {
+                  const committedTs = verifyMeta.updated_at;
+                  clearUncertainSelfSave(targetState.project_name);
+                  setBaseUpdatedAt(committedTs);
+                  if (workspaceRef.current.project_name === targetState.project_name) {
+                    workspaceRef.current = {
+                      ...workspaceRef.current,
+                      updated_at: committedTs,
+                    };
+                  }
+                  setLastCloudSyncDisplay(
+                    new Date().toLocaleTimeString('zh-TW', { hour12: false })
+                  );
+                  const hadConflictModal =
+                    conflictActiveRef.current ||
+                    currentHistoryStateRef.current.modal === 'save_conflict';
+                  conflictActiveRef.current = false;
+                  setAutoSavePausedByConflict(false);
+                  setConflictModalError(null);
+                  setCloudNewerNotice(null);
+                  if (hadConflictModal) {
+                    setForcingOverwrite(false);
+                    forcingOverwriteRef.current = false;
+                    closeModalWithHistory('save_conflict');
+                  } else {
+                    setSaveConflict(null);
+                  }
+                  if (!pendingDirtyRef.current) {
+                    setHasUnsavedChanges(false);
+                    setSyncStatus('synced');
+                    setAutoSaveState('synced');
+                  }
+                  const syncedWorkspace: WorkspaceState = {
+                    ...targetState,
+                    updated_at: committedTs,
+                  };
+                  await putCachedProject(targetState.project_name, syncedWorkspace, committedTs);
+                  saveLastActiveProjectId(targetState.project_name);
+                  const syncedWfCnt = countCompletedWorkflowSteps(syncedWorkspace.workflowProgress);
+                  saveProjectWorkflowCount(targetState.project_name, syncedWfCnt);
+                  setWorkflowProgressMeta((prev) => ({
+                    ...prev,
+                    [targetState.project_name]: syncedWfCnt,
+                  }));
+                  setProjects(verifyList);
+                  saveCachedProjectListMeta(verifyList);
+                  showToast('success', '✅ 雲端其實已完成存檔（已自動校對確認）');
+                  return true;
+                }
+              } catch {
+                // probe failed; fall through to record uncertain save & display error
+              }
+
               recordUncertainSelfSave({
                 projectName: targetState.project_name,
                 deviceId: device.deviceId,
@@ -2341,6 +2415,15 @@ export function App() {
                 baseUpdatedAt: lastSyncedUpdatedAtRef.current,
                 startedAtMs,
               });
+
+              if (
+                !isGasV4OrNewer(gasConfig.url) &&
+                (getAllWorkspaceFloors(targetState).length >= 10 ||
+                  getDetectedGasVersion(gasConfig.url) === '3.0')
+              ) {
+                msg =
+                  '雲端存檔逾時：您目前部署的 Google Apps Script 為舊版（v3.0），寫入大型多樓層案場時會超過試算表執行時間上限。請將最新版 Code.gs（v4.0，含 Gzip 壓縮＋Drive 快照＋批次寫入）重新部署至 GAS 即可秒速完成存檔。';
+              }
             }
             if (forceOverwrite) {
               setConflictModalError(`強制覆蓋失敗：${msg}`);
@@ -2467,11 +2550,12 @@ export function App() {
       return;
     }
     setAutoSaveState('pending');
+    const debounceMs = getAllWorkspaceFloors(workspaceRef.current).length >= 15 ? 5000 : 3000;
     autoSaveTimerRef.current = window.setTimeout(() => {
       autoSaveTimerRef.current = null;
       if (conflictActiveRef.current) return;
       void handleSaveToCloud(workspaceRef.current, false, true);
-    }, 3000);
+    }, debounceMs);
 
     return () => {
       clearAutoSaveTimer();

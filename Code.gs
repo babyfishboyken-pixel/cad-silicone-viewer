@@ -1,23 +1,27 @@
 /**
- * 工程矽利康全功能雲端中繼 API (v3.0 — 輕量案場清單 + 單筆按需極速載入 + ISO 版本戳記 + 防覆蓋保護 + 報價單範本庫)
+ * 工程矽利康全功能雲端中繼 API (v4.0 — Gzip 壓縮傳輸 + Google Drive 大案場快照 + O(1) 批次寫入 + 防覆蓋保護 + 報價單範本庫)
  *
  * 支援 GET 端點（皆須帶 secret）：
  *   - ?action=ping
  *   - ?action=list                    -> 輕量案場目錄（僅讀 1_案場總覽摘要，< 5 KB，絕不讀 2D 線段）
- *   - ?action=get&id=<projectId>      -> 單一案場按需載入（精準定位單列分塊，亦相容舊參數 &project=）
+ *   - ?action=get&id=<projectId>      -> 單一案場按需載入（支援 &accept_gz=1 直接回傳 Drive Gzip 快照，亦相容舊參數 &project=）
  *   - ?action=get_templates
  *   - ?action=get_quote_templates
  *   - （未帶 action 預設同 list，向下相容舊版客戶端）
  *
  * 支援 POST 端點（Content-Type: text/plain;charset=utf-8，Body JSON 含 secret 與 action）：
- *   - save_project / sync_project / save  -> 儲存整案（伺服器統一產生 ISO updatedAt 並防覆蓋檢查）
+ *   - save_project / sync_project / save  -> 儲存整案（支援 payload_gz_b64；>250KB 自動存 Drive Gzip 快照；伺服器統一產生 ISO updatedAt）
  *   - update_item_status                  -> 單筆更新備註／狀態
  *   - save_templates                      -> 儲存範本與自訂積木
  *   - save_quote_templates                -> 儲存建商報價單範本庫
- *   - delete_project                      -> 刪除指定案場
+ *   - delete_project                      -> 刪除指定案場（清理 project_snapshots 快照，保留 project_assets 原始圖資）
  */
 const API_SECRET = 'YOUR_API_SECRET'; // 👈 部署前請在 Google Apps Script 編輯器改成你的專屬密碼（切勿寫死在公開原始碼）
+const GAS_VERSION = '4.0';
+const GAS_CAPABILITIES = ['gzip_payload', 'drive_snapshot', 'batch_sheets'];
 const PROJECT_ASSETS_PATH = ['數量計算APP資料', 'project_assets'];
+const PROJECT_SNAPSHOTS_PATH = ['數量計算APP資料', 'project_snapshots'];
+const DRIVE_SNAPSHOT_THRESHOLD_CHARS = 250000;
 
 const SHEETS = {
   OVERVIEW: '1_案場總覽',
@@ -130,14 +134,26 @@ function doGet(e) {
     const action = p.action || 'list';
 
     if (action === 'ping') {
-      return jsonOut({ ok: true, message: '連線成功', time: nowIso() });
+      return jsonOut({
+        ok: true,
+        message: '連線成功',
+        time: nowIso(),
+        gas_version: GAS_VERSION,
+        capabilities: GAS_CAPABILITIES
+      });
     }
 
     // 1. 輕量案場清單：只讀 1_案場總覽 9 欄摘要（絕不讀 SYS_DATA 分塊 JSON，體積 < 5 KB）
     if (action === 'list') {
       const lastRow = sheets.overview.getLastRow();
       if (lastRow <= 1) {
-        return jsonOut({ ok: true, mode: 'list', projects: [] });
+        return jsonOut({
+          ok: true,
+          mode: 'list',
+          gas_version: GAS_VERSION,
+          capabilities: GAS_CAPABILITIES,
+          projects: []
+        });
       }
       const rows = sheets.overview.getRange(2, 1, lastRow - 1, 9).getValues();
 
@@ -178,17 +194,42 @@ function doGet(e) {
           };
         });
 
-      return jsonOut({ ok: true, mode: 'list', projects: projects });
+      return jsonOut({
+        ok: true,
+        mode: 'list',
+        gas_version: GAS_VERSION,
+        capabilities: GAS_CAPABILITIES,
+        projects: projects
+      });
     }
 
-    // 2. 單一案場按需下載：支援 ?action=get&id=<projectId> 與舊參數 ?action=get&project=<projectName>
+    // 2. 單一案場按需下載：支援 ?action=get&id=<projectId>&accept_gz=1 與舊參數 ?action=get&project=<projectName>
     if (action === 'get') {
       const projectId = String(p.id || p.project || '').trim();
       if (!projectId) {
         return jsonOut({ ok: false, error: '缺少 id（或 project）參數' });
       }
-      const rec = loadChunkedRecordWithMeta(sheets.sys, projectId);
-      if (!rec || !rec.payload) {
+      const wantGz = String(p.accept_gz || '') === '1';
+      const rec = loadProjectSnapshotWithMeta(sheets.sys, projectId, wantGz);
+      if (!rec) {
+        return jsonOut({ ok: false, error: '找不到該案場資料：' + projectId });
+      }
+
+      if (rec.isRawGzip) {
+        const gzUpdatedAt = normalizeTimestamp(rec.updatedAt);
+        return jsonOut({
+          ok: true,
+          mode: 'get',
+          encoding: 'gzip_base64',
+          gas_version: GAS_VERSION,
+          capabilities: GAS_CAPABILITIES,
+          updatedAt: gzUpdatedAt,
+          updated_at: gzUpdatedAt,
+          project_gz_b64: rec.gzipBase64
+        });
+      }
+
+      if (!rec.payload) {
         return jsonOut({ ok: false, error: '找不到該案場資料：' + projectId });
       }
 
@@ -209,6 +250,8 @@ function doGet(e) {
       return jsonOut({
         ok: true,
         mode: 'get',
+        gas_version: GAS_VERSION,
+        capabilities: GAS_CAPABILITIES,
         updatedAt: effectiveUpdatedAt,
         updated_at: effectiveUpdatedAt,
         project: payload,
@@ -306,9 +349,14 @@ function doPost(e) {
     const sheets = ensureAllSheets(ss);
     const action = body.action;
 
-    // 動作 1：儲存整案（相容 save / save_project / sync_project，並統一由伺服器產生 ISO updatedAt）
+    // 動作 1：儲存整案（支援 payload_gz_b64；>250KB 自動存 Google Drive Gzip 快照；統一由伺服器產生 ISO updatedAt）
     if (action === 'sync_project' || action === 'save_project' || action === 'save') {
-      const payload = body.payload || body.project;
+      let payload = body.payload || body.project;
+      if (!payload && typeof body.payload_gz_b64 === 'string' && body.payload_gz_b64) {
+        const gzBytes = Utilities.base64Decode(body.payload_gz_b64);
+        const gzBlob = Utilities.newBlob(gzBytes, 'application/x-gzip', 'payload.json.gz');
+        payload = JSON.parse(Utilities.ungzip(gzBlob).getDataAsString('UTF-8'));
+      }
       const projectName = payload ? String(payload.project_name || payload.name || payload.id || '').trim() : '';
       if (!payload || !projectName) {
         return jsonOut({ ok: false, error: '缺少案場名稱 (project_name)' });
@@ -329,17 +377,33 @@ function doPost(e) {
             ? Math.abs(existingMs - expectedMs) > 1000
             : (existingMeta.updatedAt !== expectedTs);
           if (isDiff) {
-            const existingPayload = loadChunkedRecord(sheets.sys, projectName);
-            const isIdempotentRetry = clientSaveId && existingPayload && String(existingPayload.last_client_save_id || '') === clientSaveId;
+            const ptr = readFirstChunkPointer(sheets.sys, existingMeta.rowIndex);
+            let existingLastSaveId = '';
+            let existingSource = '其他裝置';
+            let existingConfirmedTotal = 0;
+            if (ptr && ptr.__storage === 'drive_gzip') {
+              existingLastSaveId = String(ptr.last_client_save_id || '');
+              existingSource = String(ptr.source || '其他裝置');
+              existingConfirmedTotal = Number(ptr.confirmed_total) || 0;
+            } else {
+              const existingRec = loadProjectSnapshotWithMeta(sheets.sys, projectName, false);
+              const existingPayload = existingRec ? existingRec.payload : null;
+              existingLastSaveId = String((existingPayload && existingPayload.last_client_save_id) || '');
+              existingSource = String((existingPayload && existingPayload.source) || '其他裝置');
+              existingConfirmedTotal = Number((existingPayload && existingPayload.summary && existingPayload.summary.confirmed_total) || 0);
+            }
+            const isIdempotentRetry = clientSaveId && existingLastSaveId === clientSaveId;
             if (!isIdempotentRetry) {
               return jsonOut({
                 ok: false,
                 code: 'CONFLICT',
+                gas_version: GAS_VERSION,
+                capabilities: GAS_CAPABILITIES,
                 message: '雲端已有較新版本，請確認是否載入最新版或強制覆蓋',
                 cloud_updated_at: existingMeta.updatedAt,
                 cloudUpdatedAt: existingMeta.updatedAt,
-                cloud_source: String((existingPayload && existingPayload.source) || '其他裝置'),
-                cloud_confirmed_total: Number((existingPayload && existingPayload.summary && existingPayload.summary.confirmed_total) || 0)
+                cloud_source: existingSource,
+                cloud_confirmed_total: existingConfirmedTotal
               });
             }
           }
@@ -355,13 +419,15 @@ function doPost(e) {
       payload.source = payload.source || (action === 'sync_project' ? '電腦本機推播' : '手機/雲端工作台編輯');
       recalcPayloadSummary(payload);
 
-      saveChunkedRecord(sheets.sys, projectName, payload, ts);
+      saveProjectSnapshot(sheets.sys, projectName, payload, ts);
       upsertOverviewRow(sheets.overview, payload);
       replaceBillingRows(sheets.billing, payload);
       replaceMatrixRows(sheets.matrix, payload);
 
       return jsonOut({
         ok: true,
+        gas_version: GAS_VERSION,
+        capabilities: GAS_CAPABILITIES,
         message: '已儲存至 Google 試算表',
         id: projectName,
         project_name: projectName,
@@ -381,7 +447,8 @@ function doPost(e) {
         return jsonOut({ ok: false, error: '參數不完整或狀態值無效' });
       }
 
-      const payload = loadChunkedRecord(sheets.sys, projectName);
+      const existingRec = loadProjectSnapshotWithMeta(sheets.sys, projectName, false);
+      const payload = existingRec ? existingRec.payload : null;
       if (!payload) return jsonOut({ ok: false, error: '找不到案場：' + projectName });
 
       const items = payload.billing_items || [];
@@ -398,12 +465,13 @@ function doPost(e) {
       payload.source = '手機現場更新';
       recalcPayloadSummary(payload);
 
-      saveChunkedRecord(sheets.sys, projectName, payload, ts);
+      saveProjectSnapshot(sheets.sys, projectName, payload, ts);
       upsertOverviewRow(sheets.overview, payload);
       replaceBillingRows(sheets.billing, payload);
 
       return jsonOut({
         ok: true,
+        gas_version: GAS_VERSION,
         updatedAt: ts,
         updated_at: ts,
         updated_item: target,
@@ -435,15 +503,22 @@ function doPost(e) {
       });
     }
 
-    // 動作 5：刪除案場
+    // 動作 5：刪除案場（清理 project_snapshots 快照，保留 project_assets 原始圖資）
     if (action === 'delete_project') {
       const name = String(body.project_name || body.id || '').trim();
       if (!name) return jsonOut({ ok: false, error: '缺少 project_name' });
+      const sysMeta = findSysRowMeta(sheets.sys, name);
+      if (sysMeta) {
+        const ptr = readFirstChunkPointer(sheets.sys, sysMeta.rowIndex);
+        if (ptr && ptr.__storage === 'drive_gzip' && ptr.driveFileId) {
+          trashDriveFileById(ptr.driveFileId);
+        }
+      }
       deleteRowsByKey(sheets.sys, name);
       deleteRowsByKey(sheets.overview, name);
-      deleteRowsByKey(sheets.billing, name);
-      deleteRowsByKey(sheets.matrix, name);
-      return jsonOut({ ok: true, message: '已刪除案場：' + name });
+      replaceRowsByKeyBatch(sheets.billing, name, 12, []);
+      replaceRowsByKeyBatch(sheets.matrix, name, 14, []);
+      return jsonOut({ ok: true, gas_version: GAS_VERSION, message: '已刪除案場：' + name });
     }
 
     // 動作 6：上傳／更新樓層 PDF 底圖至 Google Drive (project_assets/<案場>/ + manifest.json)
@@ -681,6 +756,91 @@ function findSysRowMeta(sheet, keyName) {
   return null;
 }
 
+function readFirstChunkPointer(sheet, rowIndex) {
+  try {
+    const raw = String(sheet.getRange(rowIndex, 4).getValue() || '').trim();
+    if (!raw || raw.indexOf('{"__storage":') !== 0) return null;
+    const parsed = JSON.parse(raw);
+    return (parsed && parsed.__storage === 'drive_gzip') ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function getOrCreateSnapshotsFolder(createIfMissing) {
+  let current = DriveApp.getRootFolder();
+  for (let i = 0; i < PROJECT_SNAPSHOTS_PATH.length; i++) {
+    current = getOrCreateChildFolder(current, PROJECT_SNAPSHOTS_PATH[i], createIfMissing);
+    if (!current) return null;
+  }
+  return current;
+}
+
+function saveProjectSnapshot(sysSheet, projectName, payload, ts) {
+  const str = JSON.stringify(payload);
+  if (str.length > DRIVE_SNAPSHOT_THRESHOLD_CHARS) {
+    try {
+      const folder = getOrCreateSnapshotsFolder(true);
+      const snapFileName = sanitizeDriveName(projectName) + '_snapshot.json.gz';
+      const plainBlob = Utilities.newBlob(str, 'application/json', 'snapshot.json');
+      const gzBlob = Utilities.gzip(plainBlob).setName(snapFileName);
+      const gzBytesLen = gzBlob.getBytes().length;
+      const driveFileId = upsertDriveFile(folder, snapFileName, gzBlob);
+      const pointer = {
+        __storage: 'drive_gzip',
+        driveFileId: driveFileId,
+        fileName: snapFileName,
+        sizeBytes: gzBytesLen,
+        updatedAt: ts,
+        source: String(payload.source || ''),
+        last_client_save_id: String(payload.last_client_save_id || ''),
+        confirmed_total: Number((payload.summary && payload.summary.confirmed_total) || 0)
+      };
+      saveChunkedRecord(sysSheet, projectName, pointer, ts);
+      return;
+    } catch (driveErr) {
+      if (str.length > 2000000) {
+        throw new Error(
+          'Google Drive 寫入權限尚未授權，無法儲存大型多樓層案場快照（請於 GAS 編輯器執行授權後重新部署）：' +
+          String(driveErr)
+        );
+      }
+      // 小於 2MB 時若 Drive 權限尚未授權則暫時退回分塊寫入
+    }
+  }
+  saveChunkedRecord(sysSheet, projectName, payload, ts);
+}
+
+function loadProjectSnapshotWithMeta(sysSheet, keyName, wantRawGzip) {
+  const rec = loadChunkedRecordWithMeta(sysSheet, keyName);
+  if (!rec || !rec.payload) return null;
+  if (rec.payload.__storage === 'drive_gzip' && rec.payload.driveFileId) {
+    const file = DriveApp.getFileById(rec.payload.driveFileId);
+    const blob = file.getBlob();
+    const effTs = normalizeTimestamp(rec.updatedAt) || normalizeTimestamp(rec.payload.updatedAt);
+    if (wantRawGzip) {
+      return {
+        isRawGzip: true,
+        gzipBase64: Utilities.base64Encode(blob.getBytes()),
+        updatedAt: effTs,
+        pointer: rec.payload
+      };
+    }
+    const gzBlob = Utilities.newBlob(blob.getBytes(), 'application/x-gzip', 'snapshot.json.gz');
+    const jsonText = Utilities.ungzip(gzBlob).getDataAsString('UTF-8');
+    return {
+      isRawGzip: false,
+      payload: JSON.parse(jsonText),
+      updatedAt: effTs
+    };
+  }
+  return {
+    isRawGzip: false,
+    payload: rec.payload,
+    updatedAt: rec.updatedAt
+  };
+}
+
 function saveChunkedRecord(sheet, keyName, obj, ts) {
   const str = JSON.stringify(obj);
   const chunks = [];
@@ -692,22 +852,34 @@ function saveChunkedRecord(sheet, keyName, obj, ts) {
   if (sheet.getMaxColumns() < neededCols) {
     sheet.insertColumnsAfter(sheet.getMaxColumns(), neededCols - sheet.getMaxColumns());
   }
+
+  // O(1) 單次批次讀寫表頭（避免原本數百次 getRange/setValue RPC 逾時）
+  const headerRange = sheet.getRange(1, 1, 1, neededCols);
+  const headers = headerRange.getValues()[0];
+  let headerChanged = false;
   for (let c = 0; c < chunks.length; c++) {
-    const colIdx = 4 + c;
-    if (!sheet.getRange(1, colIdx).getValue()) {
-      sheet.getRange(1, colIdx).setValue('Chunk_' + c);
+    const idx = 3 + c;
+    if (!headers[idx]) {
+      headers[idx] = 'Chunk_' + c;
+      headerChanged = true;
     }
+  }
+  if (headerChanged) {
+    headerRange.setValues([headers]);
   }
 
   const existingMeta = findSysRowMeta(sheet, keyName);
   const targetRow = existingMeta ? existingMeta.rowIndex : sheet.getLastRow() + 1;
 
-  const totalCols = Math.max(sheet.getLastColumn(), neededCols);
   // 加前綴單引號防止 Google Sheets 將 ISO 字串轉型成失去毫秒精度之 Date 物件
   const storedTs = "'" + String(ts || nowIso());
   const rowVals = [keyName, storedTs, chunks.length].concat(chunks);
-  while (rowVals.length < totalCols) rowVals.push('');
-  sheet.getRange(targetRow, 1, 1, totalCols).setValues([rowVals]);
+  sheet.getRange(targetRow, 1, 1, neededCols).setValues([rowVals]);
+  if (existingMeta && existingMeta.chunkCount > chunks.length) {
+    sheet
+      .getRange(targetRow, 4 + chunks.length, 1, existingMeta.chunkCount - chunks.length)
+      .clearContent();
+  }
 }
 
 /** 精準單列讀取指定案場分塊（O(1) 單列讀取，大幅降低 GAS 執行時間與記憶體用量） */
@@ -775,12 +947,35 @@ function upsertOverviewRow(sheet, payload) {
   sheet.getRange(targetRow, 1, 1, row.length).setValues([row]);
 }
 
-function replaceBillingRows(sheet, payload) {
-  deleteRowsByKey(sheet, payload.project_name);
-  const items = payload.billing_items || [];
-  if (items.length === 0) return;
+function replaceRowsByKeyBatch(sheet, keyName, colCount, newRows) {
+  const target = String(keyName).trim();
+  const lastRow = sheet.getLastRow();
+  const prevDataRows = lastRow > 1 ? lastRow - 1 : 0;
+  let kept = [];
+  if (prevDataRows > 0) {
+    const existing = sheet.getRange(2, 1, prevDataRows, colCount).getValues();
+    for (let i = 0; i < existing.length; i++) {
+      const k = String(existing[i][0] || '').trim();
+      if (k && k !== target) {
+        kept.push(existing[i]);
+      }
+    }
+  }
+  const finalRows = kept.concat(newRows || []);
+  if (finalRows.length > 0) {
+    const neededRows = 1 + finalRows.length;
+    if (sheet.getMaxRows() < neededRows) {
+      sheet.insertRowsAfter(sheet.getMaxRows(), neededRows - sheet.getMaxRows());
+    }
+    sheet.getRange(2, 1, finalRows.length, colCount).setValues(finalRows);
+  }
+  if (prevDataRows > finalRows.length) {
+    sheet.deleteRows(2 + finalRows.length, prevDataRows - finalRows.length);
+  }
+}
 
-  const startRow = sheet.getLastRow() + 1;
+function replaceBillingRows(sheet, payload) {
+  const items = payload.billing_items || [];
   const rows = items.map(function (it, idx) {
     return [
       payload.project_name,
@@ -797,16 +992,11 @@ function replaceBillingRows(sheet, payload) {
       "'" + String(it.updated_at || payload.updatedAt || payload.updated_at || nowIso())
     ];
   });
-
-  sheet.getRange(startRow, 1, rows.length, 12).setValues(rows);
+  replaceRowsByKeyBatch(sheet, payload.project_name, 12, rows);
 }
 
 function replaceMatrixRows(sheet, payload) {
-  deleteRowsByKey(sheet, payload.project_name);
   const rowsData = payload.matrix_rows || [];
-  if (rowsData.length === 0) return;
-
-  const startRow = sheet.getLastRow() + 1;
   const rows = rowsData.map(function (r) {
     return [
       payload.project_name,
@@ -825,7 +1015,7 @@ function replaceMatrixRows(sheet, payload) {
       Number(r.total_measure) || 0
     ];
   });
-  sheet.getRange(startRow, 1, rows.length, 14).setValues(rows);
+  replaceRowsByKeyBatch(sheet, payload.project_name, 14, rows);
 }
 
 // ==================== Google Drive project_assets 與 manifest.json 輔助函式 ====================

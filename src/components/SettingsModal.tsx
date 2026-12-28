@@ -77,7 +77,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         secret: secret.trim(),
         engineUrl: engineUrl.trim(),
       });
-      setPingSuccess(`連線正常：${res.message || 'OK'}${res.time ? ` (${res.time})` : ''}`);
+      const ver = res.gas_version ? String(res.gas_version).trim() : '';
+      const isV4 = /^([4-9]|\d{2,})\./.test(ver);
+      const verNote = isV4
+        ? `（GAS v${ver} · 已啟用 Gzip＋Drive 大案場極速存檔）`
+        : '（舊版 GAS，建議更新部署 Code.gs v4.0 以支援多樓層極速存檔）';
+      setPingSuccess(`連線正常：${res.message || 'OK'}${verNote}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ping 測試失敗');
     } finally {
