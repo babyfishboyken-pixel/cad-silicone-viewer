@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   CloudOff,
-  FolderOpen,
   LayoutGrid,
   RefreshCw,
   Save,
@@ -999,6 +998,7 @@ export function App() {
         setActiveTab('floor_setup');
       } else {
         mutateWorkspace(() => finalWs);
+        setAppView('workspace');
         setActiveTab('floors');
       }
 
@@ -2907,6 +2907,9 @@ export function App() {
           syncStatus={syncStatus}
           refreshingList={refreshingList}
           openingProjectId={openingProjectId}
+          engineInfo={engineInfo}
+          isEngineOnline={isEngineOnline}
+          onOpenProjectAssets={() => setProjectAssetsOpen(true)}
           onOpenProject={(cardId) => void handleOpenProjectFromLobby(cardId)}
           onReorderProjects={handleReorderProjects}
           onRenameProject={handleRenameProject}
@@ -2970,47 +2973,6 @@ export function App() {
 
           {/* Right: Compact Action Buttons */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Unified Project Assets + Engine Online/Offline Indicator */}
-            {(() => {
-              const bv = engineInfo.backendVersion
-                ? engineInfo.backendVersion.startsWith('v')
-                  ? engineInfo.backendVersion
-                  : `v${engineInfo.backendVersion}`
-                : '';
-              const onlineTitle =
-                bv || engineInfo.startedAt || engineInfo.geminiModel
-                  ? `後端版本：${bv || '未知'}｜啟動時間：${engineInfo.startedAt || '未知'}｜AI 模型：${engineInfo.geminiModel || '未知'}（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}）— 點擊管理專案圖資`
-                  : `🟢 電腦在線（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}）— 點擊管理專案圖資`;
-              return (
-                <button
-                  type="button"
-                  onClick={() => setProjectAssetsOpen(true)}
-                  aria-label="專案圖資"
-                  title={
-                    isEngineOnline
-                      ? onlineTitle
-                      : '🟠 電腦離線・暫停上傳與本機解析（仍可檢視說明）'
-                  }
-                  className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap ${
-                    isEngineOnline
-                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/45 text-emerald-200'
-                      : 'bg-slate-900/80 hover:bg-slate-800 border-amber-500/45 text-slate-300'
-                  }`}
-                >
-                  <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${
-                      engineInfo.state === 'checking'
-                        ? 'bg-sky-400 animate-ping'
-                        : isEngineOnline
-                          ? 'bg-emerald-400'
-                          : 'bg-amber-400'
-                    }`}
-                  />
-                  <FolderOpen className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">專案圖資</span>
-                </button>
-              );
-            })()}
             <button
               type="button"
               onClick={handleGlobalUndo}
@@ -3489,6 +3451,8 @@ export function App() {
           </div>
         </div>
       )}
+        </>
+      )}
 
       {/* Direct DWG Import Modal (Local or Remote HTTPS Channel) */}
       <DwgImportModal
@@ -3557,6 +3521,7 @@ export function App() {
         onOpenProjectAssets={() => setProjectAssetsOpen(true)}
         onJumpCategoryAudit={() => {
           setAuditCenterOpen(false);
+          setAppView('workspace');
           setActiveTab('map');
           setCategoryAuditNonce((n) => n + 1);
         }}
@@ -3705,8 +3670,6 @@ export function App() {
         onApplyTemplate={handleApplyQuoteTemplate}
         onRefreshFromCloud={() => syncTemplatesFromCloud(gasConfig, false)}
       />
-        </>
-      )}
 
       {/* Cloud Save Conflict Protection Modal */}
       {saveConflict && (

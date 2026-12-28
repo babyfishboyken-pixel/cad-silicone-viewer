@@ -28,6 +28,7 @@ import {
   Cloud,
   CloudOff,
   FlaskConical,
+  FolderOpen,
   GripVertical,
   LayoutGrid,
   Pencil,
@@ -35,6 +36,7 @@ import {
   Settings,
   X,
 } from 'lucide-react';
+import type { EngineConnectionInfo } from '../services/localEngineApi';
 
 export interface LobbyProjectCard {
   id: string;
@@ -59,6 +61,9 @@ interface ProjectLobbyProps {
   syncStatus: 'idle' | 'syncing_list' | 'fetching_project' | 'synced' | 'offline';
   refreshingList: boolean;
   openingProjectId: string | null;
+  engineInfo: EngineConnectionInfo;
+  isEngineOnline: boolean;
+  onOpenProjectAssets: () => void;
   onOpenProject: (cardId: string) => void;
   onReorderProjects: (orderedIds: string[]) => void;
   onRenameProject: (oldId: string, newName: string) => Promise<boolean>;
@@ -455,6 +460,9 @@ export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
   syncStatus,
   refreshingList,
   openingProjectId,
+  engineInfo,
+  isEngineOnline,
+  onOpenProjectAssets,
   onOpenProject,
   onReorderProjects,
   onRenameProject,
@@ -587,6 +595,46 @@ export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {(() => {
+              const bv = engineInfo.backendVersion
+                ? engineInfo.backendVersion.startsWith('v')
+                  ? engineInfo.backendVersion
+                  : `v${engineInfo.backendVersion}`
+                : '';
+              const onlineTitle =
+                bv || engineInfo.startedAt || engineInfo.geminiModel
+                  ? `後端版本：${bv || '未知'}｜啟動時間：${engineInfo.startedAt || '未知'}｜AI 模型：${engineInfo.geminiModel || '未知'}（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}）— 點擊管理專案圖資`
+                  : `🟢 電腦在線（${engineInfo.channel === 'remote' ? '遠端 HTTPS' : '本機'}）— 點擊管理專案圖資`;
+              return (
+                <button
+                  type="button"
+                  onClick={onOpenProjectAssets}
+                  aria-label="專案圖資"
+                  title={
+                    isEngineOnline
+                      ? onlineTitle
+                      : '🟠 電腦離線・暫停上傳與本機解析（仍可檢視說明）'
+                  }
+                  className={`px-2.5 sm:px-3.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                    isEngineOnline
+                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/45 text-emerald-200'
+                      : 'bg-slate-900/90 hover:bg-slate-800 border-amber-500/45 text-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      engineInfo.state === 'checking'
+                        ? 'bg-sky-400 animate-ping'
+                        : isEngineOnline
+                          ? 'bg-emerald-400'
+                          : 'bg-amber-400'
+                    }`}
+                  />
+                  <FolderOpen className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">專案圖資</span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               onClick={onRefreshList}
