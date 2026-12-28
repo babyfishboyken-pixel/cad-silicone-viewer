@@ -38,6 +38,12 @@ import {
 } from './categories';
 import { isPublicUnit } from './geometry';
 import { findScheduleEntry, normalizeCode } from './codeUtils';
+import {
+  getAllWorkspaceFloors,
+  getStandardFloors,
+  makeEmptyDisabledStandardFloor,
+  normalizeWorkflowProgress,
+} from './floorHelpers';
 import { applyDefaultAllocationsToWorkspace } from './quoteAllocations';
 
 // =========================================================================
@@ -1195,10 +1201,17 @@ export function adaptCloudPayloadToWorkspace(
     : [];
   const customCategoriesSet = new Set<string>(explicitCustomCategories);
 
-  // 1. Parse floors (supports Desktop `ws.floors[]` AND Viewer `ws.standard_floor` + `ws.non_standard_floors[]`)
-  let standardFloor: FloorPlanData | null = null;
+  // 1. Parse floors (supports multi-standard-floor saves, legacy single-standard saves, and Desktop `ws.floors[]`)
+  let standardFloors: FloorPlanData[] = [];
   let nonStandardFloors: FloorPlanData[] = [];
   const rawStdFloorId = String(ws.standard_floor_id ?? '');
+  const isMultiStdPayload =
+    ws.multi_standard_floors === true || Array.isArray(ws.standard_floor_ids);
+  const explicitStdIdSet = new Set<string>(
+    Array.isArray(ws.standard_floor_ids)
+      ? ws.standard_floor_ids.map((x) => String(x || '').trim()).filter(Boolean)
+      : []
+  );
 
   if (Array.isArray(ws.floors) && ws.floors.length > 0) {
     const parsedFloors = ws.floors
@@ -1209,18 +1222,6 @@ export function adaptCloudPayloadToWorkspace(
       .filter((f): f is FloorPlanData => f !== null);
 
     if (parsedFloors.length > 0) {
-      let stdIdx = -1;
-      if (rawStdFloorId) {
-        stdIdx = parsedFloors.findIndex((f) => f.id === rawStdFloorId);
-      }
-      if (stdIdx < 0) {
-        stdIdx = parsedFloors.findIndex((f) => f.is_standard);
-      }
-      if (stdIdx < 0) {
-        stdIdx = parsedFloors.findIndex((f) => f.enabled);
-      }
-      if (stdIdx < 0) stdIdx = 0;
-
       const seenNames = new Set<string>();
       const dedupedFloors = parsedFloors.map((fl, idx) => {
         const clean = fl.name.trim();
@@ -1248,28 +1249,79 @@ export function adaptCloudPayloadToWorkspace(
         return { ...fl, name: candidate };
       });
 
-      standardFloor = {
-        ...dedupedFloors[stdIdx],
-        is_standard: true,
-        multiplier: Math.max(
-          1,
-          num(ws.standard_floors_count ?? dedupedFloors[stdIdx].multiplier, 1)
-        ),
-      };
-      nonStandardFloors = dedupedFloors
-        .filter((_, idx) => idx !== stdIdx)
-        .map((f) => ({ ...f, is_standard: false }));
+      if (isMultiStdPayload) {
+        for (const fl of dedupedFloors) {
+          const isStd =
+            explicitStdIdSet.size > 0 ? explicitStdIdSet.has(fl.id) : fl.is_standard;
+          if (isStd) {
+            standardFloors.push({
+              ...fl,
+              is_standard: true,
+              multiplier: Math.max(1, fl.multiplier || 1),
+            });
+          } else {
+            nonStandardFloors.push({
+              ...fl,
+              is_standard: false,
+            });
+          }
+        }
+      } else {
+        let stdIdx = -1;
+        if (rawStdFloorId) {
+          stdIdx = dedupedFloors.findIndex((f) => f.id === rawStdFloorId);
+        }
+        if (stdIdx < 0) {
+          stdIdx = dedupedFloors.findIndex((f) => f.is_standard);
+        }
+        if (stdIdx < 0) {
+          stdIdx = dedupedFloors.findIndex((f) => f.enabled);
+        }
+        if (stdIdx < 0) stdIdx = 0;
+
+        standardFloors = [
+          {
+            ...dedupedFloors[stdIdx],
+            is_standard: true,
+            multiplier: Math.max(
+              1,
+              num(ws.standard_floors_count ?? dedupedFloors[stdIdx].multiplier, 1)
+            ),
+          },
+        ];
+        nonStandardFloors = dedupedFloors
+          .filter((_, idx) => idx !== stdIdx)
+          .map((f) => ({ ...f, is_standard: false }));
+      }
     }
-  } else if (asObj(ws.standard_floor)) {
-    standardFloor = parseFloor(asObj(ws.standard_floor)!, 0, '', false, customCategoriesSet);
-    standardFloor.is_standard = true;
+  } else if (Array.isArray(ws.standard_floors)) {
+    standardFloors = ws.standard_floors
+      .map((f, idx) => {
+        const fo = asObj(f);
+        return fo ? parseFloor(fo, idx, '', false, customCategoriesSet) : null;
+      })
+      .filter((f): f is FloorPlanData => f !== null)
+      .map((f) => ({ ...f, is_standard: true }));
     const rawNonStd = Array.isArray(ws.non_standard_floors) ? ws.non_standard_floors : [];
     nonStandardFloors = rawNonStd
       .map((f, idx) => {
         const fo = asObj(f);
         return fo ? parseFloor(fo, idx + 1, '', false, customCategoriesSet) : null;
       })
-      .filter((f): f is FloorPlanData => f !== null);
+      .filter((f): f is FloorPlanData => f !== null)
+      .map((f) => ({ ...f, is_standard: false }));
+  } else if (asObj(ws.standard_floor)) {
+    const parsedStd = parseFloor(asObj(ws.standard_floor)!, 0, '', false, customCategoriesSet);
+    parsedStd.is_standard = true;
+    standardFloors = [parsedStd];
+    const rawNonStd = Array.isArray(ws.non_standard_floors) ? ws.non_standard_floors : [];
+    nonStandardFloors = rawNonStd
+      .map((f, idx) => {
+        const fo = asObj(f);
+        return fo ? parseFloor(fo, idx + 1, '', false, customCategoriesSet) : null;
+      })
+      .filter((f): f is FloorPlanData => f !== null)
+      .map((f) => ({ ...f, is_standard: false }));
   }
 
   // If payload has NO floors AND NO schedule_dict AND NO billing items -> genuinely malformed
@@ -1281,32 +1333,35 @@ export function adaptCloudPayloadToWorkspace(
     (Array.isArray(ws.billing_items) && ws.billing_items.length > 0) ||
     (Array.isArray(payload.billing_items) && payload.billing_items.length > 0);
 
-  if (!standardFloor && !hasSchedule && !hasBilling) {
+  if (standardFloors.length === 0 && nonStandardFloors.length === 0 && !hasSchedule && !hasBilling) {
     throw new Error(
       `雲端案場資料缺少樓層、門窗字典與報價內容。最外層 keys: [${topKeys.join(', ')}]；workspace_state keys: [${wsKeys.join(', ')}]`
     );
   }
 
   // Safe empty default standard floor if schedule/billing exists without 2D floor frames
-  if (!standardFloor) {
+  if (standardFloors.length === 0 && nonStandardFloors.length === 0) {
     const sb = asObj(payload.space_bases);
-    standardFloor = {
-      id: rawStdFloorId || 'fl_std',
-      name: '標準層',
-      is_standard: true,
-      enabled: true,
-      multiplier: Math.max(1, num(ws.standard_floors_count ?? sb?.standard_floors, 1)),
-      y_up: isDesktopV2,
-      bounds: { minX: 0, minY: 0, maxX: 1000, maxY: 620 },
-      walls: [],
-      spaces: [],
-      markers: [],
-      bathrooms: [],
-      zones: [],
-    };
+    standardFloors = [
+      {
+        id: rawStdFloorId || 'fl_std',
+        name: '標準層',
+        is_standard: true,
+        enabled: true,
+        multiplier: Math.max(1, num(ws.standard_floors_count ?? sb?.standard_floors, 1)),
+        y_up: isDesktopV2,
+        bounds: { minX: 0, minY: 0, maxX: 1000, maxY: 620 },
+        walls: [],
+        spaces: [],
+        markers: [],
+        bathrooms: [],
+        zones: [],
+      },
+    ];
   }
 
-  const allFloors = [standardFloor, ...nonStandardFloors];
+  const standardFloor = standardFloors[0] ?? makeEmptyDisabledStandardFloor();
+  const allFloors = [...standardFloors, ...nonStandardFloors];
 
   // 2. Parse schedule_dict (array or object, plus auto-synthesize from markers)
   const schedule_dict = parseScheduleDict(ws.schedule_dict, allFloors, customCategoriesSet);
@@ -1448,6 +1503,13 @@ export function adaptCloudPayloadToWorkspace(
       )
     : undefined;
 
+  const workflowProgress = normalizeWorkflowProgress(
+    ws.workflow_progress ??
+      ws.workflowProgress ??
+      payload.workflow_progress ??
+      payload.workflowProgress
+  );
+
   const synced = syncCustomCategoriesAndBilling({
     project_id: String(ws.project_id ?? payload.project_id ?? projectName),
     project_name: projectName,
@@ -1467,9 +1529,11 @@ export function adaptCloudPayloadToWorkspace(
     units_list,
     schedule_dict,
     standard_floor: standardFloor,
+    standard_floors: standardFloors,
     non_standard_floors: nonStandardFloors,
     space_base_overrides: (asObj(ws.space_base_overrides) as WorkspaceState['space_base_overrides']) ?? {},
     billing_items,
+    workflowProgress,
   });
 
   // Auto-populate default quoteAllocations for legacy / freshly imported CAD projects
@@ -1597,6 +1661,9 @@ export function buildGasSavePayload(
     };
   });
 
+  const stdFloors = getStandardFloors(state);
+  const enabledStdCount = stdFloors.filter((f) => f.enabled && f.multiplier > 0).length;
+
   const serializeFloor = (fl: FloorPlanData) => ({
     id: fl.id,
     name: fl.name,
@@ -1632,7 +1699,8 @@ export function buildGasSavePayload(
     is_duplicate_of_standard: Boolean(fl.is_duplicate_standard),
     included: fl.enabled,
     ...(fl.is_completed ? { is_completed: true } : {}),
-    floor_count: fl.is_standard ? space_bases.standard_floors : fl.multiplier,
+    floor_count:
+      fl.is_standard && enabledStdCount === 1 ? space_bases.standard_floors : fl.multiplier,
     y_up: Boolean(fl.y_up),
     ...(fl.bath_count_override != null ? { bath_count_override: fl.bath_count_override } : {}),
     ...(fl.bath_unit_overrides && Object.keys(fl.bath_unit_overrides).length > 0
@@ -1833,15 +1901,18 @@ export function buildGasSavePayload(
     custom_categories: collectCustomCategories(
       state.custom_categories || [],
       state.schedule_dict,
-      [state.standard_floor, ...state.non_standard_floors]
+      getAllWorkspaceFloors(state)
     ),
     ...(state.active_quote_template_id
       ? { active_quote_template_id: state.active_quote_template_id }
       : {}),
     viewer_billing_items: state.billing_items,
     schedule_dict: scheduleDictArray,
-    standard_floor_id: state.standard_floor.id,
+    multi_standard_floors: true,
+    standard_floor_ids: stdFloors.map((f) => f.id),
+    standard_floor_id: stdFloors[0]?.id || '',
     standard_floors_count: space_bases.standard_floors,
+    workflow_progress: normalizeWorkflowProgress(state.workflowProgress),
     units_list: state.units_list,
     deletedUnits: state.deletedUnits || [],
     ...(state.ai_audit_decisions && Object.keys(state.ai_audit_decisions).length > 0
@@ -1852,7 +1923,7 @@ export function buildGasSavePayload(
       : {}),
     space_base_overrides: state.space_base_overrides,
     floors: [
-      serializeFloor(state.standard_floor),
+      ...stdFloors.map(serializeFloor),
       ...state.non_standard_floors.map(serializeFloor),
     ],
     billing_config: {

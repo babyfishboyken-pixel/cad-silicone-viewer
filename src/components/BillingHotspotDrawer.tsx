@@ -53,6 +53,7 @@ interface BillingHotspotDrawerProps {
   billingItems: BillingItemConfig[];
   computed: ComputedProjectResult;
   standardFloor: FloorPlanData;
+  standardFloors?: FloorPlanData[];
   nonStandardFloors: FloorPlanData[];
   scheduleDict: Record<string, ScheduleEntry>;
   unitsList: string[];
@@ -91,6 +92,7 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
   billingItems,
   computed,
   standardFloor,
+  standardFloors,
   nonStandardFloors,
   scheduleDict,
   unitsList,
@@ -144,7 +146,10 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
   );
 
   const { floorAnalyses, totalMountedMarkers } = useMemo(() => {
-    const allFloors = [standardFloor, ...enabledNonStandardFloors];
+    const stdList =
+      standardFloors && standardFloors.length > 0 ? standardFloors : [standardFloor];
+    const enabledStdFloors = stdList.filter((fl) => fl.enabled && fl.multiplier > 0);
+    const allFloors = [...enabledStdFloors, ...enabledNonStandardFloors];
     const matchesItem = (a: QuoteAllocation) =>
       allocationMatchesBillingItem(a, billingItem);
 
@@ -152,7 +157,9 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
 
     const analyses: FloorAnalysis[] = allFloors.map((fl) => {
       const effectiveMult = fl.is_standard
-        ? Math.max(1, computed.space_bases.standard_floors || 1)
+        ? enabledStdFloors.length === 1
+          ? Math.max(1, computed.space_bases.standard_floors || 1)
+          : Math.max(1, fl.multiplier || 1)
         : Math.max(1, fl.multiplier || 1);
       const chipCounts = new Map<string, number>();
       const codeMarkerCountOnFloor: Record<string, number> = {};
@@ -218,6 +225,7 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
     };
   }, [
     standardFloor,
+    standardFloors,
     enabledNonStandardFloors,
     scheduleDict,
     billingItem,

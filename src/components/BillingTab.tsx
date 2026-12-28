@@ -88,6 +88,7 @@ interface BillingTabProps {
   onExportExcel?: () => void;
   exportingExcel?: boolean;
   standardFloor?: FloorPlanData;
+  standardFloors?: FloorPlanData[];
   nonStandardFloors?: FloorPlanData[];
   scheduleDict?: Record<string, ScheduleEntry>;
   allCategories?: DoorCategory[];
@@ -113,6 +114,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   onExportExcel,
   exportingExcel = false,
   standardFloor,
+  standardFloors,
   nonStandardFloors = [],
   scheduleDict = {},
   allCategories = [],
@@ -2031,6 +2033,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             billingItems={billingItems}
             computed={computed}
             standardFloor={standardFloor}
+            standardFloors={standardFloors}
             nonStandardFloors={nonStandardFloors}
             scheduleDict={scheduleDict}
             unitsList={unitsList}

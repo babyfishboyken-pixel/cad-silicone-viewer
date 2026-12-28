@@ -8,6 +8,7 @@ const MAX_CACHED_PROJECTS = 20;
 const STORAGE_LAST_ACTIVE_PROJECT_ID = 'cad_silicone_last_active_project_id';
 const STORAGE_PROJECT_LIST_META = 'cad_silicone_project_list_meta';
 const STORAGE_PROJECT_ORDER = 'cad_silicone_project_order_v1';
+const STORAGE_WORKFLOW_PROGRESS_META = 'cad_silicone_workflow_progress_v1';
 
 export interface CachedProjectRecord {
   projectId: string;
@@ -311,8 +312,65 @@ export function clearProjectMetaCache(): void {
     localStorage.removeItem(STORAGE_LAST_ACTIVE_PROJECT_ID);
     localStorage.removeItem(STORAGE_PROJECT_LIST_META);
     localStorage.removeItem(STORAGE_PROJECT_ORDER);
+    localStorage.removeItem(STORAGE_WORKFLOW_PROGRESS_META);
   } catch {
     // ignore
+  }
+}
+
+export function loadWorkflowProgressMetaMap(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(STORAGE_WORKFLOW_PROGRESS_META);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 6) {
+        out[k] = Math.round(v);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveWorkflowProgressMetaMap(map: Record<string, number>): void {
+  try {
+    localStorage.setItem(STORAGE_WORKFLOW_PROGRESS_META, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function saveProjectWorkflowCount(projectName: string, completedCount: number): void {
+  const key = String(projectName || '').trim();
+  if (!key) return;
+  const map = loadWorkflowProgressMetaMap();
+  map[key] = Math.max(0, Math.min(6, Math.round(completedCount)));
+  saveWorkflowProgressMetaMap(map);
+}
+
+export function renameProjectWorkflowCount(oldName: string, newName: string): void {
+  const from = String(oldName || '').trim();
+  const to = String(newName || '').trim();
+  if (!from || !to || from === to) return;
+  const map = loadWorkflowProgressMetaMap();
+  if (from in map) {
+    map[to] = map[from];
+    delete map[from];
+    saveWorkflowProgressMetaMap(map);
+  }
+}
+
+export function removeProjectWorkflowCount(projectName: string): void {
+  const key = String(projectName || '').trim();
+  if (!key) return;
+  const map = loadWorkflowProgressMetaMap();
+  if (key in map) {
+    delete map[key];
+    saveWorkflowProgressMetaMap(map);
   }
 }
 

@@ -65,6 +65,7 @@ interface ScheduleTabProps {
   scheduleDict: Record<string, ScheduleEntry>;
   matrixRows: MatrixRow[];
   standardFloor: FloorPlanData;
+  standardFloors?: FloorPlanData[];
   nonStandardFloors: FloorPlanData[];
   spaceBases: ComputedSpaceBases;
   customCategories: string[];
@@ -168,6 +169,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   scheduleDict,
   matrixRows,
   standardFloor,
+  standardFloors,
   nonStandardFloors,
   spaceBases,
   customCategories,
@@ -429,10 +431,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     > = {};
     const occMap: Record<string, MarkerOccurrence[]> = {};
 
-    const activeFloors: FloorPlanData[] = [];
-    if (standardFloor.enabled && spaceBases.standard_floors > 0) {
-      activeFloors.push(standardFloor);
-    }
+    const stdList = standardFloors && standardFloors.length > 0 ? standardFloors : [standardFloor];
+    const enabledStdFloors = stdList.filter((fl) => fl.enabled && fl.multiplier > 0);
+    const activeFloors: FloorPlanData[] = [...enabledStdFloors];
     for (const fl of nonStandardFloors) {
       if (fl.enabled && fl.multiplier > 0) {
         activeFloors.push(fl);
@@ -440,7 +441,11 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     }
 
     for (const fl of activeFloors) {
-      const mult = fl.is_standard ? spaceBases.standard_floors : fl.multiplier;
+      const mult = fl.is_standard
+        ? enabledStdFloors.length === 1
+          ? spaceBases.standard_floors
+          : fl.multiplier
+        : fl.multiplier;
       if (mult <= 0) continue;
       for (const m of fl.markers) {
         const normCode = normalizeCode(m.code) || m.code;
@@ -478,7 +483,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     }
 
     return { usageByCode: map, occurrencesByCode: occMap };
-  }, [standardFloor, nonStandardFloors, spaceBases.standard_floors, matrixRows]);
+  }, [standardFloor, standardFloors, nonStandardFloors, spaceBases.standard_floors, matrixRows]);
 
   // Dynamic multi-column sticky freeze layout (content-adaptive widths via ResizeObserver)
   const visibleFrozenCols = useMemo(

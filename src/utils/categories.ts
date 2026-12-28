@@ -6,6 +6,7 @@ import {
   type ScheduleEntry,
   type WorkspaceState,
 } from '../types/project';
+import { getAllWorkspaceFloors } from './floorHelpers';
 
 export const ADD_CUSTOM_CATEGORY_SENTINEL = '__ADD_CUSTOM_CATEGORY__';
 
@@ -376,7 +377,7 @@ export function createCustomCategoryBillingItem(categoryName: string): BillingIt
  * `custom_categories` and has an editable CAD billing item in `billing_items`.
  */
 export function syncCustomCategoriesAndBilling(state: WorkspaceState): WorkspaceState {
-  const allFloors = [state.standard_floor, ...state.non_standard_floors];
+  const allFloors = getAllWorkspaceFloors(state);
   const mergedCustom = collectCustomCategories(
     state.custom_categories || [],
     state.schedule_dict,

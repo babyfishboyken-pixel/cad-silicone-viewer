@@ -1,21 +1,17 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
-  BookOpen,
-  Building2,
-  Calculator,
   CheckCircle2,
   CloudOff,
   FolderOpen,
   LayoutGrid,
-  Map as MapIcon,
   RefreshCw,
   Save,
   Settings,
   ShieldCheck,
+  Star,
   Undo2,
-  Wrench,
   X,
 } from 'lucide-react';
 import { AiAuditCenterDrawer } from './components/AiAuditCenterDrawer';
@@ -28,6 +24,7 @@ import {
 } from './utils/dwgMerge';
 import { EquipmentTab } from './components/EquipmentTab';
 import { FloorPlanTab } from './components/FloorPlanTab';
+import { FloorSetupTab, type FloorRole } from './components/FloorSetupTab';
 import { FloorsTab } from './components/FloorsTab';
 import { PdfBasemapModal } from './components/PdfBasemapModal';
 import { ProjectAssetsModal } from './components/ProjectAssetsModal';
@@ -35,6 +32,7 @@ import { ProjectLobby, type LobbyProjectCard } from './components/ProjectLobby';
 import { QuoteTemplateManagerModal } from './components/QuoteTemplateManagerModal';
 import { ScheduleTab } from './components/ScheduleTab';
 import { SettingsModal } from './components/SettingsModal';
+import { WorkflowStepperBar } from './components/WorkflowStepperBar';
 import {
   absorbUrlCredentials,
   clearGasConfig,
@@ -77,6 +75,7 @@ import type {
   QuoteTemplate,
   ScheduleEntry,
   SpaceBaseOverrides,
+  WorkflowStepKey,
   WorkspaceState,
 } from './types/project';
 import { calculateProject } from './utils/calcEngine';
@@ -89,14 +88,31 @@ import {
   loadCachedProjectListMeta,
   loadLastActiveProjectId,
   loadProjectOrder,
+  loadWorkflowProgressMetaMap,
   putCachedProject,
   removeProjectFromOrder,
+  removeProjectWorkflowCount,
   renameProjectInOrder,
+  renameProjectWorkflowCount,
   saveCachedProjectListMeta,
   saveLastActiveProjectId,
   saveProjectOrder,
+  saveProjectWorkflowCount,
   type CachedProjectRecord,
 } from './utils/projectCache';
+import {
+  cloneFloorPlan,
+  countCompletedWorkflowSteps,
+  getAllWorkspaceFloors,
+  getStandardFloors,
+  normalizeWorkflowProgress,
+  withSyncedFloors,
+} from './utils/floorHelpers';
+import {
+  getFloorPdfBasemap,
+  makeBasemapKey,
+  saveFloorPdfBasemap,
+} from './utils/floorPdfBasemapCache';
 import {
   clearMarkerLocalOverrides,
   findScheduleEntry,
@@ -134,7 +150,7 @@ import {
   resyncSubStandardFloorWithStandard,
 } from './utils/standardFloorAlignment';
 
-type ActiveTab = 'map' | 'floors' | 'schedule' | 'equipment' | 'billing';
+type ActiveTab = 'floor_setup' | 'map' | 'floors' | 'schedule' | 'equipment' | 'billing';
 
 interface ToastAction {
   label: string;
@@ -158,7 +174,12 @@ export function App() {
   const [projectOrder, setProjectOrder] = useState<string[]>(() => loadProjectOrder());
   const demoBaseline = useMemo(() => calculateProject(createDemoWorkspace()), []);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('billing');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('floor_setup');
+  const [activeStandardFloorId, setActiveStandardFloorId] = useState<string | null>(null);
+  const [stepperCollapsed, setStepperCollapsed] = useState(false);
+  const [workflowProgressMeta, setWorkflowProgressMeta] = useState<Record<string, number>>(() =>
+    loadWorkflowProgressMetaMap()
+  );
   const [gasConfig, setGasConfig] = useState<GasConfig>({ url: '', secret: '', engineUrl: '' });
   const [isDemoMode, setIsDemoMode] = useState(true);
 
@@ -338,18 +359,29 @@ export function App() {
     });
   }, [markWorkspaceDirty, showToast]);
 
+  const standardFloors = useMemo(() => getStandardFloors(workspace), [workspace]);
+  const enabledStandardFloors = useMemo(
+    () => standardFloors.filter((f) => f.enabled),
+    [standardFloors]
+  );
+  const allWorkspaceFloors = useMemo(() => getAllWorkspaceFloors(workspace), [workspace]);
+  const activeStandardFloor = useMemo(
+    () =>
+      enabledStandardFloors.find((f) => f.id === activeStandardFloorId) ??
+      enabledStandardFloors[0] ??
+      standardFloors[0] ??
+      null,
+    [enabledStandardFloors, activeStandardFloorId, standardFloors]
+  );
+
   const customCategories = useMemo(
     () =>
-      collectCustomCategories(workspace.custom_categories || [], workspace.schedule_dict, [
-        workspace.standard_floor,
-        ...workspace.non_standard_floors,
-      ]),
-    [
-      workspace.custom_categories,
-      workspace.schedule_dict,
-      workspace.standard_floor,
-      workspace.non_standard_floors,
-    ]
+      collectCustomCategories(
+        workspace.custom_categories || [],
+        workspace.schedule_dict,
+        allWorkspaceFloors
+      ),
+    [workspace.custom_categories, workspace.schedule_dict, allWorkspaceFloors]
   );
 
   const allCategories = useMemo(
@@ -362,13 +394,13 @@ export function App() {
     for (const entry of Object.values(workspace.schedule_dict)) {
       used.add(entry.category);
     }
-    for (const fl of [workspace.standard_floor, ...workspace.non_standard_floors]) {
+    for (const fl of allWorkspaceFloors) {
       for (const m of fl.markers) {
         if (m.override_category) used.add(m.override_category);
       }
     }
     return used;
-  }, [workspace.schedule_dict, workspace.standard_floor, workspace.non_standard_floors]);
+  }, [workspace.schedule_dict, allWorkspaceFloors]);
 
   const handleAddCustomCategory = useCallback(
     (rawName: string): DoorCategory | null => {
@@ -961,9 +993,10 @@ export function App() {
         setLastSyncedUpdatedAt('');
         setIsDemoMode(false);
         setActiveLoadedProjectKey(finalWs.project_name);
+        setActiveStandardFloorId(null);
         setAppView('workspace');
         markWorkspaceDirty();
-        setActiveTab('map');
+        setActiveTab('floor_setup');
       } else {
         mutateWorkspace(() => finalWs);
         setActiveTab('floors');
@@ -1056,6 +1089,9 @@ export function App() {
       setHasUnsavedChanges(false);
       setSyncStatus('synced');
       setAutoSaveState('synced');
+      const wfCnt = countCompletedWorkflowSteps(cached.workspace.workflowProgress);
+      saveProjectWorkflowCount(cached.workspace.project_name, wfCnt);
+      setWorkflowProgressMeta((prev) => ({ ...prev, [cached.workspace.project_name]: wfCnt }));
       showToast('success', `⚡ 本機快取秒開：${cached.workspace.project_name}`);
       return true;
     }
@@ -1073,6 +1109,9 @@ export function App() {
       setHasUnsavedChanges(false);
       setSyncStatus('synced');
       setAutoSaveState('synced');
+      const wfCnt = countCompletedWorkflowSteps(ws.workflowProgress);
+      saveProjectWorkflowCount(ws.project_name, wfCnt);
+      setWorkflowProgressMeta((prev) => ({ ...prev, [ws.project_name]: wfCnt }));
       showToast('success', `已載入雲端案場：${ws.project_name}`);
       return true;
     } catch (err) {
@@ -1260,6 +1299,8 @@ export function App() {
 
       await putCachedProject(newName, finalWorkspace, newTs);
       await deleteCachedProject(oldName);
+      renameProjectWorkflowCount(oldName, newName);
+      setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
 
       const finalizedProjects = prevProjects.map((p) =>
         p.project_name === oldName
@@ -1366,6 +1407,8 @@ export function App() {
     await deleteCachedProject(targetName);
     const nextOrder = removeProjectFromOrder(targetName);
     setProjectOrder(nextOrder);
+    removeProjectWorkflowCount(targetName);
+    setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
     setCloudNewerNotice(null);
     showToast('success', res.message || `已刪除雲端案場：${targetName}`);
     const { projects: list } = await fetchProjectList(gasConfig);
@@ -1468,6 +1511,12 @@ export function App() {
           };
           await putCachedProject(targetState.project_name, syncedWorkspace, newTs);
           saveLastActiveProjectId(targetState.project_name);
+          const syncedWfCnt = countCompletedWorkflowSteps(syncedWorkspace.workflowProgress);
+          saveProjectWorkflowCount(targetState.project_name, syncedWfCnt);
+          setWorkflowProgressMeta((prev) => ({
+            ...prev,
+            [targetState.project_name]: syncedWfCnt,
+          }));
 
           // Ensure newly imported local project is reflected in project dropdown & localStorage meta
           setProjects((prev) => {
@@ -1704,18 +1753,20 @@ export function App() {
         return floorChanged ? { ...fl, markers: nextMarkers } : fl;
       };
 
-      return {
-        ...prev,
-        schedule_dict: {
-          ...prev.schedule_dict,
-          [entryKey]: nextEntry,
+      return withSyncedFloors(
+        {
+          ...prev,
+          schedule_dict: {
+            ...prev.schedule_dict,
+            [entryKey]: nextEntry,
+          },
+          ...(nextDecisions !== prev.ai_audit_decisions
+            ? { ai_audit_decisions: nextDecisions }
+            : {}),
         },
-        ...(nextDecisions !== prev.ai_audit_decisions
-          ? { ai_audit_decisions: nextDecisions }
-          : {}),
-        standard_floor: syncFloorMarkers(prev.standard_floor),
-        non_standard_floors: prev.non_standard_floors.map(syncFloorMarkers),
-      };
+        getStandardFloors(prev).map(syncFloorMarkers),
+        prev.non_standard_floors.map(syncFloorMarkers)
+      );
     });
   };
 
@@ -1948,14 +1999,16 @@ export function App() {
         };
       };
 
-      return {
-        ...prev,
-        schedule_dict: nextDict,
-        hidden_schedule_codes: nextHidden,
-        ai_audit_decisions: nextDecisions,
-        standard_floor: stripFloorMarkers(prev.standard_floor),
-        non_standard_floors: prev.non_standard_floors.map(stripFloorMarkers),
-      };
+      return withSyncedFloors(
+        {
+          ...prev,
+          schedule_dict: nextDict,
+          hidden_schedule_codes: nextHidden,
+          ai_audit_decisions: nextDecisions,
+        },
+        getStandardFloors(prev).map(stripFloorMarkers),
+        prev.non_standard_floors.map(stripFloorMarkers)
+      );
     });
     showToast('info', `已刪除編號 ${targetNorm} 並清理平面圖殘留標點`);
   };
@@ -1990,36 +2043,64 @@ export function App() {
   const handleRestoreStampSnapshot = (snap: {
     schedule_dict: Record<string, ScheduleEntry>;
     standard_floor: FloorPlanData;
+    standard_floors?: FloorPlanData[];
     non_standard_floors: FloorPlanData[];
   }) => {
-    mutateWorkspace((prev) => ({
-      ...prev,
-      schedule_dict: snap.schedule_dict,
-      standard_floor: snap.standard_floor,
-      non_standard_floors: snap.non_standard_floors,
-    }));
+    mutateWorkspace((prev) =>
+      withSyncedFloors(
+        {
+          ...prev,
+          schedule_dict: snap.schedule_dict,
+        },
+        snap.standard_floors && snap.standard_floors.length > 0
+          ? snap.standard_floors
+          : [snap.standard_floor],
+        snap.non_standard_floors
+      )
+    );
   };
 
-  // Tab 2 & 3 floor handlers
-  const handleUpdateStandardFloor = (updater: (prev: FloorPlanData) => FloorPlanData) => {
+  // Multi-floor & standard-floor handlers
+  const handleUpdateFloorById = (
+    floorId: string,
+    updater: (prev: FloorPlanData) => FloorPlanData
+  ) => {
     mutateWorkspace((prev) => {
-      const nextStd = updater(prev.standard_floor);
-      const markersChanged = nextStd.markers !== prev.standard_floor.markers;
-      const nextVersion = markersChanged
-        ? Math.max(Date.now(), getStandardFloorVersion(prev.standard_floor) + 1)
-        : nextStd.standard_updated_at;
-      return {
-        ...prev,
-        standard_floor:
-          nextVersion !== undefined ? { ...nextStd, standard_updated_at: nextVersion } : nextStd,
-      };
+      const stdFls = getStandardFloors(prev);
+      const inStd = stdFls.some((f) => f.id === floorId);
+      if (inStd) {
+        const nextStdFls = stdFls.map((fl) => {
+          if (fl.id !== floorId) return fl;
+          const nextStd = updater(fl);
+          const markersChanged = nextStd.markers !== fl.markers;
+          const nextVersion = markersChanged
+            ? Math.max(Date.now(), getStandardFloorVersion(fl) + 1)
+            : nextStd.standard_updated_at;
+          return nextVersion !== undefined
+            ? { ...nextStd, standard_updated_at: nextVersion }
+            : nextStd;
+        });
+        return withSyncedFloors(prev, nextStdFls, prev.non_standard_floors);
+      }
+      return withSyncedFloors(
+        prev,
+        stdFls,
+        prev.non_standard_floors.map((fl) => (fl.id === floorId ? updater(fl) : fl))
+      );
     });
   };
 
+  const handleUpdateStandardFloor = (updater: (prev: FloorPlanData) => FloorPlanData) => {
+    const targetId = activeStandardFloor?.id;
+    if (!targetId) return;
+    handleUpdateFloorById(targetId, updater);
+  };
+
   const handleApplyPdfBasemap = (layers: CadLayer[]) => {
-    const sf = workspace.standard_floor;
+    const sf = activeStandardFloor;
+    if (!sf) return;
     setPdfBackup((prev) => prev ?? { cadLayers: sf.cadLayers, hiddenLayers: sf.hiddenLayers });
-    handleUpdateStandardFloor((f) => ({ ...f, cadLayers: layers, hiddenLayers: [] }));
+    handleUpdateFloorById(sf.id, (f) => ({ ...f, cadLayers: layers, hiddenLayers: [] }));
     showToast(
       'success',
       `已替換標準層底圖（${layers.length} 個圖層），標點與報價未變動。請肉眼確認沒跑位後再「儲存至雲端」`
@@ -2027,9 +2108,9 @@ export function App() {
   };
 
   const handleRestorePdfBasemap = () => {
-    if (!pdfBackup) return;
+    if (!pdfBackup || !activeStandardFloor) return;
     const snap = pdfBackup;
-    handleUpdateStandardFloor((f) => ({
+    handleUpdateFloorById(activeStandardFloor.id, (f) => ({
       ...f,
       cadLayers: snap.cadLayers,
       hiddenLayers: snap.hiddenLayers,
@@ -2042,79 +2123,160 @@ export function App() {
     floorId: string,
     updater: (prev: FloorPlanData) => FloorPlanData
   ) => {
-    mutateWorkspace((prev) => ({
+    handleUpdateFloorById(floorId, updater);
+  };
+
+  const handleChangeFloorRole = (floorId: string, role: FloorRole) => {
+    mutateWorkspace((prev) => {
+      const stdFls = getStandardFloors(prev);
+      const nonStdFls = prev.non_standard_floors;
+      const target =
+        stdFls.find((f) => f.id === floorId) ?? nonStdFls.find((f) => f.id === floorId);
+      if (!target) return prev;
+
+      if (role === 'excluded') {
+        const nextStd = stdFls.map((f) =>
+          f.id === floorId ? { ...f, enabled: false } : f
+        );
+        const nextNonStd = nonStdFls.map((f) =>
+          f.id === floorId ? { ...f, enabled: false } : f
+        );
+        return withSyncedFloors(prev, nextStd, nextNonStd);
+      }
+
+      if (role === 'standard') {
+        const updated: FloorPlanData = {
+          ...target,
+          is_standard: true,
+          enabled: true,
+          is_duplicate_standard: false,
+          multiplier: Math.max(1, target.multiplier || 1),
+        };
+        const alreadyInStd = stdFls.some((f) => f.id === floorId);
+        const nextStd = alreadyInStd
+          ? stdFls.map((f) => (f.id === floorId ? updated : f))
+          : [...stdFls, updated];
+        const nextNonStd = nonStdFls.filter((f) => f.id !== floorId);
+        return withSyncedFloors(prev, nextStd, nextNonStd);
+      }
+
+      // role === 'non_standard'
+      const updated: FloorPlanData = {
+        ...target,
+        is_standard: false,
+        enabled: true,
+        multiplier: Math.max(1, target.multiplier || 1),
+      };
+      const alreadyInNonStd = nonStdFls.some((f) => f.id === floorId);
+      const nextStd = stdFls.filter((f) => f.id !== floorId);
+      const nextNonStd = alreadyInNonStd
+        ? nonStdFls.map((f) => (f.id === floorId ? updated : f))
+        : [updated, ...nonStdFls];
+      return withSyncedFloors(prev, nextStd, nextNonStd);
+    });
+  };
+
+  const handleChangeFloorMultiplier = (floorId: string, multiplier: number) => {
+    const cleanMult = Math.max(1, Math.round(multiplier));
+    handleUpdateFloorById(floorId, (prev) => ({
       ...prev,
-      non_standard_floors: prev.non_standard_floors.map((fl) =>
-        fl.id === floorId ? updater(fl) : fl
-      ),
+      multiplier: cleanMult,
     }));
   };
 
-  // Atomically promote a non-standard floor to standard_floor and demote previous standard_floor
-  const handleSetAsStandardFloor = (floorId: string) => {
-    const targetFloor = workspace.non_standard_floors.find((fl) => fl.id === floorId);
-    if (!targetFloor) return;
+  const handleCloneFloor = (floorId: string) => {
+    const allFls = allWorkspaceFloors;
+    const source = allFls.find((f) => f.id === floorId);
+    if (!source) return;
+
+    const cloned = cloneFloorPlan(
+      source,
+      allFls.map((f) => f.name)
+    );
 
     mutateWorkspace((prev) => {
-      const target = prev.non_standard_floors.find((fl) => fl.id === floorId);
-      if (!target) return prev;
-
-      const demotedStd: FloorPlanData = {
-        ...prev.standard_floor,
-        is_standard: false,
-      };
-      const promotedStd: FloorPlanData = {
-        ...target,
-        is_standard: true,
-        is_duplicate_standard: false,
-        enabled: true,
-      };
-
-      const remainingNonStd = prev.non_standard_floors.filter((fl) => fl.id !== floorId);
-      const nextNonStd = [demotedStd, ...remainingNonStd];
-
-      // Ensure units referenced on the newly promoted standard floor exist in units_list
-      const unitSet = new Set(prev.units_list);
-      for (const m of promotedStd.markers) {
-        if (m.unit) unitSet.add(m.unit);
-        if (m.override_unit) unitSet.add(m.override_unit);
+      const stdFls = getStandardFloors(prev);
+      const nonStdFls = prev.non_standard_floors;
+      if (source.is_standard) {
+        const idx = stdFls.findIndex((f) => f.id === floorId);
+        const nextStd = [...stdFls];
+        nextStd.splice(idx >= 0 ? idx + 1 : nextStd.length, 0, cloned);
+        return withSyncedFloors(prev, nextStd, nonStdFls);
       }
-      for (const b of promotedStd.bathrooms) {
-        if (b.unit) unitSet.add(b.unit);
-        if (b.override_unit) unitSet.add(b.override_unit);
-      }
-      for (const z of promotedStd.zones) {
-        if (z.unit) unitSet.add(z.unit);
-      }
-
-      return {
-        ...prev,
-        units_list: Array.from(unitSet),
-        standard_floor: promotedStd,
-        non_standard_floors: nextNonStd,
-      };
+      const idx = nonStdFls.findIndex((f) => f.id === floorId);
+      const nextNonStd = [...nonStdFls];
+      nextNonStd.splice(idx >= 0 ? idx + 1 : nextNonStd.length, 0, cloned);
+      return withSyncedFloors(prev, stdFls, nextNonStd);
     });
 
-    if (inspectFloorId === floorId) {
-      setInspectFloorId(null);
+    const effectiveProjectKey =
+      workspace.project_id?.trim() || workspace.project_name?.trim() || 'default_project';
+    void getFloorPdfBasemap(effectiveProjectKey, source.id)
+      .then((rec) => {
+        if (!rec) return;
+        return saveFloorPdfBasemap({
+          ...rec,
+          key: makeBasemapKey(effectiveProjectKey, cloned.id),
+          projectId: effectiveProjectKey,
+          floorId: cloned.id,
+          updatedAt: Date.now(),
+        });
+      })
+      .catch(() => {});
+
+    if (cloned.is_standard && cloned.enabled) {
+      setActiveStandardFloorId(cloned.id);
     }
-    showToast('success', `⭐ 已將「${targetFloor.name}」設為標準層`);
+    showToast(
+      'success',
+      `✓ 已複製「${source.name}」為「${cloned.name}」（層數預設 1 層，含完整分戶、點位、算式與底圖參照）`
+    );
+  };
+
+  const handleDeleteAnyFloor = (floorId: string) => {
+    const allFls = allWorkspaceFloors;
+    if (allFls.length <= 1) {
+      showToast('error', '至少須保留 1 張樓層平面圖');
+      return;
+    }
+    const target = allFls.find((f) => f.id === floorId);
+    if (!target) return;
+    mutateWorkspace((prev) =>
+      withSyncedFloors(
+        prev,
+        getStandardFloors(prev).filter((f) => f.id !== floorId),
+        prev.non_standard_floors.filter((f) => f.id !== floorId)
+      )
+    );
+    if (inspectFloorId === floorId) setInspectFloorId(null);
+    if (activeStandardFloorId === floorId) setActiveStandardFloorId(null);
+    showToast('success', `🗑️ 已移除平面圖「${target.name}」並重算全案數量`);
+  };
+
+  const handleToggleWorkflowStep = (stepKey: WorkflowStepKey) => {
+    const curProgress = normalizeWorkflowProgress(workspaceRef.current.workflowProgress);
+    const nextProgress = {
+      ...curProgress,
+      [stepKey]: !curProgress[stepKey],
+    };
+    mutateWorkspace((prev) => ({
+      ...prev,
+      workflowProgress: nextProgress,
+    }));
+    if (!isDemoMode && workspaceRef.current.project_name) {
+      const cnt = countCompletedWorkflowSteps(nextProgress);
+      saveProjectWorkflowCount(workspaceRef.current.project_name, cnt);
+      setWorkflowProgressMeta((prev) => ({
+        ...prev,
+        [workspaceRef.current.project_name]: cnt,
+      }));
+    }
   };
 
   const handleRenameFloor = (floorId: string, nextName: string) => {
     const clean = nextName.trim();
     if (!clean) return;
-    mutateWorkspace((prev) => {
-      if (prev.standard_floor.id === floorId) {
-        return { ...prev, standard_floor: { ...prev.standard_floor, name: clean } };
-      }
-      return {
-        ...prev,
-        non_standard_floors: prev.non_standard_floors.map((fl) =>
-          fl.id === floorId ? { ...fl, name: clean } : fl
-        ),
-      };
-    });
+    handleUpdateFloorById(floorId, (fl) => ({ ...fl, name: clean }));
     showToast('success', `✓ 已將樓層重新命名為「${clean}」`);
   };
 
@@ -2280,13 +2442,15 @@ export function App() {
         new Set([...(prev.deletedUnits || []), ...cleanTargets])
       );
 
-      return {
-        ...prev,
-        units_list: nextUnitsList,
-        deletedUnits: nextDeleted,
-        standard_floor: cleanFloor(prev.standard_floor),
-        non_standard_floors: prev.non_standard_floors.map(cleanFloor),
-      };
+      return withSyncedFloors(
+        {
+          ...prev,
+          units_list: nextUnitsList,
+          deletedUnits: nextDeleted,
+        },
+        getStandardFloors(prev).map(cleanFloor),
+        prev.non_standard_floors.map(cleanFloor)
+      );
     });
   };
 
@@ -2339,11 +2503,11 @@ export function App() {
             };
           }),
         });
-        return {
-          ...prev,
-          standard_floor: patchFloor(prev.standard_floor),
-          non_standard_floors: prev.non_standard_floors.map(patchFloor),
-        };
+        return withSyncedFloors(
+          prev,
+          getStandardFloors(prev).map(patchFloor),
+          prev.non_standard_floors.map(patchFloor)
+        );
       }
 
       const found = findScheduleEntry(prev.schedule_dict, params.code);
@@ -2423,11 +2587,11 @@ export function App() {
         return changed ? { ...fl, markers: nextMarkers } : fl;
       };
 
-      return {
-        ...prev,
-        standard_floor: patchTargetFloor(prev.standard_floor),
-        non_standard_floors: prev.non_standard_floors.map(patchTargetFloor),
-      };
+      return withSyncedFloors(
+        prev,
+        getStandardFloors(prev).map(patchTargetFloor),
+        prev.non_standard_floors.map(patchTargetFloor)
+      );
     });
 
     const scopeLabel =
@@ -2449,27 +2613,20 @@ export function App() {
     markerId: string,
     ignored: boolean
   ) => {
-    if (floorId === workspace.standard_floor.id) {
-      handleUpdateStandardFloor((prev) => ({
-        ...prev,
-        markers: prev.markers.map((m) =>
-          m.id === markerId ? { ...m, ignored } : m
-        ),
-      }));
-    } else {
-      handleUpdateNonStandardFloor(floorId, (prev) => ({
-        ...prev,
-        markers: prev.markers.map((m) =>
-          m.id === markerId ? { ...m, ignored } : m
-        ),
-      }));
-    }
+    handleUpdateFloorById(floorId, (prev) => ({
+      ...prev,
+      markers: prev.markers.map((m) =>
+        m.id === markerId ? { ...m, ignored } : m
+      ),
+    }));
   };
 
   const handleJumpToFloor2D = (floorId: string, code: string) => {
     setJumpHighlightCode(code);
-    if (floorId === workspace.standard_floor.id) {
+    const stdMatch = standardFloors.find((f) => f.id === floorId);
+    if (stdMatch) {
       setInspectFloorId(null);
+      setActiveStandardFloorId(stdMatch.id);
       setActiveTab('map');
     } else {
       setInspectFloorId(floorId);
@@ -2649,34 +2806,6 @@ export function App() {
     [workspace.non_standard_floors, inspectFloorId]
   );
 
-  const navItems: { id: ActiveTab; label: string; icon: React.ReactNode }[] = [
-    {
-      id: 'map',
-      label: '標準層',
-      icon: <MapIcon className="w-4 h-4" />,
-    },
-    {
-      id: 'floors',
-      label: '非標準層',
-      icon: <Building2 className="w-4 h-4" />,
-    },
-    {
-      id: 'schedule',
-      label: '鋁門窗細項',
-      icon: <BookOpen className="w-4 h-4" />,
-    },
-    {
-      id: 'equipment',
-      label: '設備與其他',
-      icon: <Wrench className="w-4 h-4" />,
-    },
-    {
-      id: 'billing',
-      label: '請款報價台',
-      icon: <Calculator className="w-4 h-4" />,
-    },
-  ];
-
   const lobbyCards = useMemo<LobbyProjectCard[]>(() => {
     const lastActiveId = loadLastActiveProjectId();
     const raw: LobbyProjectCard[] = [];
@@ -2699,11 +2828,15 @@ export function App() {
         standardFloors: computed.space_bases.standard_floors,
         unitCount: computed.space_bases.units_per_floor,
         bathCount: computed.space_bases.baths_per_floor,
+        workflowCompletedCount: countCompletedWorkflowSteps(workspace.workflowProgress),
       });
     }
 
     for (const p of projects) {
       const isCurrent = activeKey === p.project_name && !isDemoMode;
+      const wfCount = isCurrent
+        ? countCompletedWorkflowSteps(workspace.workflowProgress)
+        : workflowProgressMeta[p.project_name] ?? p.workflow_completed_count;
       raw.push({
         id: p.project_name,
         name: p.project_name,
@@ -2717,6 +2850,7 @@ export function App() {
         standardFloors: isCurrent ? computed.space_bases.standard_floors : p.standard_floors,
         unitCount: isCurrent ? computed.space_bases.units_per_floor : p.unit_count,
         bathCount: isCurrent ? computed.space_bases.baths_per_floor : p.bath_count,
+        workflowCompletedCount: wfCount,
       });
     }
 
@@ -2738,6 +2872,9 @@ export function App() {
       bathCount: isDemoCurrent
         ? computed.space_bases.baths_per_floor
         : demoBaseline.space_bases.baths_per_floor,
+      workflowCompletedCount: isDemoCurrent
+        ? countCompletedWorkflowSteps(workspace.workflowProgress)
+        : undefined,
     });
 
     return applyProjectOrder(raw, projectOrder, '__demo__');
@@ -2755,8 +2892,10 @@ export function App() {
     isDemoMode,
     projectOrder,
     projects,
+    workflowProgressMeta,
     workspace.project_name,
     workspace.updated_at,
+    workspace.workflowProgress,
   ]);
 
   return (
@@ -2988,43 +3127,16 @@ export function App() {
           </div>
         </div>
 
-        {/* Unified 5-Tab Sticky Top Bar (All Screen Sizes: Foldable Cover / Unfolded / Desktop) */}
-        <nav
-          aria-label="主功能頁籤"
-          className="border-t border-slate-800/80 bg-slate-950/90"
-        >
-          <div className="max-w-7xl mx-auto px-1 sm:px-4 py-1.5 flex items-center gap-1 md:gap-1.5">
-            <div className="grid grid-cols-5 md:flex md:items-center gap-0.5 sm:gap-1 md:gap-1.5 w-full md:w-auto overflow-x-auto no-scrollbar">
-              {navItems.map((tab) => {
-                const active = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`relative min-w-0 flex items-center justify-center gap-1 md:gap-1.5 px-0.5 sm:px-2.5 md:px-3.5 py-2 rounded-xl text-[10.5px] sm:text-xs tracking-tighter sm:tracking-normal font-bold whitespace-nowrap transition ${
-                      active
-                        ? 'bg-sky-500/15 text-sky-300 border border-sky-500/40'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900 border border-transparent'
-                    }`}
-                  >
-                    <span className="hidden sm:inline-flex shrink-0">{tab.icon}</span>
-                    <span className="truncate">{tab.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="hidden md:flex ml-auto items-center gap-3 text-xs text-slate-400 shrink-0">
-              <span>
-                未稅總計{' '}
-                <strong className="font-mono text-emerald-300 text-sm">
-                  ${computed.summary.self_total.toLocaleString()}
-                </strong>
-              </span>
-            </div>
-          </div>
-        </nav>
+        {/* 6-Step Guidance Stepper Bar */}
+        <WorkflowStepperBar
+          activeTab={activeTab}
+          workflowProgress={workspace.workflowProgress}
+          collapsed={stepperCollapsed}
+          preTaxTotal={computed.summary.self_total}
+          onSelectTab={setActiveTab}
+          onToggleStep={handleToggleWorkflowStep}
+          onToggleCollapsed={() => setStepperCollapsed((v) => !v)}
+        />
       </header>
 
       {/* Non-Blocking Mobile Background Sync Bar (only while actively syncing/fetching on narrow screens) */}
@@ -3122,49 +3234,118 @@ export function App() {
       {/* MAIN CONTENT VIEWPORT                                             */}
       {/* ================================================================= */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-4 pt-3.5 pb-6 sm:pb-8">
-        {activeTab === 'map' && (
-          <FloorPlanTab
-            floor={workspace.standard_floor}
-            allFloors={[workspace.standard_floor, ...workspace.non_standard_floors]}
-            unitsList={workspace.units_list}
-            deletedUnits={workspace.deletedUnits || []}
-            scheduleDict={workspace.schedule_dict}
-            billingItems={workspace.billing_items}
-            customCategories={customCategories}
-            allCategories={allCategories}
-            spaceBases={computed.space_bases}
-            initialHighlightCode={jumpHighlightCode}
-            projectId={workspace.project_id}
-            projectName={workspace.project_name}
-            gasConfig={gasConfig}
-            isDemoMode={isDemoMode}
-            engineBaseUrl={effectiveEngineBaseUrl}
-            isEngineOnline={isEngineOnline}
-            onReconnectEngine={() => runSingleEngineProbe(gasConfig.engineUrl, true, false)}
-            apiSecret={gasConfig.secret}
-            triggerCategoryAuditNonce={categoryAuditNonce}
-            onUpdateFloor={handleUpdateStandardFloor}
-            onUpdateScheduleEntry={handleUpdateScheduleEntry}
-            onAddUnit={handleAddUnit}
-            onUpdateUnitsList={handleUpdateUnitsList}
-            onDeleteUnits={handleDeleteUnits}
-            onAddCustomCategory={handleAddCustomCategory}
-            onAddScheduleEntry={handleAddScheduleEntry}
-            onNotify={showToast}
-            onRestoreStampSnapshot={handleRestoreStampSnapshot}
-            onChangeStdFloors={(n) =>
-              handleUpdateStandardFloor((prev) => ({ ...prev, multiplier: n }))
-            }
-            outdatedSubStandardCount={outdatedSubStandardCount}
-            onResyncAllSubStandard={handleResyncAllSubStandardFloors}
+        {activeTab === 'floor_setup' && (
+          <FloorSetupTab
+            floors={allWorkspaceFloors}
+            onChangeFloorRole={handleChangeFloorRole}
+            onChangeMultiplier={handleChangeFloorMultiplier}
+            onRenameFloor={handleRenameFloor}
+            onCloneFloor={handleCloneFloor}
+            onInspectFloor={(floorId) => {
+              setJumpHighlightCode(null);
+              const isStd = standardFloors.some((f) => f.id === floorId);
+              if (isStd) {
+                setActiveStandardFloorId(floorId);
+                setActiveTab('map');
+              } else {
+                setInspectFloorId(floorId);
+              }
+            }}
+            onDeleteFloor={handleDeleteAnyFloor}
           />
+        )}
+
+        {activeTab === 'map' && (
+          <div className="space-y-2.5">
+            {enabledStandardFloors.length > 1 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                <span className="text-[11px] font-bold text-slate-400 shrink-0 mr-1">
+                  標準層切換：
+                </span>
+                {enabledStandardFloors.map((fl) => {
+                  const isActive = activeStandardFloor?.id === fl.id;
+                  return (
+                    <button
+                      key={fl.id}
+                      type="button"
+                      onClick={() => setActiveStandardFloorId(fl.id)}
+                      className={`shrink-0 px-3 py-1.5 rounded-full border text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                        isActive
+                          ? 'bg-amber-500/20 border-amber-400/80 text-amber-200 shadow-sm'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      }`}
+                    >
+                      <Star
+                        className={`w-3 h-3 shrink-0 ${
+                          isActive ? 'fill-amber-400 text-amber-400' : 'text-slate-500'
+                        }`}
+                      />
+                      <span>{fl.name}</span>
+                      <span className="font-mono text-[11px] opacity-85">
+                        (×{fl.multiplier}層)
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {enabledStandardFloors.length === 0 || !activeStandardFloor ? (
+              <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-6 text-center space-y-3">
+                <p className="text-sm font-bold text-slate-200">
+                  目前沒有啟用中的標準層
+                </p>
+                <p className="text-xs text-slate-400">
+                  請前往「1. 設定樓層」將任一樓層切換為「標準層」後，即可檢視與編輯標準層 2D 平面圖。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('floor_setup')}
+                  className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold transition cursor-pointer"
+                >
+                  前往 1. 設定樓層
+                </button>
+              </div>
+            ) : (
+              <FloorPlanTab
+                floor={activeStandardFloor}
+                allFloors={allWorkspaceFloors}
+                unitsList={workspace.units_list}
+                deletedUnits={workspace.deletedUnits || []}
+                scheduleDict={workspace.schedule_dict}
+                billingItems={workspace.billing_items}
+                customCategories={customCategories}
+                allCategories={allCategories}
+                spaceBases={computed.space_bases}
+                initialHighlightCode={jumpHighlightCode}
+                projectId={workspace.project_id}
+                projectName={workspace.project_name}
+                gasConfig={gasConfig}
+                isDemoMode={isDemoMode}
+                engineBaseUrl={effectiveEngineBaseUrl}
+                isEngineOnline={isEngineOnline}
+                onReconnectEngine={() => runSingleEngineProbe(gasConfig.engineUrl, true, false)}
+                apiSecret={gasConfig.secret}
+                triggerCategoryAuditNonce={categoryAuditNonce}
+                onUpdateFloor={handleUpdateStandardFloor}
+                onUpdateScheduleEntry={handleUpdateScheduleEntry}
+                onAddUnit={handleAddUnit}
+                onUpdateUnitsList={handleUpdateUnitsList}
+                onDeleteUnits={handleDeleteUnits}
+                onAddCustomCategory={handleAddCustomCategory}
+                onAddScheduleEntry={handleAddScheduleEntry}
+                onNotify={showToast}
+                onRestoreStampSnapshot={handleRestoreStampSnapshot}
+                outdatedSubStandardCount={outdatedSubStandardCount}
+                onResyncAllSubStandard={handleResyncAllSubStandardFloors}
+              />
+            )}
+          </div>
         )}
 
         {activeTab === 'floors' && (
           <FloorsTab
-            standardFloor={workspace.standard_floor}
-            standardFloorName={workspace.standard_floor.name}
-            standardFloorMultiplier={workspace.standard_floor.multiplier}
+            standardFloor={activeStandardFloor ?? workspace.standard_floor}
             floors={workspace.non_standard_floors}
             scheduleDict={workspace.schedule_dict}
             onToggleFloor={(id, enabled) =>
@@ -3181,7 +3362,6 @@ export function App() {
               setJumpHighlightCode(null);
               setInspectFloorId(id);
             }}
-            onSetAsStandardFloor={handleSetAsStandardFloor}
             onDeleteFloor={handleDeleteNonStandardFloor}
             onRenameFloor={handleRenameFloor}
             onToggleSubStandard={handleToggleSubStandardFloor}
@@ -3193,7 +3373,8 @@ export function App() {
           <ScheduleTab
             scheduleDict={workspace.schedule_dict}
             matrixRows={computed.matrix_rows}
-            standardFloor={workspace.standard_floor}
+            standardFloor={activeStandardFloor ?? workspace.standard_floor}
+            standardFloors={standardFloors}
             nonStandardFloors={workspace.non_standard_floors}
             spaceBases={computed.space_bases}
             customCategories={customCategories}
@@ -3252,15 +3433,12 @@ export function App() {
             onOpenEquipmentTab={() => setActiveTab('equipment')}
             onExportExcel={() => void handleExportExcel()}
             exportingExcel={exportingExcel}
-            standardFloor={workspace.standard_floor}
+            standardFloor={activeStandardFloor ?? workspace.standard_floor}
+            standardFloors={standardFloors}
             nonStandardFloors={workspace.non_standard_floors}
             scheduleDict={workspace.schedule_dict}
             allCategories={allCategories}
-            onUpdateFloor={(floorId, updater) =>
-              floorId === workspace.standard_floor.id
-                ? handleUpdateStandardFloor(updater)
-                : handleUpdateNonStandardFloor(floorId, updater)
-            }
+            onUpdateFloor={(floorId, updater) => handleUpdateFloorById(floorId, updater)}
             onToggleHotspotAllocation={handleToggleHotspotAllocation}
           />
         )}
@@ -3272,9 +3450,9 @@ export function App() {
           <div className="max-w-6xl mx-auto">
             <FloorPlanTab
               floor={inspectedFloor}
-              standardFloorRef={workspace.standard_floor}
+              standardFloorRef={activeStandardFloor ?? workspace.standard_floor}
               onResyncFromStandard={() => handleResyncSubStandardFloor(inspectedFloor.id)}
-              allFloors={[workspace.standard_floor, ...workspace.non_standard_floors]}
+              allFloors={allWorkspaceFloors}
               unitsList={workspace.units_list}
               deletedUnits={workspace.deletedUnits || []}
               scheduleDict={workspace.schedule_dict}
@@ -3302,12 +3480,6 @@ export function App() {
               onAddScheduleEntry={handleAddScheduleEntry}
               onNotify={showToast}
               onRestoreStampSnapshot={handleRestoreStampSnapshot}
-              onChangeStdFloors={(n) =>
-                handleUpdateNonStandardFloor(inspectedFloor.id, (prev) => ({
-                  ...prev,
-                  multiplier: n,
-                }))
-              }
               headerBadge={`非標準層 ×${inspectedFloor.multiplier}`}
               onCloseModal={() => {
                 setInspectFloorId(null);
@@ -3660,6 +3832,7 @@ export function App() {
           setGasConfig({ url: '', secret: '', engineUrl: '' });
           setProjects([]);
           setProjectOrder([]);
+          setWorkflowProgressMeta({});
           setCloudNewerNotice(null);
           clearAutoSaveTimer();
           pendingDirtyRef.current = false;

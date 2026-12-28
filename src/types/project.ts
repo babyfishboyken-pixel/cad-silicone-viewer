@@ -283,6 +283,25 @@ export interface SpaceBaseOverrides {
   total_kitchens?: number | null;
 }
 
+export type WorkflowStepKey =
+  | 'step1_floors'
+  | 'step2_standard'
+  | 'step3_non_standard'
+  | 'step4_schedule'
+  | 'step5_equipment'
+  | 'step6_billing';
+
+export type WorkflowProgress = Record<WorkflowStepKey, boolean>;
+
+export const DEFAULT_WORKFLOW_PROGRESS: WorkflowProgress = {
+  step1_floors: false,
+  step2_standard: false,
+  step3_non_standard: false,
+  step4_schedule: false,
+  step5_equipment: false,
+  step6_billing: false,
+};
+
 export interface WorkspaceState {
   project_id: string;
   project_name: string;
@@ -297,9 +316,11 @@ export interface WorkspaceState {
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;
   standard_floor: FloorPlanData;
+  standard_floors?: FloorPlanData[];
   non_standard_floors: FloorPlanData[];
   space_base_overrides: SpaceBaseOverrides;
   billing_items: BillingItemConfig[];
+  workflowProgress?: WorkflowProgress;
 }
 
 export interface ComputedSpaceBases {
@@ -545,6 +566,7 @@ export interface ProjectListItem {
   standard_floors?: number;
   unit_count?: number;
   bath_count?: number;
+  workflow_completed_count?: number;
 }
 
 export interface GasConfig {

@@ -1,13 +1,14 @@
-import type {
-  BillingItemConfig,
-  BlockDefinition,
-  BuilderTemplate,
-  CadLayer,
-  CadLineTuple,
-  FloorPlanData,
-  ScheduleEntry,
-  WallSegment,
-  WorkspaceState,
+import {
+  DEFAULT_WORKFLOW_PROGRESS,
+  type BillingItemConfig,
+  type BlockDefinition,
+  type BuilderTemplate,
+  type CadLayer,
+  type CadLineTuple,
+  type FloorPlanData,
+  type ScheduleEntry,
+  type WallSegment,
+  type WorkspaceState,
 } from '../types/project';
 import { applyDefaultAllocationsToWorkspace } from './quoteAllocations';
 import {
@@ -1168,9 +1169,11 @@ export function createDemoWorkspace(): WorkspaceState {
       units_list: ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', '公設'],
       schedule_dict,
       standard_floor: stdFloor,
+      standard_floors: [stdFloor],
       non_standard_floors,
       space_base_overrides: {},
       billing_items: initialQuoteBillingItems,
+      workflowProgress: { ...DEFAULT_WORKFLOW_PROGRESS },
     },
     { overwriteExisting: true }
   );

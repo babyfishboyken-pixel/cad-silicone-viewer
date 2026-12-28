@@ -50,6 +50,7 @@ export interface LobbyProjectCard {
   standardFloors?: number;
   unitCount?: number;
   bathCount?: number;
+  workflowCompletedCount?: number;
 }
 
 interface ProjectLobbyProps {
@@ -179,6 +180,21 @@ const ProjectCardContent: React.FC<CardContentProps> = ({
           {!card.isCurrentlyOpen && card.isLastActive && !card.isDemo && (
             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[10px] font-semibold text-slate-300 shrink-0">
               上次開啟
+            </span>
+          )}
+
+          {typeof card.workflowCompletedCount === 'number' && (
+            <span
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-mono font-bold shrink-0 ${
+                card.workflowCompletedCount >= 6
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : card.workflowCompletedCount > 0
+                    ? 'bg-sky-500/15 border-sky-500/35 text-sky-300'
+                    : 'bg-slate-900 border-slate-800 text-slate-400'
+              }`}
+              title="6 步驟作業進度"
+            >
+              進度 {card.workflowCompletedCount}/6
             </span>
           )}
         </div>

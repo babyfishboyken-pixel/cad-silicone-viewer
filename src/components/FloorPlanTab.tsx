@@ -218,6 +218,7 @@ interface FloorPlanTabProps {
   onRestoreStampSnapshot?: (snap: {
     schedule_dict: Record<string, ScheduleEntry>;
     standard_floor: FloorPlanData;
+    standard_floors?: FloorPlanData[];
     non_standard_floors: FloorPlanData[];
   }) => void;
   initialHighlightCode?: string | null;
@@ -256,7 +257,6 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   onDeleteUnits,
   onAddCustomCategory,
   onAddScheduleEntry,
-  onChangeStdFloors,
   onNotify,
   onRestoreStampSnapshot,
   initialHighlightCode,
@@ -770,6 +770,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         snapshot: {
           schedule_dict: Record<string, ScheduleEntry>;
           standard_floor: FloorPlanData;
+          standard_floors?: FloorPlanData[];
           non_standard_floors: FloorPlanData[];
         };
       };
@@ -2989,10 +2990,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     const shortLbl = getCategoryShortLabel(stampCategory);
     const dictEntry = findScheduleEntry(scheduleDict, marker.code)?.entry;
 
-    if (stampScope === 'code' && onUpdateScheduleEntry) {
+    const isFloorLocalCodeScope =
+      !floor.is_standard ||
+      (allFloors ? allFloors.filter((f) => f.is_standard).length > 1 : false);
+
+    if (stampScope === 'code' && (isFloorLocalCodeScope || onUpdateScheduleEntry)) {
       // Save full-project snapshot for Stamp Mode Undo
       if (allFloors && allFloors.length > 0 && onRestoreStampSnapshot) {
-        const stdFl = allFloors.find((f) => f.is_standard) || floor;
+        const stdFls = allFloors.filter((f) => f.is_standard);
+        const stdFl = stdFls[0] || floor;
         const nonStdFls = allFloors.filter((f) => !f.is_standard);
         setStampUndoStack((prev) => [
           ...prev.slice(-19),
@@ -3002,6 +3008,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             snapshot: {
               schedule_dict: structuredClone(scheduleDict),
               standard_floor: structuredClone(stdFl),
+              standard_floors: structuredClone(stdFls),
               non_standard_floors: structuredClone(nonStdFls),
             },
           },
@@ -3011,23 +3018,47 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       const wet = dictEntry ? isScheduleEntryWetZone(dictEntry) : false;
       const nextAllocs = buildDefaultAllocationsForCategory(stampCategory, billingItems, {
         isWetZone: wet,
-        codePrefix: `alloc_${displayCode}`,
+        codePrefix: isFloorLocalCodeScope ? `fl_${floor.id}_${displayCode}` : `alloc_${displayCode}`,
       });
-      const floorsScope = allFloors && allFloors.length > 0 ? allFloors : [floor];
-      const totalCnt = countCodeOccurrencesAcrossFloors(
-        floorsScope,
-        spaceBases.standard_floors,
-        marker.code
-      ).displayTotal;
 
-      onUpdateScheduleEntry(marker.code, {
-        category: stampCategory,
-        quoteAllocations: nextAllocs,
-      });
-      onNotify?.(
-        'success',
-        `✓ 全案 ${totalCnt} 處 ${displayCode} 已改為【${shortLbl}】`
-      );
+      if (isFloorLocalCodeScope) {
+        const floorCnt = floor.markers.filter(
+          (m) => (normalizeCode(m.code) || m.code) === displayCode
+        ).length;
+        commitFloorChange((prev) => ({
+          ...prev,
+          markers: prev.markers.map((m) =>
+            (normalizeCode(m.code) || m.code) === displayCode
+              ? {
+                  ...m,
+                  override_category: stampCategory,
+                  override_quote_allocations: nextAllocs,
+                  raw_category: undefined,
+                }
+              : m
+          ),
+        }));
+        onNotify?.(
+          'success',
+          `✓ 已將本圖「${floor.name}」${floorCnt} 處 ${displayCode} 改為【${shortLbl}】（不影響其他標準層）`
+        );
+      } else if (onUpdateScheduleEntry) {
+        const floorsScope = allFloors && allFloors.length > 0 ? allFloors : [floor];
+        const totalCnt = countCodeOccurrencesAcrossFloors(
+          floorsScope,
+          spaceBases.standard_floors,
+          marker.code
+        ).displayTotal;
+
+        onUpdateScheduleEntry(marker.code, {
+          category: stampCategory,
+          quoteAllocations: nextAllocs,
+        });
+        onNotify?.(
+          'success',
+          `✓ 全案 ${totalCnt} 處 ${displayCode} 已改為【${shortLbl}】`
+        );
+      }
     } else {
       const wet = isMarkerInWetSpace(marker, floor);
       const nextAllocs = buildDefaultAllocationsForCategory(stampCategory, billingItems, {
@@ -3366,35 +3397,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             {floor.name}
           </span>
 
-          {/* Floor Multiplier Stepper (Standard Floor Count / Non-Standard Multiplier) */}
-          {onChangeStdFloors && (
-            <div className="flex items-center gap-1.5 shrink-0">
-              <span className="text-[11px] text-slate-400 hidden sm:inline">
-                {floor.is_standard ? '標準層數' : '樓層數'}
-              </span>
-              <div className="flex items-center rounded-xl bg-slate-950 border border-slate-700 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => onChangeStdFloors(Math.max(1, floor.multiplier - 1))}
-                  className="w-7 h-7 flex items-center justify-center text-slate-200 hover:bg-slate-800 active:bg-slate-700"
-                  aria-label={floor.is_standard ? '減少標準層數' : '減少樓層乘數'}
-                >
-                  <Minus className="w-3 h-3" />
-                </button>
-                <span className="px-2 font-mono text-xs font-extrabold text-sky-300 whitespace-nowrap">
-                  {floor.multiplier} 層
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onChangeStdFloors(floor.multiplier + 1)}
-                  className="w-7 h-7 flex items-center justify-center text-slate-200 hover:bg-slate-800 active:bg-slate-700"
-                  aria-label={floor.is_standard ? '增加標準層數' : '增加樓層乘數'}
-                >
-                  <Plus className="w-3 h-3" />
-                </button>
-              </div>
-            </div>
-          )}
+          <span
+            className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-700/80 font-mono text-xs font-extrabold text-sky-300 whitespace-nowrap shrink-0"
+            title="樓層數請於「1. 設定樓層」調整"
+          >
+            × {floor.multiplier} 層
+          </span>
         </div>
 
         {/* Right: PDF Basemap Overlay + AI Audit Controls + Segmented [ 🔢 編號模式 | 🏷️ 分類模式 ] Toggle + Optional Close/Exit */}
@@ -6706,10 +6714,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         const displayCode = normalizeCode(selectedMarker.code) || selectedMarker.code;
         const hasSingleOverride = hasMarkerLocalOverride(selectedMarker);
         const effectiveAllocRes = getEffectiveMarkerAllocations(selectedMarker, scheduleDict);
+        const isFloorLocalCodeScope =
+          !floor.is_standard ||
+          (allFloors ? allFloors.filter((f) => f.is_standard).length > 1 : false);
         const activeAllocations: QuoteAllocation[] =
-          markerEditScope === 'single'
-            ? effectiveAllocRes.allocations
-            : dictEntry?.quoteAllocations ?? effectiveAllocRes.allocations;
+          markerEditScope === 'code' && !isFloorLocalCodeScope
+            ? dictEntry?.quoteAllocations ?? effectiveAllocRes.allocations
+            : effectiveAllocRes.allocations;
 
         const floorSameCodeMarkers = floor.markers.filter(
           (m) => (normalizeCode(m.code) || m.code) === displayCode
@@ -6720,12 +6731,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           floorSameCodeMarkers.every((m) => Boolean(m.ignored));
 
         const displayedCategory: DoorCategory =
-          markerEditScope === 'code'
+          markerEditScope === 'code' && !isFloorLocalCodeScope
             ? dictEntry?.category ?? spec.category
             : spec.category;
 
         const handleAllocationsChange = (nextAllocs: QuoteAllocation[]) => {
-          if (markerEditScope === 'single' || !onUpdateScheduleEntry) {
+          if (markerEditScope === 'single' || (!isFloorLocalCodeScope && !onUpdateScheduleEntry)) {
             updateMarker(selectedMarker.id, {
               override_quote_allocations: nextAllocs,
             });
@@ -6733,7 +6744,23 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               'info',
               `✓ 僅更新此處 ${displayCode} 請款品項（共 ${nextAllocs.length} 項）`
             );
-          } else {
+          } else if (isFloorLocalCodeScope) {
+            commitFloorChange((prev) => ({
+              ...prev,
+              markers: prev.markers.map((m) =>
+                (normalizeCode(m.code) || m.code) === displayCode
+                  ? {
+                      ...m,
+                      override_quote_allocations: nextAllocs,
+                    }
+                  : m
+              ),
+            }));
+            onNotify?.(
+              'success',
+              `✓ 已將本圖「${floor.name}」${floorCodeCount} 處 ${displayCode} 更新請款算式（不影響其他樓層）`
+            );
+          } else if (onUpdateScheduleEntry) {
             // Atomically updates schedule_dict AND clears stale per-marker allocation overrides
             onUpdateScheduleEntry(selectedMarker.code, {
               quoteAllocations: nextAllocs,
@@ -6909,7 +6936,25 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           ? `m_${selectedMarker.id}`
                           : `alloc_${displayCode}`,
                     });
-                    if (markerEditScope === 'code' && onUpdateScheduleEntry) {
+                    if (markerEditScope === 'code' && isFloorLocalCodeScope) {
+                      commitFloorChange((prev) => ({
+                        ...prev,
+                        markers: prev.markers.map((m) =>
+                          (normalizeCode(m.code) || m.code) === displayCode
+                            ? {
+                                ...m,
+                                override_category: nextCat,
+                                override_quote_allocations: nextAllocs,
+                                raw_category: undefined,
+                              }
+                            : m
+                        ),
+                      }));
+                      onNotify?.(
+                        'success',
+                        `✓ 已將本圖「${floor.name}」${floorCodeCount} 處 ${displayCode} 改為「${nextCat}」（不影響其他樓層）`
+                      );
+                    } else if (markerEditScope === 'code' && onUpdateScheduleEntry) {
                       // Atomically updates schedule_dict AND clears all per-marker category/allocation overrides across ALL floors
                       onUpdateScheduleEntry(selectedMarker.code, {
                         category: nextCat,
@@ -7154,7 +7199,33 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               const added = onAddCustomCategory(newCatDraft);
               if (!added) return;
               const targetMk = floor.markers.find((m) => m.id === newCatMarkerId);
-              if (targetMk && markerEditScope === 'code' && onUpdateScheduleEntry) {
+              const isFloorLocalNewCat =
+                !floor.is_standard ||
+                (allFloors ? allFloors.filter((f) => f.is_standard).length > 1 : false);
+              if (targetMk && markerEditScope === 'code' && isFloorLocalNewCat) {
+                const displayC = normalizeCode(targetMk.code) || targetMk.code;
+                const nextAllocs = buildDefaultAllocationsForCategory(added, billingItems, {
+                  isWetZone: false,
+                  codePrefix: `fl_${floor.id}_${displayC}`,
+                });
+                const cnt = floor.markers.filter(
+                  (m) => (normalizeCode(m.code) || m.code) === displayC
+                ).length;
+                commitFloorChange((prev) => ({
+                  ...prev,
+                  markers: prev.markers.map((m) =>
+                    (normalizeCode(m.code) || m.code) === displayC
+                      ? {
+                          ...m,
+                          override_category: added,
+                          override_quote_allocations: nextAllocs,
+                          raw_category: undefined,
+                        }
+                      : m
+                  ),
+                }));
+                onNotify?.('success', `✓ 已將本圖 ${cnt} 處 ${displayC} 改為「${added}」`);
+              } else if (targetMk && markerEditScope === 'code' && onUpdateScheduleEntry) {
                 const displayC = normalizeCode(targetMk.code) || targetMk.code;
                 const nextAllocs = buildDefaultAllocationsForCategory(added, billingItems, {
                   isWetZone: false,

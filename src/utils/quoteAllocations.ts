@@ -9,6 +9,7 @@ import type {
   WorkspaceState,
 } from '../types/project';
 import { findScheduleEntry } from './codeUtils';
+import { getStandardFloors, withSyncedFloors } from './floorHelpers';
 
 export const SQM_TO_CAI = 10.89;
 
@@ -473,12 +474,17 @@ export function applyDefaultAllocationsToWorkspace(
     }),
   });
 
-  return {
-    ...state,
-    schedule_dict: nextSchedule,
-    standard_floor: updateFloorMarkers(state.standard_floor),
-    non_standard_floors: state.non_standard_floors.map(updateFloorMarkers),
-  };
+  const nextStdFloors = getStandardFloors(state).map(updateFloorMarkers);
+  const nextNonStdFloors = state.non_standard_floors.map(updateFloorMarkers);
+
+  return withSyncedFloors(
+    {
+      ...state,
+      schedule_dict: nextSchedule,
+    },
+    nextStdFloors,
+    nextNonStdFloors
+  );
 }
 
 /**

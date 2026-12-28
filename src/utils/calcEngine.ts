@@ -21,6 +21,7 @@ import type {
 import { getBillingSourceValue } from './billingSources';
 import { isDefaultCategory } from './categories';
 import { findScheduleEntry, normalizeCode } from './codeUtils';
+import { getStandardFloors } from './floorHelpers';
 import { isPublicUnit, resolveUnitFromZones } from './geometry';
 import {
   allocationMatchesBillingItem,
@@ -166,42 +167,65 @@ export function computeFloorBathStats(
  * Pure frontend calculation engine mirroring the desktop CAD silicone estimator.
  */
 export function calculateProject(state: WorkspaceState): ComputedProjectResult {
-  const stdFloor = state.standard_floor;
-  const activeFloors: FloorPlanData[] = [];
-  if (stdFloor.enabled && stdFloor.multiplier > 0) {
-    activeFloors.push(stdFloor);
-  }
-  for (const fl of state.non_standard_floors) {
-    if (fl.enabled && fl.multiplier > 0) {
-      activeFloors.push(fl);
-    }
-  }
-
-  // 1. Standard floor unit & bathroom distribution (respecting ignored baths & manual bath overrides)
-  const stdBathStats = computeFloorBathStats(
-    stdFloor,
-    state.schedule_dict,
-    state.units_list
+  const stdFloors = getStandardFloors(state);
+  const enabledStdFloors = stdFloors.filter((fl) => fl.enabled && fl.multiplier > 0);
+  const enabledNonStdFloors = state.non_standard_floors.filter(
+    (fl) => fl.enabled && fl.multiplier > 0
   );
-  const {
-    bathsPerFloor: bathsPerStdFloor,
-    unitBathDistribution,
-    residentialUnitsSet,
-    toiletDoorsPerFloor: toiletDoorsPerStdFloor,
-  } = stdBathStats;
+  const activeFloors: FloorPlanData[] = [...enabledStdFloors, ...enabledNonStdFloors];
+
+  // 1. Standard floor unit & bathroom distribution (respecting single & multi-standard floors)
+  const stdStatsMap = new Map<string, ReturnType<typeof computeFloorBathStats>>();
+  for (const fl of enabledStdFloors) {
+    stdStatsMap.set(fl.id, computeFloorBathStats(fl, state.schedule_dict, state.units_list));
+  }
 
   // Non-standard extra bathrooms (respecting deleted & manual overrides)
   let nonStdTotalBaths = 0;
-  for (const fl of state.non_standard_floors) {
-    if (!fl.enabled || fl.multiplier <= 0) continue;
+  for (const fl of enabledNonStdFloors) {
     const flStats = computeFloorBathStats(fl, state.schedule_dict, state.units_list);
     nonStdTotalBaths += flStats.bathsPerFloor * fl.multiplier;
   }
 
-  const autoStdFloors = stdFloor.enabled ? Math.max(0, stdFloor.multiplier) : 0;
-  const autoUnitsPerFloor = Math.max(1, residentialUnitsSet.size);
-  const autoTotalUnits = autoUnitsPerFloor * autoStdFloors;
-  const autoTotalBaths = bathsPerStdFloor * autoStdFloors + nonStdTotalBaths;
+  const autoStdFloors = enabledStdFloors.reduce(
+    (sum, fl) => sum + Math.max(0, fl.multiplier),
+    0
+  );
+
+  let autoUnitsPerFloor = 1;
+  let bathsPerStdFloor = 0;
+  let autoTotalUnits = 0;
+  let autoTotalBaths = nonStdTotalBaths;
+  let unitBathDistribution: Record<string, number> = {};
+  let toiletDoorsPerStdFloor = 0;
+
+  if (enabledStdFloors.length === 1) {
+    const primaryStats = stdStatsMap.get(enabledStdFloors[0].id)!;
+    bathsPerStdFloor = primaryStats.bathsPerFloor;
+    unitBathDistribution = primaryStats.unitBathDistribution;
+    toiletDoorsPerStdFloor = primaryStats.toiletDoorsPerFloor;
+    autoUnitsPerFloor = Math.max(1, primaryStats.residentialUnitsSet.size);
+    autoTotalUnits = autoUnitsPerFloor * autoStdFloors;
+    autoTotalBaths = bathsPerStdFloor * autoStdFloors + nonStdTotalBaths;
+  } else if (enabledStdFloors.length > 1) {
+    const primaryStats = stdStatsMap.get(enabledStdFloors[0].id)!;
+    unitBathDistribution = primaryStats.unitBathDistribution;
+    toiletDoorsPerStdFloor = primaryStats.toiletDoorsPerFloor;
+    let stdTotalBaths = 0;
+    for (const fl of enabledStdFloors) {
+      const st = stdStatsMap.get(fl.id)!;
+      const mult = Math.max(0, fl.multiplier);
+      autoTotalUnits += Math.max(1, st.residentialUnitsSet.size) * mult;
+      stdTotalBaths += st.bathsPerFloor * mult;
+    }
+    autoUnitsPerFloor = autoStdFloors > 0 ? roundTo(autoTotalUnits / autoStdFloors, 2) : 1;
+    bathsPerStdFloor = autoStdFloors > 0 ? roundTo(stdTotalBaths / autoStdFloors, 2) : 0;
+    autoTotalBaths = stdTotalBaths + nonStdTotalBaths;
+  } else {
+    const resUnitsCount = state.units_list.filter((u) => !isPublicUnit(u)).length;
+    autoUnitsPerFloor = Math.max(1, resUnitsCount);
+  }
+
   const autoTotalKitchens = autoTotalUnits; // 預設每戶 1 廚
 
   const ov = state.space_base_overrides ?? {};
@@ -223,6 +247,13 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         : autoTotalBaths;
   const total_kitchens =
     ov.total_kitchens != null ? ov.total_kitchens : total_units;
+
+  const getEffectiveFloorMult = (floor: FloorPlanData): number => {
+    if (floor.is_standard) {
+      return enabledStdFloors.length === 1 ? standard_floors : Math.max(0, floor.multiplier);
+    }
+    return Math.max(0, floor.multiplier);
+  };
 
   const space_bases: ComputedSpaceBases = {
     standard_floors,
@@ -290,7 +321,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   }
 
   for (const floor of activeFloors) {
-    const floorMult = floor.is_standard ? standard_floors : floor.multiplier;
+    const floorMult = getEffectiveFloorMult(floor);
     if (floorMult <= 0) continue;
     activeFloorsTotalMult += floorMult;
 
@@ -527,13 +558,18 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     if (!item.enabled) continue;
 
     if (item.kind.startsWith('cad_')) {
+      const isMultiStd = enabledStdFloors.length > 1;
       const rowMap = new Map<
+        string,
+        AllocationMatrixRow & { _overrideMarkerIds: Set<string> }
+      >();
+      const firstRowByBaseKey = new Map<
         string,
         AllocationMatrixRow & { _overrideMarkerIds: Set<string> }
       >();
 
       for (const floor of activeFloors) {
-        const floorMult = floor.is_standard ? standard_floors : floor.multiplier;
+        const floorMult = getEffectiveFloorMult(floor);
         if (floorMult <= 0) continue;
 
         for (const marker of floor.markers) {
@@ -560,38 +596,43 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
               alloc.perimeterMode
             );
             // Separate per-marker override rows cleanly so e.g. `W1` and `W1 (局部客製)` never collide!
-            const rowKey = `${normCode}__${spec.category}__${spec.width}__${spec.height}__${alloc.perimeterMode}__${alloc.multiplier}__${isOverride ? 'ov' : 'base'}`;
-            let row = rowMap.get(rowKey);
-            if (!row) {
-              const initUnits: Record<string, number> = {};
-              for (const u of residentialUnits) initUnits[u] = 0;
-              row = {
-                key: rowKey,
-                code: normCode,
-                label: entry?.label || spec.category,
-                category: spec.category,
-                height: spec.height,
-                width: spec.width,
-                perimeterMode: alloc.perimeterMode,
-                singleSize,
-                multiplier: alloc.multiplier,
-                unitCounts: initUnits,
-                publicCount: 0,
-                nonStandardCount: 0,
-                perFloorCount: 0,
-                floors: standard_floors,
-                totalQty: 0,
-                totalMeasure: 0,
-                isPerMarkerOverride: isOverride,
-                _overrideMarkerIds: new Set<string>(),
-              };
-              rowMap.set(rowKey, row);
-            }
-            if (isOverride) {
-              row._overrideMarkerIds.add(marker.id);
-            }
+            const baseKey = `${normCode}__${spec.category}__${spec.width}__${spec.height}__${alloc.perimeterMode}__${alloc.multiplier}__${isOverride ? 'ov' : 'base'}`;
 
             if (floor.is_standard) {
+              const rowKey = isMultiStd ? `${floor.id}__${baseKey}` : baseKey;
+              let row = rowMap.get(rowKey);
+              if (!row) {
+                const initUnits: Record<string, number> = {};
+                for (const u of residentialUnits) initUnits[u] = 0;
+                const baseLabel = entry?.label || spec.category;
+                row = {
+                  key: rowKey,
+                  code: normCode,
+                  label: isMultiStd ? `${baseLabel} [${floor.name}]` : baseLabel,
+                  category: spec.category,
+                  height: spec.height,
+                  width: spec.width,
+                  perimeterMode: alloc.perimeterMode,
+                  singleSize,
+                  multiplier: alloc.multiplier,
+                  unitCounts: initUnits,
+                  publicCount: 0,
+                  nonStandardCount: 0,
+                  perFloorCount: 0,
+                  floors: floorMult,
+                  totalQty: 0,
+                  totalMeasure: 0,
+                  isPerMarkerOverride: isOverride,
+                  _overrideMarkerIds: new Set<string>(),
+                };
+                rowMap.set(rowKey, row);
+                if (!firstRowByBaseKey.has(baseKey)) {
+                  firstRowByBaseKey.set(baseKey, row);
+                }
+              }
+              if (isOverride) {
+                row._overrideMarkerIds.add(marker.id);
+              }
               if (isPub) {
                 row.publicCount += 1;
               } else {
@@ -599,6 +640,39 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
               }
               row.perFloorCount += 1;
             } else {
+              let row = firstRowByBaseKey.get(baseKey);
+              if (!row) {
+                const rowKey = isMultiStd ? `nonstd__${baseKey}` : baseKey;
+                row = rowMap.get(rowKey);
+                if (!row) {
+                  const initUnits: Record<string, number> = {};
+                  for (const u of residentialUnits) initUnits[u] = 0;
+                  row = {
+                    key: rowKey,
+                    code: normCode,
+                    label: entry?.label || spec.category,
+                    category: spec.category,
+                    height: spec.height,
+                    width: spec.width,
+                    perimeterMode: alloc.perimeterMode,
+                    singleSize,
+                    multiplier: alloc.multiplier,
+                    unitCounts: initUnits,
+                    publicCount: 0,
+                    nonStandardCount: 0,
+                    perFloorCount: 0,
+                    floors: isMultiStd ? 0 : standard_floors,
+                    totalQty: 0,
+                    totalMeasure: 0,
+                    isPerMarkerOverride: isOverride,
+                    _overrideMarkerIds: new Set<string>(),
+                  };
+                  rowMap.set(rowKey, row);
+                }
+              }
+              if (isOverride) {
+                row._overrideMarkerIds.add(marker.id);
+              }
               row.nonStandardCount += floorMult;
             }
           }
@@ -607,7 +681,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
 
       const cadRows: AllocationMatrixRow[] = Array.from(rowMap.values())
         .map((r) => {
-          const totalQty = r.perFloorCount * standard_floors + r.nonStandardCount;
+          const totalQty = r.perFloorCount * r.floors + r.nonStandardCount;
           const totalMeasure = roundTo(r.singleSize * r.multiplier * totalQty, 2);
           return {
             key: r.key,
@@ -623,7 +697,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
             publicCount: r.publicCount,
             nonStandardCount: r.nonStandardCount,
             perFloorCount: r.perFloorCount,
-            floors: standard_floors,
+            floors: r.floors,
             totalQty,
             totalMeasure,
             isPerMarkerOverride: r.isPerMarkerOverride,

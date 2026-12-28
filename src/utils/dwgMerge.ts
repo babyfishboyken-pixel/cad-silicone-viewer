@@ -1,5 +1,6 @@
 import type { FloorPlanData, ScheduleEntry, WorkspaceState } from '../types/project';
 import { findScheduleEntry, normalizeCode } from './codeUtils';
+import { getAllWorkspaceFloors } from './floorHelpers';
 
 /** Width/height tolerance (meters) under which same-name codes are considered identical */
 export const DWG_MERGE_SIZE_TOLERANCE_M = 0.005;
@@ -31,14 +32,11 @@ export function detectDwgMergeConflicts(
   incoming: WorkspaceState
 ): DwgMergeConflictReport {
   const existingFloorNames = new Set<string>(
-    [target.standard_floor, ...target.non_standard_floors]
+    getAllWorkspaceFloors(target)
       .map((f) => String(f?.name || '').trim())
       .filter(Boolean)
   );
-  const incomingFloors: FloorPlanData[] = [
-    incoming.standard_floor,
-    ...incoming.non_standard_floors,
-  ].filter(
+  const incomingFloors: FloorPlanData[] = getAllWorkspaceFloors(incoming).filter(
     (f): f is FloorPlanData =>
       Boolean(f) &&
       (f.markers?.length || 0) + (f.walls?.length || 0) + (f.cadLayers?.length || 0) > 0
@@ -209,9 +207,9 @@ export function mergeParsedDwgIntoProject(
 
   // ---------- 2. Floors: all incoming become non-standard with unique IDs ----------
   const takenFloorNames = new Set<string>(
-    [target.standard_floor, ...target.non_standard_floors].map((f) => f.name)
+    getAllWorkspaceFloors(target).map((f) => f.name)
   );
-  const incomingFloors: FloorPlanData[] = [incoming.standard_floor, ...incoming.non_standard_floors].filter(
+  const incomingFloors: FloorPlanData[] = getAllWorkspaceFloors(incoming).filter(
     (f): f is FloorPlanData => Boolean(f)
   );
 
