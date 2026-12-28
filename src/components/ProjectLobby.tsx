@@ -34,6 +34,7 @@ import {
   Pencil,
   RefreshCw,
   Settings,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { EngineConnectionInfo } from '../services/localEngineApi';
@@ -61,6 +62,7 @@ interface ProjectLobbyProps {
   syncStatus: 'idle' | 'syncing_list' | 'fetching_project' | 'synced' | 'offline';
   refreshingList: boolean;
   openingProjectId: string | null;
+  deletingProjectId?: string | null;
   engineInfo: EngineConnectionInfo;
   isEngineOnline: boolean;
   editingProjectId?: string | null;
@@ -69,6 +71,7 @@ interface ProjectLobbyProps {
   onOpenProject: (cardId: string) => void;
   onReorderProjects: (orderedIds: string[]) => void;
   onRenameProject: (oldId: string, newName: string) => Promise<boolean>;
+  onRequestDeleteProject: (card: LobbyProjectCard) => void;
   onRefreshList: () => void;
   onOpenSettings: () => void;
 }
@@ -111,10 +114,12 @@ interface CardContentProps {
   card: LobbyProjectCard;
   isEditing: boolean;
   isSavingRename: boolean;
+  isDeleting: boolean;
   renameDraft: string;
   isOpening: boolean;
   isOverlay?: boolean;
   onStartEdit: () => void;
+  onRequestDelete: () => void;
   onRenameDraftChange: (v: string) => void;
   onSubmitRename: () => void;
   onCancelRename: () => void;
@@ -124,10 +129,12 @@ const ProjectCardContent: React.FC<CardContentProps> = ({
   card,
   isEditing,
   isSavingRename,
+  isDeleting,
   renameDraft,
   isOpening,
   isOverlay = false,
   onStartEdit,
+  onRequestDelete,
   onRenameDraftChange,
   onSubmitRename,
   onCancelRename,
@@ -208,21 +215,40 @@ const ProjectCardContent: React.FC<CardContentProps> = ({
 
         <div className="flex items-center gap-1 shrink-0">
           {!card.isDemo && !isEditing && !isOverlay && (
-            <button
-              type="button"
-              onPointerDown={stopAll}
-              onMouseDown={stopAll}
-              onTouchStart={stopAll}
-              onClick={(e) => {
-                e.stopPropagation();
-                onStartEdit();
-              }}
-              aria-label={`編輯案場名稱：${card.name}`}
-              title="編輯案場名稱"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-slate-800/90 border border-transparent hover:border-slate-700 transition cursor-pointer"
-            >
-              <Pencil className="w-3.5 h-3.5" />
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onPointerDown={stopAll}
+                onMouseDown={stopAll}
+                onTouchStart={stopAll}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStartEdit();
+                }}
+                aria-label={`編輯案場名稱：${card.name}`}
+                title="編輯案場名稱"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-slate-800/90 border border-transparent hover:border-slate-700 disabled:opacity-40 transition cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onPointerDown={stopAll}
+                onMouseDown={stopAll}
+                onTouchStart={stopAll}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRequestDelete();
+                }}
+                aria-label={`刪除案場：${card.name}`}
+                title="刪除案場"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 border border-transparent hover:border-rose-500/40 disabled:opacity-40 transition cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </>
           )}
           <span
             aria-hidden="true"
@@ -369,12 +395,14 @@ interface SortableProjectCardProps {
   card: LobbyProjectCard;
   isEditing: boolean;
   isSavingRename: boolean;
+  isDeleting: boolean;
   renameDraft: string;
   isOpening: boolean;
   disableInteractions: boolean;
   justDraggedRef: React.MutableRefObject<boolean>;
   onOpen: () => void;
   onStartEdit: () => void;
+  onRequestDelete: () => void;
   onRenameDraftChange: (v: string) => void;
   onSubmitRename: () => void;
   onCancelRename: () => void;
@@ -384,12 +412,14 @@ const SortableProjectCard: React.FC<SortableProjectCardProps> = ({
   card,
   isEditing,
   isSavingRename,
+  isDeleting,
   renameDraft,
   isOpening,
   disableInteractions,
   justDraggedRef,
   onOpen,
   onStartEdit,
+  onRequestDelete,
   onRenameDraftChange,
   onSubmitRename,
   onCancelRename,
@@ -403,7 +433,7 @@ const SortableProjectCard: React.FC<SortableProjectCardProps> = ({
     isDragging,
   } = useSortable({
     id: card.id,
-    disabled: isEditing || disableInteractions,
+    disabled: isEditing || isDeleting || disableInteractions,
   });
 
   const style: React.CSSProperties = {
@@ -445,9 +475,11 @@ const SortableProjectCard: React.FC<SortableProjectCardProps> = ({
         card={card}
         isEditing={isEditing}
         isSavingRename={isSavingRename}
+        isDeleting={isDeleting}
         renameDraft={renameDraft}
         isOpening={isOpening}
         onStartEdit={onStartEdit}
+        onRequestDelete={onRequestDelete}
         onRenameDraftChange={onRenameDraftChange}
         onSubmitRename={onSubmitRename}
         onCancelRename={onCancelRename}
@@ -462,6 +494,7 @@ export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
   syncStatus,
   refreshingList,
   openingProjectId,
+  deletingProjectId = null,
   engineInfo,
   isEngineOnline,
   editingProjectId: controlledEditingId,
@@ -470,6 +503,7 @@ export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
   onOpenProject,
   onReorderProjects,
   onRenameProject,
+  onRequestDeleteProject,
   onRefreshList,
   onOpenSettings,
 }) => {
@@ -749,15 +783,17 @@ export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
                   card={card}
                   isEditing={editingId === card.id}
                   isSavingRename={renamingId === card.id}
+                  isDeleting={deletingProjectId === card.id}
                   renameDraft={editingId === card.id ? renameDraft : ''}
                   isOpening={openingProjectId === card.id}
-                  disableInteractions={Boolean(openingProjectId)}
+                  disableInteractions={Boolean(openingProjectId) || Boolean(deletingProjectId)}
                   justDraggedRef={justDraggedRef}
                   onOpen={() => onOpenProject(card.id)}
                   onStartEdit={() => {
                     setEditingId(card.id);
                     setRenameDraft(card.name);
                   }}
+                  onRequestDelete={() => onRequestDeleteProject(card)}
                   onRenameDraftChange={setRenameDraft}
                   onSubmitRename={() => void handleSubmitRename(card.id)}
                   onCancelRename={() => {
@@ -776,10 +812,12 @@ export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
                   card={activeCard}
                   isEditing={false}
                   isSavingRename={false}
+                  isDeleting={false}
                   renameDraft=""
                   isOpening={false}
                   isOverlay
                   onStartEdit={() => {}}
+                  onRequestDelete={() => {}}
                   onRenameDraftChange={() => {}}
                   onSubmitRename={() => {}}
                   onCancelRename={() => {}}

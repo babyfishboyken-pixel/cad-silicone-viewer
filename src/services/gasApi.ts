@@ -22,18 +22,21 @@ export interface SaveConflictDetails {
   message: string;
   cloud_updated_at: string;
   cloud_source: string;
+  cloud_confirmed_total?: number;
 }
 
 export class SaveConflictError extends Error {
   code = 'CONFLICT' as const;
   cloud_updated_at: string;
   cloud_source: string;
+  cloud_confirmed_total?: number;
 
   constructor(details: SaveConflictDetails) {
     super(details.message || '雲端已有較新版本，請確認是否覆蓋');
     this.name = 'SaveConflictError';
     this.cloud_updated_at = details.cloud_updated_at || '';
     this.cloud_source = details.cloud_source || '其他裝置';
+    this.cloud_confirmed_total = details.cloud_confirmed_total;
   }
 }
 
@@ -166,39 +169,81 @@ function buildGetUrl(baseUrl: string, params: Record<string, string>): string {
   return u.toString();
 }
 
+function markUncertainTransport(err: Error): Error {
+  (err as Error & { isUncertainTransport?: boolean }).isUncertainTransport = true;
+  return err;
+}
+
 /**
  * Mandatory GAS CORS convention:
  * POST uses Content-Type: text/plain;charset=utf-8, JSON.stringify body, redirect: 'follow'.
  */
-async function gasPost<T>(config: GasConfig, body: Record<string, unknown>): Promise<T> {
+async function gasPost<T>(
+  config: GasConfig,
+  body: Record<string, unknown>,
+  timeoutMs = 45000
+): Promise<T> {
   if (!config.url) {
     throw new Error('尚未設定 Google Apps Script 網址');
   }
-  const response = await fetch(config.url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'text/plain;charset=utf-8',
-    },
-    body: JSON.stringify({
-      secret: config.secret,
-      ...body,
-    }),
-    redirect: 'follow',
-  });
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let response: Response;
+  try {
+    response = await fetch(config.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify({
+        secret: config.secret,
+        ...body,
+      }),
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw markUncertainTransport(
+        new Error('雲端請求逾時（未在時間內收到回應，請確認網路狀態或稍後重試）')
+      );
+    }
+    if (err instanceof TypeError) {
+      throw markUncertainTransport(
+        new Error('無法連線至 Google 試算表（網路中斷或連線逾時）')
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
 
   if (!response.ok) {
-    throw new Error(`雲端回應錯誤 (${response.status})`);
+    const statusErr = new Error(
+      `雲端回應錯誤 (HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''})`
+    );
+    if (response.status >= 500) {
+      throw markUncertainTransport(statusErr);
+    }
+    throw statusErr;
   }
   const text = await response.text();
   try {
     const json = JSON.parse(text);
     if (json && json.ok === false) {
       if (json.code === 'CONFLICT') {
+        const rawTotal = json.cloud_confirmed_total ?? json.cloudConfirmedTotal;
+        const parsedTotal =
+          rawTotal !== undefined && rawTotal !== null && Number.isFinite(Number(rawTotal))
+            ? Number(rawTotal)
+            : undefined;
         throw new SaveConflictError({
           code: 'CONFLICT',
           message: String(json.message || '雲端已有較新版本，請確認是否覆蓋'),
-          cloud_updated_at: String(json.cloud_updated_at || ''),
-          cloud_source: String(json.cloud_source || ''),
+          cloud_updated_at: String(json.cloud_updated_at || json.cloudUpdatedAt || ''),
+          cloud_source: String(json.cloud_source || json.cloudSource || ''),
+          ...(parsedTotal !== undefined ? { cloud_confirmed_total: parsedTotal } : {}),
         });
       }
       throw new Error(json.error || json.message || 'GAS 處理失敗');
@@ -212,7 +257,11 @@ async function gasPost<T>(config: GasConfig, body: Record<string, unknown>): Pro
   }
 }
 
-async function gasGet<T>(config: GasConfig, params: Record<string, string>): Promise<T> {
+async function gasGet<T>(
+  config: GasConfig,
+  params: Record<string, string>,
+  timeoutMs = 30000
+): Promise<T> {
   if (!config.url) {
     throw new Error('尚未設定 Google Apps Script 網址');
   }
@@ -220,12 +269,40 @@ async function gasGet<T>(config: GasConfig, params: Record<string, string>): Pro
     ...params,
     secret: config.secret,
   });
-  const response = await fetch(url, {
-    method: 'GET',
-    redirect: 'follow',
-  });
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw markUncertainTransport(
+        new Error('雲端請求逾時（未在時間內收到回應，請確認網路狀態或稍後重試）')
+      );
+    }
+    if (err instanceof TypeError) {
+      throw markUncertainTransport(
+        new Error('無法連線至 Google 試算表（網路中斷或連線逾時）')
+      );
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+
   if (!response.ok) {
-    throw new Error(`雲端回應錯誤 (${response.status})`);
+    const statusErr = new Error(
+      `雲端回應錯誤 (HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''})`
+    );
+    if (response.status >= 500) {
+      throw markUncertainTransport(statusErr);
+    }
+    throw statusErr;
   }
   const text = await response.text();
   try {
@@ -447,6 +524,8 @@ export async function saveProjectToCloud(
   options?: {
     expected_updated_at?: string;
     force_overwrite?: boolean;
+    client_save_id?: string;
+    device_id?: string;
   }
 ): Promise<{
   ok: boolean;
@@ -457,13 +536,17 @@ export async function saveProjectToCloud(
   updated_at?: string;
   summary?: Record<string, unknown>;
 }> {
+  const isForce = options?.force_overwrite === true;
   return gasPost(config, {
     action: 'save_project',
     payload,
-    ...(options?.expected_updated_at
-      ? { expected_updated_at: options.expected_updated_at }
-      : {}),
-    ...(options?.force_overwrite ? { force_overwrite: true } : {}),
+    ...(isForce
+      ? { force_overwrite: true, forceOverwrite: true }
+      : options?.expected_updated_at
+        ? { expected_updated_at: options.expected_updated_at }
+        : {}),
+    ...(options?.client_save_id ? { client_save_id: options.client_save_id } : {}),
+    ...(options?.device_id ? { device_id: options.device_id } : {}),
   });
 }
 
@@ -541,10 +624,19 @@ export async function deleteProjectInCloud(
   config: GasConfig,
   projectName: string
 ): Promise<{ ok: boolean; message?: string }> {
-  return gasPost(config, {
+  const cleanName = String(projectName || '').trim();
+  if (!cleanName) {
+    throw new Error('案場名稱不可為空，無法刪除');
+  }
+  const res = await gasPost<{ ok: boolean; message?: string }>(config, {
     action: 'delete_project',
-    project_name: projectName,
+    project_name: cleanName,
+    id: cleanName,
   });
+  if (!res || res.ok !== true) {
+    throw new Error(res?.message || '雲端刪除失敗（未收到確認回應）');
+  }
+  return res;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {

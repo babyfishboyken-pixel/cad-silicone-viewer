@@ -45,6 +45,7 @@ import {
   normalizeWorkflowProgress,
 } from './floorHelpers';
 import { applyDefaultAllocationsToWorkspace } from './quoteAllocations';
+import { getDeviceIdentity } from './syncUtils';
 
 // =========================================================================
 // Category mapping between desktop cad-silicone-calc (English roles) & viewer (Chinese DoorCategory)
@@ -1965,10 +1966,13 @@ export function buildGasSavePayload(
     },
   };
 
+  const device = getDeviceIdentity();
+
   return {
     project_id: state.project_id,
     project_name: state.project_name,
-    source: '手機雲端工作台',
+    source: device.label,
+    device_id: device.deviceId,
     updated_at: new Date().toISOString(),
     summary: {
       ...summary,

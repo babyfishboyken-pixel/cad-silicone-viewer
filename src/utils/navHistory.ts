@@ -9,7 +9,8 @@ export type AppModalKey =
   | 'quote_manager'
   | 'append_conflict'
   | 'save_conflict'
-  | 'rename_project';
+  | 'rename_project'
+  | 'delete_project';
 
 export interface AppHistoryState {
   __cadNav: 1;

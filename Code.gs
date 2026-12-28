@@ -51,6 +51,24 @@ function normalizeTimestamp(val) {
   return String(val).trim();
 }
 
+/** 將時間戳記轉為 epoch 毫秒，供前後端容錯比對（避開格式差異與毫秒誤差） */
+function parseTimestampMs(val) {
+  var s = normalizeTimestamp(val);
+  if (!s) return null;
+  if (/^\d{10,13}$/.test(s)) {
+    var n = Number(s);
+    if (!isNaN(n)) return s.length === 10 ? n * 1000 : n;
+  }
+  if (/^\d{4}[-\/]\d{1,2}[-\/]\d{1,2}\s+\d{1,2}:\d{2}(:\d{2})?$/.test(s)) {
+    var norm = s.replace(/\//g, '-').replace(/\s+/, 'T');
+    if (/^\d{4}-\d{1,2}-\d{1,2}T\d{1,2}:\d{2}$/.test(norm)) norm += ':00';
+    var msTw = Date.parse(norm + '+08:00');
+    return isNaN(msTw) ? null : msTw;
+  }
+  var ms = Date.parse(s);
+  return isNaN(ms) ? null : ms;
+}
+
 function jsonOut(obj) {
   return ContentService
     .createTextOutput(JSON.stringify(obj))
@@ -300,24 +318,40 @@ function doPost(e) {
       payload.name = payload.name || projectName;
 
       const expectedTs = normalizeTimestamp(body.expected_updated_at || body.expectedUpdatedAt);
-      if (expectedTs && !body.force_overwrite && !body.forceOverwrite) {
+      const clientSaveId = String(body.client_save_id || body.clientSaveId || '').trim();
+      const forceFlag = body.force_overwrite === true || body.forceOverwrite === true;
+      if (expectedTs && !forceFlag) {
         const existingMeta = findSysRowMeta(sheets.sys, projectName);
-        if (existingMeta && existingMeta.updatedAt && existingMeta.updatedAt !== expectedTs) {
-          const existingPayload = loadChunkedRecord(sheets.sys, projectName);
-          return jsonOut({
-            ok: false,
-            code: 'CONFLICT',
-            message: '雲端已有較新版本，請確認是否載入最新版或強制覆蓋',
-            cloud_updated_at: existingMeta.updatedAt,
-            cloudUpdatedAt: existingMeta.updatedAt,
-            cloud_source: String((existingPayload && existingPayload.source) || '其他裝置')
-          });
+        if (existingMeta && existingMeta.updatedAt) {
+          const existingMs = parseTimestampMs(existingMeta.updatedAt);
+          const expectedMs = parseTimestampMs(expectedTs);
+          const isDiff = (existingMs !== null && expectedMs !== null)
+            ? Math.abs(existingMs - expectedMs) > 1000
+            : (existingMeta.updatedAt !== expectedTs);
+          if (isDiff) {
+            const existingPayload = loadChunkedRecord(sheets.sys, projectName);
+            const isIdempotentRetry = clientSaveId && existingPayload && String(existingPayload.last_client_save_id || '') === clientSaveId;
+            if (!isIdempotentRetry) {
+              return jsonOut({
+                ok: false,
+                code: 'CONFLICT',
+                message: '雲端已有較新版本，請確認是否載入最新版或強制覆蓋',
+                cloud_updated_at: existingMeta.updatedAt,
+                cloudUpdatedAt: existingMeta.updatedAt,
+                cloud_source: String((existingPayload && existingPayload.source) || '其他裝置'),
+                cloud_confirmed_total: Number((existingPayload && existingPayload.summary && existingPayload.summary.confirmed_total) || 0)
+              });
+            }
+          }
         }
       }
 
       const ts = nowIso();
       payload.updatedAt = ts;
       payload.updated_at = ts;
+      if (clientSaveId) {
+        payload.last_client_save_id = clientSaveId;
+      }
       payload.source = payload.source || (action === 'sync_project' ? '電腦本機推播' : '手機/雲端工作台編輯');
       recalcPayloadSummary(payload);
 

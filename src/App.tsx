@@ -17,6 +17,7 @@ import { AiAuditCenterDrawer } from './components/AiAuditCenterDrawer';
 import { BillingTab, type AllocationRuleUpdateParams } from './components/BillingTab';
 import type { HotspotAllocationToggleParams } from './components/BillingHotspotDrawer';
 import { DwgImportModal, type DwgBatchImportResult } from './components/DwgImportModal';
+import { DeleteProjectConfirmModal } from './components/DeleteProjectConfirmModal';
 import {
   detectDwgMergeConflicts,
   mergeParsedDwgIntoProject,
@@ -138,6 +139,18 @@ import {
   buildGasSavePayload,
 } from './utils/cloudAdapter';
 import {
+  areTimestampsEquivalent,
+  clearAllUncertainSelfSaves,
+  clearUncertainSelfSave,
+  formatTaiwanDateTime,
+  formatTimeDiffLabel,
+  generateClientSaveId,
+  getDeviceIdentity,
+  isCloudTimestampNewer,
+  isLikelyOwnUncertainSave,
+  recordUncertainSelfSave,
+} from './utils/syncUtils';
+import {
   createDemoWorkspace,
   DEFAULT_TEMPLATES,
 } from './utils/demoData';
@@ -219,6 +232,11 @@ export function App() {
   workspaceRef.current = workspace;
   const lastSyncedUpdatedAtRef = useRef(lastSyncedUpdatedAt);
   lastSyncedUpdatedAtRef.current = lastSyncedUpdatedAt;
+  const setBaseUpdatedAt = useCallback((ts: string) => {
+    const clean = String(ts || '').trim();
+    lastSyncedUpdatedAtRef.current = clean;
+    setLastSyncedUpdatedAt(clean);
+  }, []);
   const autoSaveTimerRef = useRef<number | null>(null);
   const savingInFlightRef = useRef(false);
   const inFlightSavePromiseRef = useRef<Promise<boolean> | null>(null);
@@ -259,9 +277,21 @@ export function App() {
   const [saveConflict, setSaveConflict] = useState<{
     cloud_updated_at: string;
     cloud_source: string;
+    cloud_confirmed_total?: number;
+    local_base_updated_at: string;
+    local_total: number;
     message: string;
     pendingState: WorkspaceState;
   } | null>(null);
+  const [conflictModalError, setConflictModalError] = useState<string | null>(null);
+  const [reloadingConflictLatest, setReloadingConflictLatest] = useState(false);
+
+  // Lobby delete project confirmation modal state
+  const [pendingDeleteCard, setPendingDeleteCard] = useState<LobbyProjectCard | null>(null);
+  const [deletingLobbyProjectId, setDeletingLobbyProjectId] = useState<string | null>(null);
+  const [deleteProjectError, setDeleteProjectError] = useState<string | null>(null);
+  const deletingLobbyProjectRef = useRef<string | null>(null);
+  deletingLobbyProjectRef.current = deletingLobbyProjectId;
 
   // Single-shot zero-polling engine connection status (🟢 online / 🟠 offline)
   const [engineInfo, setEngineInfo] = useState<EngineConnectionInfo>({
@@ -414,11 +444,18 @@ export function App() {
         if (!open && !forcingOverwriteRef.current) {
           conflictActiveRef.current = false;
           setSaveConflict(null);
+          setConflictModalError(null);
           setAutoSavePausedByConflict(true);
         }
         break;
       case 'rename_project':
         if (!open) setLobbyEditingProjectId(null);
+        break;
+      case 'delete_project':
+        if (!open && !deletingLobbyProjectRef.current) {
+          setPendingDeleteCard(null);
+          setDeleteProjectError(null);
+        }
         break;
     }
   }, []);
@@ -465,6 +502,11 @@ export function App() {
     if (!forcingOverwriteRef.current) {
       conflictActiveRef.current = false;
       setSaveConflict(null);
+      setConflictModalError(null);
+    }
+    if (!deletingLobbyProjectRef.current) {
+      setPendingDeleteCard(null);
+      setDeleteProjectError(null);
     }
   }, []);
 
@@ -793,7 +835,7 @@ export function App() {
         };
 
         if (list.length === 0) {
-          setLastSyncedUpdatedAt('');
+          setBaseUpdatedAt('');
           setIsDemoMode(false);
           setCloudNewerNotice(null);
           setSyncStatus('synced');
@@ -810,7 +852,10 @@ export function App() {
           if (cloudMeta) {
             const cloudTs = (cloudMeta.updated_at || '').trim();
             const localTs = (cachedDisplayed.updatedAt || '').trim();
-            const hasVersionDiff = Boolean(cloudTs) && cloudTs !== localTs;
+            const hasVersionDiff =
+              Boolean(cloudTs) &&
+              (isCloudTimestampNewer(cloudTs, localTs) ||
+                !areTimestampsEquivalent(cloudTs, localTs));
 
             if (!hasVersionDiff) {
               // Exact timestamp match: ZERO extra geometry download!
@@ -839,7 +884,7 @@ export function App() {
                 });
               } else {
                 setWorkspace(ws);
-                setLastSyncedUpdatedAt(ts);
+                setBaseUpdatedAt(ts);
                 setIsDemoMode(false);
                 setHasUnsavedChanges(false);
                 setCloudNewerNotice(null);
@@ -866,10 +911,11 @@ export function App() {
           const existingCache = await getCachedProject(targetId);
           if (
             existingCache &&
-            (!targetMeta.updated_at || existingCache.updatedAt === targetMeta.updated_at)
+            (!targetMeta.updated_at ||
+              areTimestampsEquivalent(existingCache.updatedAt, targetMeta.updated_at))
           ) {
             setWorkspace(existingCache.workspace);
-            setLastSyncedUpdatedAt(existingCache.updatedAt);
+            setBaseUpdatedAt(existingCache.updatedAt);
             setIsDemoMode(false);
             setHasUnsavedChanges(false);
             setCloudNewerNotice(null);
@@ -885,7 +931,7 @@ export function App() {
 
         const { ws, ts } = await loadSingleProjectFromCloudOrLegacy(targetId, targetMeta);
         setWorkspace(ws);
-        setLastSyncedUpdatedAt(ts);
+        setBaseUpdatedAt(ts);
         setIsDemoMode(false);
         setHasUnsavedChanges(false);
         setCloudNewerNotice(null);
@@ -1165,7 +1211,7 @@ export function App() {
         const nextWs = syncCustomCategoriesAndBilling(finalWs);
         workspaceRef.current = nextWs;
         setWorkspace(nextWs);
-        setLastSyncedUpdatedAt('');
+        setBaseUpdatedAt('');
         setIsDemoMode(false);
         setActiveLoadedProjectKey(nextWs.project_name);
         setActiveStandardFloorId(null);
@@ -1249,8 +1295,13 @@ export function App() {
   };
 
   // On-Demand Project Switching: Instant IndexedDB cache hit if version matches, otherwise single `?action=get&id=`
-  const handleSelectProject = async (projectName: string): Promise<boolean> => {
+  const handleSelectProject = async (
+    projectName: string,
+    options?: { forceFetchFromCloud?: boolean }
+  ): Promise<boolean> => {
+    const forceFetchFromCloud = Boolean(options?.forceFetchFromCloud);
     if (
+      !forceFetchFromCloud &&
       activeLoadedProjectKeyRef.current !== null &&
       projectName !== workspaceRef.current.project_name &&
       !isDemoMode &&
@@ -1274,6 +1325,7 @@ export function App() {
     pendingDirtyRef.current = false;
     conflictActiveRef.current = false;
     setSaveConflict(null);
+    setConflictModalError(null);
     setAutoSavePausedByConflict(false);
     setForcingOverwrite(false);
     setAutoSaveError(null);
@@ -1282,7 +1334,7 @@ export function App() {
       const demoWs = createDemoWorkspace();
       workspaceRef.current = demoWs;
       setWorkspace(demoWs);
-      setLastSyncedUpdatedAt('');
+      setBaseUpdatedAt('');
       setIsDemoMode(true);
       setHasUnsavedChanges(false);
       setAutoSaveState('idle');
@@ -1296,15 +1348,19 @@ export function App() {
     setCloudNewerNotice(null);
     saveLastActiveProjectId(projectName);
 
-    const listMeta = projects.find((p) => p.project_name === projectName);
+    const listMeta = projectsRef.current.find((p) => p.project_name === projectName);
     const cloudTs = (listMeta?.updated_at || '').trim();
 
+    if (forceFetchFromCloud) {
+      await deleteCachedProject(projectName);
+    }
+
     // 1. Check IndexedDB cache first -> 0-second switch with ZERO network traffic when up-to-date!
-    const cached = await getCachedProject(projectName);
-    if (cached && (!cloudTs || cached.updatedAt === cloudTs)) {
+    const cached = forceFetchFromCloud ? null : await getCachedProject(projectName);
+    if (cached && (!cloudTs || areTimestampsEquivalent(cached.updatedAt, cloudTs))) {
       workspaceRef.current = cached.workspace;
       setWorkspace(cached.workspace);
-      setLastSyncedUpdatedAt(cached.updatedAt || cloudTs);
+      setBaseUpdatedAt(cached.updatedAt || cloudTs);
       setIsDemoMode(false);
       setHasUnsavedChanges(false);
       setSyncStatus('synced');
@@ -1316,16 +1372,32 @@ export function App() {
       return true;
     }
 
-    // 2. Cache miss or stale version -> on-demand download of ONLY this single project
+    // 2. Cache miss, stale version, or force fetch -> on-demand download of ONLY this single project
     setLoadingProject(true);
     setSyncStatus('fetching_project');
     try {
       const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, projectName);
-      const effectiveTs = serverUpdatedAt || cloudTs;
+      const effectiveTs = serverUpdatedAt || cloudTs || ws.updated_at || '';
+      clearUncertainSelfSave(projectName);
       await putCachedProject(projectName, ws, effectiveTs);
+      const freshCalc = calculateProject(ws);
+      setProjects((prev) => {
+        const nextList = prev.map((p) =>
+          p.project_name === projectName
+            ? {
+                ...p,
+                updated_at: effectiveTs,
+                confirmed_total: freshCalc.summary.self_total,
+              }
+            : p
+        );
+        saveCachedProjectListMeta(nextList);
+        return nextList;
+      });
       workspaceRef.current = ws;
       setWorkspace(ws);
-      setLastSyncedUpdatedAt(effectiveTs);
+      setBaseUpdatedAt(effectiveTs);
+      setUndoStack([]);
       setIsDemoMode(false);
       setHasUnsavedChanges(false);
       setSyncStatus('synced');
@@ -1336,11 +1408,11 @@ export function App() {
       showToast('success', `已載入雲端案場：${ws.project_name}`);
       return true;
     } catch (err) {
-      // If offline but stale cache exists, still let user open the cached copy safely!
+      // If offline but stale cache exists (and not forcing fresh reload), still let user open the cached copy safely!
       if (cached) {
         workspaceRef.current = cached.workspace;
         setWorkspace(cached.workspace);
-        setLastSyncedUpdatedAt(cached.updatedAt);
+        setBaseUpdatedAt(cached.updatedAt);
         setIsDemoMode(false);
         setHasUnsavedChanges(false);
         setSyncStatus('offline');
@@ -1361,6 +1433,43 @@ export function App() {
   const handleOpenProjectFromLobby = async (cardId: string) => {
     if (openingProjectId) return;
     if (cardId === activeLoadedProjectKey) {
+      if (cardId !== '__demo__' && !isDemoMode && gasConfig.url) {
+        const listMeta = projectsRef.current.find((p) => p.project_name === cardId);
+        if (
+          listMeta?.updated_at &&
+          isCloudTimestampNewer(listMeta.updated_at, lastSyncedUpdatedAtRef.current)
+        ) {
+          if (!hasUnsavedChangesRef.current) {
+            setOpeningProjectId(cardId);
+            try {
+              const ok = await handleSelectProject(cardId, { forceFetchFromCloud: true });
+              if (ok) {
+                setActiveLoadedProjectKey(cardId);
+                const stdFls = getStandardFloors(workspaceRef.current).filter((f) => f.enabled);
+                const targetStdId = stdFls[0]?.id ?? null;
+                setActiveStandardFloorId(targetStdId);
+                setAppView('workspace');
+                pushNavState({
+                  kind: 'workspace',
+                  projectId: cardId,
+                  step: activeTab,
+                  floorId: targetStdId,
+                  inspectFloorId: null,
+                  modal: null,
+                });
+              }
+            } finally {
+              setOpeningProjectId(null);
+            }
+            return;
+          }
+          setCloudNewerNotice({
+            projectId: cardId,
+            cloudUpdatedAt: listMeta.updated_at,
+            cloudSource: listMeta.source || '其他裝置',
+          });
+        }
+      }
       const stdFls = getStandardFloors(workspaceRef.current).filter((f) => f.enabled);
       const targetStdId =
         stdFls.find((f) => f.id === activeStandardFloorId)?.id ?? stdFls[0]?.id ?? null;
@@ -1502,9 +1611,14 @@ export function App() {
         setQuoteManagerOpen(targetModal === 'quote_manager');
         if (targetModal !== 'append_conflict') setPendingAppendConflict(null);
         if (targetModal !== 'rename_project') setLobbyEditingProjectId(null);
+        if (targetModal !== 'delete_project' && !deletingLobbyProjectRef.current) {
+          setPendingDeleteCard(null);
+          setDeleteProjectError(null);
+        }
         if (targetModal !== 'save_conflict' && !forcingOverwriteRef.current) {
           conflictActiveRef.current = false;
           setSaveConflict(null);
+          setConflictModalError(null);
         }
 
         if (raw.kind === 'lobby') {
@@ -1749,8 +1863,7 @@ export function App() {
       if (isTargetActive) {
         setWorkspace(finalWorkspace);
         setActiveLoadedProjectKey(newName);
-        lastSyncedUpdatedAtRef.current = newTs;
-        setLastSyncedUpdatedAt(newTs);
+        setBaseUpdatedAt(newTs);
         setHasUnsavedChanges(false);
         setAutoSaveState('synced');
       }
@@ -1787,7 +1900,7 @@ export function App() {
   const handleRefreshProject = async () => {
     if (isDemoMode || !gasConfig.url) {
       setWorkspace(createDemoWorkspace());
-      setLastSyncedUpdatedAt('');
+      setBaseUpdatedAt('');
       setHasUnsavedChanges(false);
       setCloudNewerNotice(null);
       showToast('info', '已重設範例案場資料');
@@ -1809,9 +1922,10 @@ export function App() {
     try {
       const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, targetId);
       const effectiveTs = serverUpdatedAt || cloudNewerNotice.cloudUpdatedAt;
+      clearUncertainSelfSave(targetId);
       await putCachedProject(targetId, ws, effectiveTs);
       setWorkspace(ws);
-      setLastSyncedUpdatedAt(effectiveTs);
+      setBaseUpdatedAt(effectiveTs);
       setHasUnsavedChanges(false);
       setCloudNewerNotice(null);
       setSyncStatus('synced');
@@ -1824,11 +1938,143 @@ export function App() {
     }
   };
 
+  const handleRequestDeleteLobbyProject = useCallback(
+    (card: LobbyProjectCard) => {
+      if (card.isDemo || deletingLobbyProjectRef.current) return;
+      setDeleteProjectError(null);
+      setPendingDeleteCard(card);
+      openModalWithHistory('delete_project');
+    },
+    [openModalWithHistory]
+  );
+
+  const handleCancelDeleteLobbyProject = useCallback(() => {
+    if (deletingLobbyProjectRef.current) return;
+    setDeleteProjectError(null);
+    closeModalWithHistory('delete_project');
+  }, [closeModalWithHistory]);
+
+  const handleConfirmDeleteLobbyProject = useCallback(async () => {
+    const card = pendingDeleteCard;
+    if (!card || card.isDemo || deletingLobbyProjectRef.current) return;
+
+    const targetId = card.id;
+    setDeleteProjectError(null);
+    setDeletingLobbyProjectId(targetId);
+    deletingLobbyProjectRef.current = targetId;
+
+    try {
+      // Unsaved local-only project: remove local references only
+      if (card.isUnsavedLocal) {
+        clearUncertainSelfSave(targetId);
+        const nextOrder = removeProjectFromOrder(targetId);
+        setProjectOrder(nextOrder);
+        removeProjectWorkflowCount(targetId);
+        setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
+        if (activeLoadedProjectKeyRef.current === targetId) {
+          clearAutoSaveTimer();
+          pendingDirtyRef.current = false;
+          conflictActiveRef.current = false;
+          setSaveConflict(null);
+          setConflictModalError(null);
+          setAutoSavePausedByConflict(false);
+          const demoWs = createDemoWorkspace();
+          workspaceRef.current = demoWs;
+          setWorkspace(demoWs);
+          setBaseUpdatedAt('');
+          setIsDemoMode(true);
+          setHasUnsavedChanges(false);
+          setAutoSaveState('idle');
+          setAutoSaveError(null);
+          setActiveLoadedProjectKey(null);
+        }
+        deletingLobbyProjectRef.current = null;
+        setDeletingLobbyProjectId(null);
+        closeModalWithHistory('delete_project');
+        showToast('success', `✓ 已移除本機未儲存案場：${card.name}`);
+        return;
+      }
+
+      if (!gasConfig.url) {
+        throw new Error('尚未設定 Google Apps Script 連線，無法刪除雲端案場');
+      }
+
+      if (activeLoadedProjectKeyRef.current === targetId) {
+        clearAutoSaveTimer();
+        pendingDirtyRef.current = false;
+        if (inFlightSavePromiseRef.current) {
+          try {
+            await inFlightSavePromiseRef.current;
+          } catch {
+            // proceed with explicit user deletion
+          }
+        }
+      }
+
+      // Strictly await cloud confirmation before removing from UI or local cache (no fake delete)
+      await deleteProjectInCloud(gasConfig, targetId);
+
+      await deleteCachedProject(targetId);
+      clearUncertainSelfSave(targetId);
+      setProjects((prev) => {
+        const nextList = prev.filter((p) => p.project_name !== targetId);
+        saveCachedProjectListMeta(nextList);
+        return nextList;
+      });
+      const nextOrder = removeProjectFromOrder(targetId);
+      setProjectOrder(nextOrder);
+      removeProjectWorkflowCount(targetId);
+      setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
+      if (loadLastActiveProjectId() === targetId) {
+        saveLastActiveProjectId('');
+      }
+      if (cloudNewerNotice?.projectId === targetId) {
+        setCloudNewerNotice(null);
+      }
+      if (activeLoadedProjectKeyRef.current === targetId) {
+        conflictActiveRef.current = false;
+        setSaveConflict(null);
+        setConflictModalError(null);
+        setAutoSavePausedByConflict(false);
+        const demoWs = createDemoWorkspace();
+        workspaceRef.current = demoWs;
+        setWorkspace(demoWs);
+        setBaseUpdatedAt('');
+        setIsDemoMode(true);
+        setHasUnsavedChanges(false);
+        setAutoSaveState('idle');
+        setAutoSaveError(null);
+        setActiveLoadedProjectKey(null);
+      }
+
+      deletingLobbyProjectRef.current = null;
+      setDeletingLobbyProjectId(null);
+      closeModalWithHistory('delete_project');
+      showToast('success', `✓ 已從雲端刪除案場：${card.name}（Google Drive 底圖備份已保留）`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '雲端刪除失敗，請確認網路與 GAS 狀態';
+      setDeleteProjectError(msg);
+      showToast('error', `刪除失敗：${msg}`);
+    } finally {
+      deletingLobbyProjectRef.current = null;
+      setDeletingLobbyProjectId(null);
+    }
+  }, [
+    clearAutoSaveTimer,
+    closeModalWithHistory,
+    cloudNewerNotice?.projectId,
+    gasConfig,
+    pendingDeleteCard,
+    setBaseUpdatedAt,
+    showToast,
+  ]);
+
   const handleDeleteCurrentProject = async () => {
     if (isDemoMode || !gasConfig.url) return;
     const targetName = workspace.project_name;
     const res = await deleteProjectInCloud(gasConfig, targetName);
     await deleteCachedProject(targetName);
+    clearUncertainSelfSave(targetName);
     const nextOrder = removeProjectFromOrder(targetName);
     setProjectOrder(nextOrder);
     removeProjectWorkflowCount(targetName);
@@ -1840,7 +2086,7 @@ export function App() {
     saveCachedProjectListMeta(list);
     saveLastActiveProjectId('');
     setWorkspace(createDemoWorkspace());
-    setLastSyncedUpdatedAt('');
+    setBaseUpdatedAt('');
     setIsDemoMode(true);
     setHasUnsavedChanges(false);
     setAutoSaveState('idle');
@@ -1882,6 +2128,8 @@ export function App() {
       const targetState = overrideState ?? workspaceRef.current;
       const freshComputed = calculateProject(targetState);
       const payload = buildGasSavePayload(targetState, freshComputed);
+      const device = getDeviceIdentity();
+      const clientSaveId = generateClientSaveId();
 
       // Expose last generated payload in window for quick debugging/verification
       (window as unknown as Record<string, unknown>).__LAST_SAVE_PAYLOAD__ = payload;
@@ -1898,30 +2146,51 @@ export function App() {
         return true;
       }
 
-      const runSave = async (): Promise<boolean> => {
+      const runSave = async (attempt: number): Promise<boolean> => {
         savingInFlightRef.current = true;
         pendingDirtyRef.current = false;
         setSavingCloud(true);
         if (forceOverwrite) {
           setForcingOverwrite(true);
+          setConflictModalError(null);
         }
         setAutoSaveState('saving');
         setAutoSaveError(null);
+        const startedAtMs = Date.now();
         try {
           const res = await saveProjectToCloud(gasConfig, payload, {
             expected_updated_at: forceOverwrite ? undefined : lastSyncedUpdatedAtRef.current,
             force_overwrite: forceOverwrite,
+            client_save_id: clientSaveId,
+            device_id: device.deviceId,
           });
           const newTs = String(res.updatedAt || res.updated_at || new Date().toISOString()).trim();
+          clearUncertainSelfSave(targetState.project_name);
           if (newTs) {
-            lastSyncedUpdatedAtRef.current = newTs;
-            setLastSyncedUpdatedAt(newTs);
+            setBaseUpdatedAt(newTs);
+          }
+          if (workspaceRef.current.project_name === targetState.project_name && newTs) {
+            workspaceRef.current = {
+              ...workspaceRef.current,
+              updated_at: newTs,
+            };
           }
           setLastCloudSyncDisplay(new Date().toLocaleTimeString('zh-TW', { hour12: false }));
+
+          const hadConflictModal =
+            conflictActiveRef.current || currentHistoryStateRef.current.modal === 'save_conflict';
           conflictActiveRef.current = false;
-          setSaveConflict(null);
           setAutoSavePausedByConflict(false);
+          setConflictModalError(null);
           setCloudNewerNotice(null);
+          if (hadConflictModal) {
+            setForcingOverwrite(false);
+            forcingOverwriteRef.current = false;
+            closeModalWithHistory('save_conflict');
+          } else {
+            setSaveConflict(null);
+          }
+
           if (!pendingDirtyRef.current) {
             setHasUnsavedChanges(false);
             setSyncStatus('synced');
@@ -1951,6 +2220,7 @@ export function App() {
                     ? {
                         ...p,
                         updated_at: newTs,
+                        source: device.label,
                         confirmed_total: freshComputed.summary.self_total,
                       }
                     : p
@@ -1959,6 +2229,7 @@ export function App() {
                   {
                     project_name: targetState.project_name,
                     updated_at: newTs,
+                    source: device.label,
                     confirmed_total: freshComputed.summary.self_total,
                   },
                   ...prev,
@@ -1975,6 +2246,34 @@ export function App() {
           return true;
         } catch (err) {
           if (err instanceof SaveConflictError) {
+            // Auto-heal once when conflict is merely timestamp format/ms jitter or own timed-out write
+            if (!forceOverwrite && attempt === 0) {
+              if (areTimestampsEquivalent(err.cloud_updated_at, lastSyncedUpdatedAtRef.current, 1000)) {
+                setBaseUpdatedAt(err.cloud_updated_at);
+                return runSave(1);
+              }
+              if (
+                isLikelyOwnUncertainSave(
+                  targetState.project_name,
+                  err.cloud_updated_at,
+                  err.cloud_source
+                )
+              ) {
+                clearUncertainSelfSave(targetState.project_name);
+                setBaseUpdatedAt(err.cloud_updated_at);
+                return runSave(1);
+              }
+            }
+
+            if (forceOverwrite) {
+              const forceErrMsg = `強制覆蓋未通過伺服器檢查：${err.message}`;
+              setConflictModalError(forceErrMsg);
+              setAutoSaveState('error');
+              setAutoSaveError(forceErrMsg);
+              showToast('error', forceErrMsg);
+              return false;
+            }
+
             conflictActiveRef.current = true;
             pendingDirtyRef.current = false;
             clearAutoSaveTimer();
@@ -1983,17 +2282,69 @@ export function App() {
             setSavingCloud(false);
             setForcingOverwrite(false);
             setAutoSavePausedByConflict(true);
+            setConflictModalError(null);
+
+            const knownMeta = projectsRef.current.find(
+              (p) => p.project_name === targetState.project_name
+            );
+            const initialCloudTotal =
+              err.cloud_confirmed_total !== undefined
+                ? err.cloud_confirmed_total
+                : knownMeta?.confirmed_total;
+
             setSaveConflict({
               cloud_updated_at: err.cloud_updated_at,
               cloud_source: err.cloud_source,
+              cloud_confirmed_total: initialCloudTotal,
+              local_base_updated_at: lastSyncedUpdatedAtRef.current,
+              local_total: freshComputed.summary.self_total,
               message: err.message,
               pendingState: targetState,
             });
             openModalWithHistory('save_conflict');
             setAutoSaveState('error');
             setAutoSaveError('雲端已有較新版本，請確認是否覆蓋');
+
+            if (err.cloud_confirmed_total === undefined) {
+              void fetchProjectList(gasConfig)
+                .then(({ projects: latestList }) => {
+                  setProjects(latestList);
+                  saveCachedProjectListMeta(latestList);
+                  const latestMeta = latestList.find(
+                    (p) => p.project_name === targetState.project_name
+                  );
+                  if (!latestMeta) return;
+                  setSaveConflict((prev) =>
+                    prev && prev.pendingState.project_name === targetState.project_name
+                      ? {
+                          ...prev,
+                          cloud_confirmed_total:
+                            latestMeta.confirmed_total ?? prev.cloud_confirmed_total,
+                          cloud_updated_at: latestMeta.updated_at || prev.cloud_updated_at,
+                          cloud_source: latestMeta.source || prev.cloud_source,
+                        }
+                      : prev
+                  );
+                })
+                .catch(() => {
+                  // ignore background metadata refresh failure
+                });
+            }
           } else {
             const msg = err instanceof Error ? err.message : '儲存至雲端失敗';
+            if ((err as { isUncertainTransport?: boolean })?.isUncertainTransport) {
+              recordUncertainSelfSave({
+                projectName: targetState.project_name,
+                deviceId: device.deviceId,
+                sourceLabel: device.label,
+                clientSaveId,
+                baseUpdatedAt: lastSyncedUpdatedAtRef.current,
+                startedAtMs,
+              });
+            }
+            if (forceOverwrite) {
+              setConflictModalError(`強制覆蓋失敗：${msg}`);
+            }
             setAutoSaveState('error');
             setAutoSaveError(msg);
             showToast('error', msg);
@@ -2013,12 +2364,88 @@ export function App() {
         }
       };
 
-      const p = runSave();
+      const p = runSave(0);
       inFlightSavePromiseRef.current = p;
       return p;
     },
-    [clearAutoSaveTimer, isDemoMode, gasConfig, showToast]
+    [
+      clearAutoSaveTimer,
+      closeModalWithHistory,
+      gasConfig,
+      isDemoMode,
+      openModalWithHistory,
+      setBaseUpdatedAt,
+      showToast,
+    ]
   );
+
+  const handleDiscardAndReloadCloudLatest = useCallback(async () => {
+    if (!saveConflict || !gasConfig.url || reloadingConflictLatest || forcingOverwrite) return;
+    const projectName = saveConflict.pendingState.project_name;
+    clearAutoSaveTimer();
+    pendingDirtyRef.current = false;
+    setReloadingConflictLatest(true);
+    setConflictModalError(null);
+    setLoadingProject(true);
+    setSyncStatus('fetching_project');
+    try {
+      clearUncertainSelfSave(projectName);
+      await deleteCachedProject(projectName);
+      const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, projectName);
+      const effectiveTs = serverUpdatedAt || saveConflict.cloud_updated_at || ws.updated_at || '';
+      await putCachedProject(projectName, ws, effectiveTs);
+      const freshCalc = calculateProject(ws);
+      setProjects((prev) => {
+        const nextList = prev.map((p) =>
+          p.project_name === projectName
+            ? {
+                ...p,
+                updated_at: effectiveTs,
+                confirmed_total: freshCalc.summary.self_total,
+              }
+            : p
+        );
+        saveCachedProjectListMeta(nextList);
+        return nextList;
+      });
+      workspaceRef.current = ws;
+      setWorkspace(ws);
+      setBaseUpdatedAt(effectiveTs);
+      setUndoStack([]);
+      setHasUnsavedChanges(false);
+      conflictActiveRef.current = false;
+      setAutoSavePausedByConflict(false);
+      setAutoSaveState('synced');
+      setAutoSaveError(null);
+      setSyncStatus('synced');
+      setCloudNewerNotice(null);
+      const wfCnt = countCompletedWorkflowSteps(ws.workflowProgress);
+      saveProjectWorkflowCount(ws.project_name, wfCnt);
+      setWorkflowProgressMeta((prev) => ({ ...prev, [ws.project_name]: wfCnt }));
+      closeModalWithHistory('save_conflict');
+      showToast(
+        'success',
+        `✓ 已放棄本地修改並載入雲端最新版（${formatTaiwanDateTime(effectiveTs)}）`
+      );
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '載入雲端最新版失敗';
+      setConflictModalError(`載入雲端最新版失敗：${errMsg}`);
+      setSyncStatus('offline');
+      showToast('error', errMsg);
+    } finally {
+      setReloadingConflictLatest(false);
+      setLoadingProject(false);
+    }
+  }, [
+    clearAutoSaveTimer,
+    closeModalWithHistory,
+    forcingOverwrite,
+    gasConfig,
+    reloadingConflictLatest,
+    saveConflict,
+    setBaseUpdatedAt,
+    showToast,
+  ]);
 
   // 3-second debounced auto-save whenever user edits occur (paused while conflict guard is active)
   useEffect(() => {
@@ -3340,6 +3767,7 @@ export function App() {
           syncStatus={syncStatus}
           refreshingList={refreshingList}
           openingProjectId={openingProjectId}
+          deletingProjectId={deletingLobbyProjectId}
           engineInfo={engineInfo}
           isEngineOnline={isEngineOnline}
           editingProjectId={lobbyEditingProjectId}
@@ -3355,6 +3783,7 @@ export function App() {
           onOpenProject={(cardId) => void handleOpenProjectFromLobby(cardId)}
           onReorderProjects={handleReorderProjects}
           onRenameProject={handleRenameProject}
+          onRequestDeleteProject={handleRequestDeleteLobbyProject}
           onRefreshList={() => void refreshCloudProjectList(gasConfig, { silentToast: false })}
           onOpenSettings={() => openModalWithHistory('settings')}
         />
@@ -3483,7 +3912,7 @@ export function App() {
                     : lastCloudSyncDisplay
                       ? `最後同步時間：${lastCloudSyncDisplay}，點擊可手動儲存`
                       : lastSyncedUpdatedAt
-                        ? `最後同步：${lastSyncedUpdatedAt}，點擊可手動儲存`
+                        ? `最後同步：${formatTaiwanDateTime(lastSyncedUpdatedAt)}，點擊可手動儲存`
                         : '儲存至雲端 Google 試算表';
 
               return (
@@ -4123,98 +4552,153 @@ export function App() {
         onRefreshFromCloud={() => syncTemplatesFromCloud(gasConfig, false)}
       />
 
+      {/* Lobby Delete Project Confirmation Modal */}
+      <DeleteProjectConfirmModal
+        card={pendingDeleteCard}
+        isDeleting={Boolean(deletingLobbyProjectId)}
+        error={deleteProjectError}
+        onCancel={handleCancelDeleteLobbyProject}
+        onConfirm={() => void handleConfirmDeleteLobbyProject()}
+      />
+
       {/* Cloud Save Conflict Protection Modal */}
-      {saveConflict && (
-        <div
-          className="fixed inset-0 z-[120] pointer-events-auto flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => {
-            if (forcingOverwrite) return;
-            closeModalWithHistory('save_conflict');
-          }}
-        >
+      {saveConflict && (() => {
+        const diffLabel = formatTimeDiffLabel(
+          saveConflict.cloud_updated_at,
+          saveConflict.local_base_updated_at
+        );
+        const currentDevice = getDeviceIdentity();
+        const isSelfSource = saveConflict.cloud_source === currentDevice.label;
+        const cloudTotal = saveConflict.cloud_confirmed_total;
+        const localTotal = saveConflict.local_total;
+        const totalDiff =
+          cloudTotal !== undefined ? localTotal - cloudTotal : undefined;
+
+        return (
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md pointer-events-auto rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-amber-500/60 shadow-2xl p-5 space-y-4 safe-bottom"
+            className="fixed inset-0 z-[120] pointer-events-auto flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => {
+              if (forcingOverwrite || reloadingConflictLatest) return;
+              closeModalWithHistory('save_conflict');
+            }}
           >
-            <div className="flex items-start gap-3">
-              <div className="p-2.5 rounded-xl bg-amber-500/20 text-amber-300 shrink-0">
-                <AlertTriangle className="w-6 h-6" />
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-md pointer-events-auto rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-amber-500/60 shadow-2xl p-5 space-y-4 safe-bottom"
+            >
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 rounded-xl bg-amber-500/20 text-amber-300 shrink-0">
+                  <AlertTriangle className="w-6 h-6" />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-base font-extrabold text-white">
+                    ⚠️ 雲端存檔衝突保護（防覆蓋提醒）
+                  </h3>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    {saveConflict.message || '雲端已有較新版本，直接存檔可能會覆蓋其他裝置剛剛的修改。'}
+                  </p>
+                </div>
               </div>
-              <div className="space-y-1">
-                <h3 className="text-base font-extrabold text-white">
-                  ⚠️ 雲端存檔衝突保護（防覆蓋提醒）
-                </h3>
-                <p className="text-xs text-slate-300 leading-relaxed">
-                  {saveConflict.message || '雲端已有較新版本，直接存檔可能會覆蓋其他裝置剛剛的修改。'}
-                </p>
-              </div>
-            </div>
 
-            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5 space-y-1.5 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">雲端最後更新時間</span>
-                <span className="font-mono font-bold text-amber-300">
-                  {saveConflict.cloud_updated_at || '未知'}
-                </span>
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400 shrink-0">雲端最後更新時間</span>
+                  <span className="font-mono font-bold text-amber-300 text-right">
+                    {formatTaiwanDateTime(saveConflict.cloud_updated_at)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400 shrink-0">雲端更新來源裝置</span>
+                  <span className="font-bold text-slate-100 text-right break-words">
+                    {saveConflict.cloud_source || '其他裝置'}
+                    {isSelfSource && (
+                      <span className="ml-1 text-[10px] font-semibold text-amber-300">（此裝置）</span>
+                    )}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-800/80">
+                  <span className="text-slate-500 shrink-0">本機載入基準版本</span>
+                  <span className="font-mono text-slate-300 text-right">
+                    {saveConflict.local_base_updated_at
+                      ? formatTaiwanDateTime(saveConflict.local_base_updated_at)
+                      : '無'}
+                  </span>
+                </div>
+                {diffLabel && (
+                  <div className="flex justify-end">
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10.5px] font-bold text-amber-200">
+                      {diffLabel}
+                    </span>
+                  </div>
+                )}
+                <div className="pt-1.5 border-t border-slate-800/80 space-y-1">
+                  <div className="text-[11px] font-semibold text-slate-400">未稅總價對比</div>
+                  <div className="flex items-center justify-between gap-2 font-mono">
+                    <span className="text-slate-300">
+                      雲端{' '}
+                      <strong className="text-amber-300">
+                        {cloudTotal !== undefined ? `$${Number(cloudTotal).toLocaleString()}` : '查詢中'}
+                      </strong>
+                    </span>
+                    <span className="text-slate-600">vs</span>
+                    <span className="text-slate-300">
+                      本機{' '}
+                      <strong className="text-emerald-300">
+                        ${Number(localTotal).toLocaleString()}
+                      </strong>
+                    </span>
+                  </div>
+                  {totalDiff !== undefined && totalDiff !== 0 && (
+                    <div className="text-right text-[10.5px] font-mono text-slate-400">
+                      本機較雲端 {totalDiff > 0 ? `+$${totalDiff.toLocaleString()}` : `-$${Math.abs(totalDiff).toLocaleString()}`}
+                    </div>
+                  )}
+                </div>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">雲端更新來源裝置</span>
-                <span className="font-bold text-slate-100">
-                  {saveConflict.cloud_source || '其他裝置'}
-                </span>
+
+              {conflictModalError && (
+                <div className="rounded-xl bg-rose-500/15 border border-rose-500/50 px-3.5 py-2.5 text-xs text-rose-200 font-semibold leading-relaxed break-words">
+                  {conflictModalError}
+                </div>
+              )}
+
+              <div className="space-y-2 pt-1">
+                <button
+                  type="button"
+                  disabled={loadingProject || forcingOverwrite || reloadingConflictLatest}
+                  onClick={() => void handleDiscardAndReloadCloudLatest()}
+                  className="w-full py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 transition touch-manipulation"
+                >
+                  <RefreshCw className={`w-4 h-4 ${reloadingConflictLatest ? 'animate-spin' : ''}`} />
+                  {reloadingConflictLatest ? '正在載入雲端最新版...' : '🔄 放棄本地修改，載入雲端最新版'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={forcingOverwrite || reloadingConflictLatest}
+                  onClick={() => {
+                    const stateToForce = workspaceRef.current || saveConflict.pendingState;
+                    void handleSaveToCloud(stateToForce, true, false);
+                  }}
+                  className="w-full py-3 px-4 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-500/50 text-rose-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition touch-manipulation"
+                >
+                  <AlertTriangle className="w-4 h-4" />
+                  {forcingOverwrite ? '正在強制覆蓋雲端...' : '⚠️ 確認以目前畫面強制覆蓋雲端'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={forcingOverwrite || reloadingConflictLatest}
+                  onClick={() => closeModalWithHistory('save_conflict')}
+                  className="w-full py-2 text-xs text-slate-400 hover:text-white disabled:opacity-50 touch-manipulation"
+                >
+                  暫時取消，返回畫面檢視
+                </button>
               </div>
-              <div className="flex items-center justify-between pt-1 border-t border-slate-800/80">
-                <span className="text-slate-500">本機載入基準版本</span>
-                <span className="font-mono text-slate-400">
-                  {lastSyncedUpdatedAt || '無'}
-                </span>
-              </div>
-            </div>
-
-            <div className="space-y-2 pt-1">
-              <button
-                type="button"
-                disabled={loadingProject || forcingOverwrite}
-                onClick={() => {
-                  const projectName = saveConflict.pendingState.project_name;
-                  clearAutoSaveTimer();
-                  pendingDirtyRef.current = false;
-                  conflictActiveRef.current = false;
-                  setSaveConflict(null);
-                  setAutoSavePausedByConflict(false);
-                  void handleSelectProject(projectName);
-                }}
-                className="w-full py-3 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 transition touch-manipulation"
-              >
-                <RefreshCw className="w-4 h-4" />
-                🔄 放棄本地修改，載入雲端最新版
-              </button>
-
-              <button
-                type="button"
-                disabled={forcingOverwrite}
-                onClick={() => {
-                  const stateToForce = workspaceRef.current || saveConflict.pendingState;
-                  void handleSaveToCloud(stateToForce, true, false);
-                }}
-                className="w-full py-3 px-4 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 border border-rose-500/50 text-rose-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition touch-manipulation"
-              >
-                <AlertTriangle className="w-4 h-4" />
-                {forcingOverwrite ? '正在強制覆蓋雲端...' : '⚠️ 確認以目前畫面強制覆蓋雲端'}
-              </button>
-
-              <button
-                type="button"
-                disabled={forcingOverwrite}
-                onClick={() => closeModalWithHistory('save_conflict')}
-                className="w-full py-2 text-xs text-slate-400 hover:text-white touch-manipulation"
-              >
-                暫時取消，返回畫面檢視
-              </button>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* GAS Settings Modal */}
       <SettingsModal
@@ -4247,6 +4731,7 @@ export function App() {
         onClearConfig={() => {
           clearGasConfig();
           clearProjectMetaCache();
+          clearAllUncertainSelfSaves();
           void clearAllCachedProjects();
           setGasConfig({ url: '', secret: '', engineUrl: '' });
           setProjects([]);
@@ -4285,7 +4770,7 @@ export function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed top-16 left-1/2 -translate-x-1/2 z-[70] w-[92%] max-w-md pointer-events-none"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-[140] w-[92%] max-w-md pointer-events-none"
         >
           <div
             className={`pointer-events-auto rounded-2xl px-4 py-3 border shadow-2xl backdrop-blur-md text-xs font-semibold flex items-center justify-between gap-2.5 ${
