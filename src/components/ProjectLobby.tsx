@@ -63,6 +63,8 @@ interface ProjectLobbyProps {
   openingProjectId: string | null;
   engineInfo: EngineConnectionInfo;
   isEngineOnline: boolean;
+  editingProjectId?: string | null;
+  onEditingProjectIdChange?: (projectId: string | null) => void;
   onOpenProjectAssets: () => void;
   onOpenProject: (cardId: string) => void;
   onReorderProjects: (orderedIds: string[]) => void;
@@ -462,6 +464,8 @@ export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
   openingProjectId,
   engineInfo,
   isEngineOnline,
+  editingProjectId: controlledEditingId,
+  onEditingProjectIdChange,
   onOpenProjectAssets,
   onOpenProject,
   onReorderProjects,
@@ -470,11 +474,25 @@ export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
   onOpenSettings,
 }) => {
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [uncontrolledEditingId, setUncontrolledEditingId] = useState<string | null>(null);
+  const isControlledEditing = controlledEditingId !== undefined;
+  const editingId = isControlledEditing ? controlledEditingId : uncontrolledEditingId;
+  const setEditingId = (nextId: string | null) => {
+    if (!isControlledEditing) {
+      setUncontrolledEditingId(nextId);
+    }
+    onEditingProjectIdChange?.(nextId);
+  };
   const [renameDraft, setRenameDraft] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const justDraggedRef = useRef(false);
   const dragResetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (editingId === null) {
+      setRenameDraft('');
+    }
+  }, [editingId]);
 
   useEffect(() => {
     return () => {

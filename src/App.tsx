@@ -108,6 +108,16 @@ import {
   withSyncedFloors,
 } from './utils/floorHelpers';
 import {
+  areNavStatesEqual,
+  buildNextHistoryState,
+  isAppHistoryState,
+  makeExitGuardState,
+  makeLobbyState,
+  sanitizeWorkspaceTab,
+  type AppHistoryState,
+  type AppModalKey,
+} from './utils/navHistory';
+import {
   getFloorPdfBasemap,
   makeBasemapKey,
   saveFloorPdfBasemap,
@@ -301,6 +311,20 @@ export function App() {
   const [syncingTemplates, setSyncingTemplates] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
+  const [lobbyEditingProjectId, setLobbyEditingProjectId] = useState<string | null>(null);
+  const [exitToastVisible, setExitToastVisible] = useState(false);
+
+  const isHandlingPopStateRef = useRef(false);
+  const isExitingRef = useRef(false);
+  const historyInitializedRef = useRef(false);
+  const currentHistoryStateRef = useRef<AppHistoryState>(makeLobbyState());
+  const lastExitBackAttemptRef = useRef<number>(0);
+  const exitToastTimerRef = useRef<number | null>(null);
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const forcingOverwriteRef = useRef(forcingOverwrite);
+  forcingOverwriteRef.current = forcingOverwrite;
+
   const showToast = useCallback(
     (type: ToastMessage['type'], text: string, action?: ToastAction) => {
       const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -312,6 +336,154 @@ export function App() {
     },
     []
   );
+
+  const clearExitToast = useCallback(() => {
+    if (exitToastTimerRef.current !== null) {
+      window.clearTimeout(exitToastTimerRef.current);
+      exitToastTimerRef.current = null;
+    }
+    setExitToastVisible(false);
+  }, []);
+
+  const showExitToast = useCallback(() => {
+    clearExitToast();
+    setExitToastVisible(true);
+    exitToastTimerRef.current = window.setTimeout(() => {
+      exitToastTimerRef.current = null;
+      setExitToastVisible(false);
+    }, 2000);
+  }, [clearExitToast]);
+
+  const initNavHistory = useCallback(() => {
+    if (historyInitializedRef.current || typeof window === 'undefined') return;
+    historyInitializedRef.current = true;
+    const url = window.location.href;
+    const guard = makeExitGuardState();
+    const lobby = makeLobbyState();
+    window.history.replaceState(guard, '', url);
+    window.history.pushState(lobby, '', url);
+    currentHistoryStateRef.current = lobby;
+  }, []);
+
+  const pushNavState = useCallback(
+    (patch: Partial<Omit<AppHistoryState, '__cadNav' | 'seq' | 'workspaceDepth'>>) => {
+      if (isHandlingPopStateRef.current || !historyInitializedRef.current) return;
+      const candidate = buildNextHistoryState(currentHistoryStateRef.current, patch, 'push');
+      if (areNavStatesEqual(currentHistoryStateRef.current, candidate)) return;
+      window.history.pushState(candidate, '', window.location.href);
+      currentHistoryStateRef.current = candidate;
+    },
+    []
+  );
+
+  const replaceNavState = useCallback(
+    (patch: Partial<Omit<AppHistoryState, '__cadNav' | 'seq' | 'workspaceDepth'>>) => {
+      if (isHandlingPopStateRef.current || !historyInitializedRef.current) return;
+      const candidate = buildNextHistoryState(currentHistoryStateRef.current, patch, 'replace');
+      window.history.replaceState(candidate, '', window.location.href);
+      currentHistoryStateRef.current = candidate;
+    },
+    []
+  );
+
+  const setModalOpenFlag = useCallback((modal: AppModalKey, open: boolean) => {
+    switch (modal) {
+      case 'settings':
+        setSettingsOpen(open);
+        break;
+      case 'project_assets':
+        setProjectAssetsOpen(open);
+        break;
+      case 'dwg_import':
+        setDwgImportOpen(open);
+        break;
+      case 'audit_center':
+        setAuditCenterOpen(open);
+        break;
+      case 'pdf_basemap':
+        setPdfBasemapOpen(open);
+        if (!open) setPendingPdfBasemapFile(null);
+        break;
+      case 'quote_manager':
+        setQuoteManagerOpen(open);
+        break;
+      case 'append_conflict':
+        if (!open) setPendingAppendConflict(null);
+        break;
+      case 'save_conflict':
+        if (!open && !forcingOverwriteRef.current) {
+          conflictActiveRef.current = false;
+          setSaveConflict(null);
+          setAutoSavePausedByConflict(true);
+        }
+        break;
+      case 'rename_project':
+        if (!open) setLobbyEditingProjectId(null);
+        break;
+    }
+  }, []);
+
+  const openModalWithHistory = useCallback(
+    (modal: AppModalKey) => {
+      setModalOpenFlag(modal, true);
+      if (isHandlingPopStateRef.current || !historyInitializedRef.current) return;
+      const curModal = currentHistoryStateRef.current.modal;
+      if (curModal === modal) return;
+      if (curModal !== null) {
+        replaceNavState({ modal });
+      } else {
+        pushNavState({ modal });
+      }
+    },
+    [pushNavState, replaceNavState, setModalOpenFlag]
+  );
+
+  const closeModalWithHistory = useCallback(
+    (modal: AppModalKey) => {
+      setModalOpenFlag(modal, false);
+      if (isHandlingPopStateRef.current || !historyInitializedRef.current) return;
+      queueMicrotask(() => {
+        if (isHandlingPopStateRef.current) return;
+        if (currentHistoryStateRef.current.modal === modal) {
+          window.history.back();
+        }
+      });
+    },
+    [setModalOpenFlag]
+  );
+
+  const closeAllModalsState = useCallback(() => {
+    setSettingsOpen(false);
+    setProjectAssetsOpen(false);
+    setDwgImportOpen(false);
+    setAuditCenterOpen(false);
+    setPdfBasemapOpen(false);
+    setPendingPdfBasemapFile(null);
+    setQuoteManagerOpen(false);
+    setPendingAppendConflict(null);
+    setLobbyEditingProjectId(null);
+    if (!forcingOverwriteRef.current) {
+      conflictActiveRef.current = false;
+      setSaveConflict(null);
+    }
+  }, []);
+
+  const rewindToLobbyHistory = useCallback(() => {
+    setInspectFloorId(null);
+    setJumpHighlightCode(null);
+    closeAllModalsState();
+    setAppView('lobby');
+    if (isHandlingPopStateRef.current || !historyInitializedRef.current) return;
+    const cur = currentHistoryStateRef.current;
+    const stepsBack = cur.kind === 'workspace' ? cur.workspaceDepth : cur.modal ? 1 : 0;
+    if (stepsBack > 0) {
+      window.history.go(-stepsBack);
+    } else {
+      const lobby = makeLobbyState(null, cur.seq);
+      window.history.replaceState(lobby, '', window.location.href);
+      currentHistoryStateRef.current = lobby;
+    }
+  }, [closeAllModalsState]);
 
   // Real-time pure frontend mathjs calculation engine
   const computed = useMemo(() => calculateProject(workspace), [workspace]);
@@ -829,6 +1001,7 @@ export function App() {
 
     const boot = async () => {
       const { bound, config } = absorbUrlCredentials();
+      initNavHistory();
       setGasConfig(config);
       if (bound) {
         showToast('success', '已透過網址參數完成一鍵綁定並自動清除敏感參數');
@@ -869,7 +1042,7 @@ export function App() {
 
   const handleDwgImportClick = () => {
     setOfflineTipOpen(false);
-    setDwgImportOpen(true);
+    openModalWithHistory('dwg_import');
   };
 
   const buildWorkspaceFromParsedPayload = (
@@ -934,6 +1107,7 @@ export function App() {
             duplicateFloorNames: Array.from(dupFloors),
             conflictingCodes: Array.from(conflictCodeMap.values()),
           });
+          openModalWithHistory('append_conflict');
           return true;
         }
       }
@@ -988,18 +1162,61 @@ export function App() {
       const finalWs = applyDefaultAllocationsToWorkspace(baseWs, { overwriteExisting: false });
 
       if (result.mode === 'new') {
-        setWorkspace(syncCustomCategoriesAndBilling(finalWs));
+        const nextWs = syncCustomCategoriesAndBilling(finalWs);
+        workspaceRef.current = nextWs;
+        setWorkspace(nextWs);
         setLastSyncedUpdatedAt('');
         setIsDemoMode(false);
-        setActiveLoadedProjectKey(finalWs.project_name);
+        setActiveLoadedProjectKey(nextWs.project_name);
         setActiveStandardFloorId(null);
+        setInspectFloorId(null);
         setAppView('workspace');
         markWorkspaceDirty();
         setActiveTab('floor_setup');
+        const firstStdId = getStandardFloors(nextWs).find((f) => f.enabled)?.id ?? null;
+        if (currentHistoryStateRef.current.modal !== null) {
+          replaceNavState({
+            kind: 'workspace',
+            projectId: nextWs.project_name,
+            step: 'floor_setup',
+            floorId: firstStdId,
+            inspectFloorId: null,
+            modal: null,
+          });
+        } else {
+          pushNavState({
+            kind: 'workspace',
+            projectId: nextWs.project_name,
+            step: 'floor_setup',
+            floorId: firstStdId,
+            inspectFloorId: null,
+            modal: null,
+          });
+        }
       } else {
         mutateWorkspace(() => finalWs);
         setAppView('workspace');
         setActiveTab('floors');
+        setInspectFloorId(null);
+        if (currentHistoryStateRef.current.modal !== null) {
+          replaceNavState({
+            kind: 'workspace',
+            projectId: finalWs.project_name,
+            step: 'floors',
+            floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+            inspectFloorId: null,
+            modal: null,
+          });
+        } else {
+          pushNavState({
+            kind: 'workspace',
+            projectId: finalWs.project_name,
+            step: 'floors',
+            floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+            inspectFloorId: null,
+            modal: null,
+          });
+        }
       }
 
       const failNote =
@@ -1062,7 +1279,9 @@ export function App() {
     setAutoSaveError(null);
 
     if (projectName === '__demo__') {
-      setWorkspace(createDemoWorkspace());
+      const demoWs = createDemoWorkspace();
+      workspaceRef.current = demoWs;
+      setWorkspace(demoWs);
       setLastSyncedUpdatedAt('');
       setIsDemoMode(true);
       setHasUnsavedChanges(false);
@@ -1083,6 +1302,7 @@ export function App() {
     // 1. Check IndexedDB cache first -> 0-second switch with ZERO network traffic when up-to-date!
     const cached = await getCachedProject(projectName);
     if (cached && (!cloudTs || cached.updatedAt === cloudTs)) {
+      workspaceRef.current = cached.workspace;
       setWorkspace(cached.workspace);
       setLastSyncedUpdatedAt(cached.updatedAt || cloudTs);
       setIsDemoMode(false);
@@ -1103,6 +1323,7 @@ export function App() {
       const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, projectName);
       const effectiveTs = serverUpdatedAt || cloudTs;
       await putCachedProject(projectName, ws, effectiveTs);
+      workspaceRef.current = ws;
       setWorkspace(ws);
       setLastSyncedUpdatedAt(effectiveTs);
       setIsDemoMode(false);
@@ -1117,6 +1338,7 @@ export function App() {
     } catch (err) {
       // If offline but stale cache exists, still let user open the cached copy safely!
       if (cached) {
+        workspaceRef.current = cached.workspace;
         setWorkspace(cached.workspace);
         setLastSyncedUpdatedAt(cached.updatedAt);
         setIsDemoMode(false);
@@ -1139,7 +1361,18 @@ export function App() {
   const handleOpenProjectFromLobby = async (cardId: string) => {
     if (openingProjectId) return;
     if (cardId === activeLoadedProjectKey) {
+      const stdFls = getStandardFloors(workspaceRef.current).filter((f) => f.enabled);
+      const targetStdId =
+        stdFls.find((f) => f.id === activeStandardFloorId)?.id ?? stdFls[0]?.id ?? null;
       setAppView('workspace');
+      pushNavState({
+        kind: 'workspace',
+        projectId: cardId,
+        step: activeTab,
+        floorId: targetStdId,
+        inspectFloorId: null,
+        modal: null,
+      });
       return;
     }
     setOpeningProjectId(cardId);
@@ -1147,7 +1380,18 @@ export function App() {
       const ok = await handleSelectProject(cardId);
       if (ok) {
         setActiveLoadedProjectKey(cardId);
+        const stdFls = getStandardFloors(workspaceRef.current).filter((f) => f.enabled);
+        const targetStdId = stdFls[0]?.id ?? null;
+        setActiveStandardFloorId(targetStdId);
         setAppView('workspace');
+        pushNavState({
+          kind: 'workspace',
+          projectId: cardId,
+          step: activeTab,
+          floorId: targetStdId,
+          inspectFloorId: null,
+          modal: null,
+        });
       }
     } finally {
       setOpeningProjectId(null);
@@ -1155,8 +1399,6 @@ export function App() {
   };
 
   const handleReturnToLobby = () => {
-    setInspectFloorId(null);
-    setJumpHighlightCode(null);
     if (
       !isDemoMode &&
       gasConfig.url &&
@@ -1164,8 +1406,190 @@ export function App() {
     ) {
       showToast('info', '目前案場尚有未儲存變更，將於背景自動同步（點回卡片可繼續編輯）');
     }
-    setAppView('lobby');
+    rewindToLobbyHistory();
   };
+
+  const handleSelectWorkspaceTab = (nextTab: ActiveTab) => {
+    setActiveTab(nextTab);
+    setInspectFloorId(null);
+    pushNavState({
+      kind: 'workspace',
+      projectId: activeLoadedProjectKeyRef.current,
+      step: nextTab,
+      floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+      inspectFloorId: null,
+      modal: null,
+    });
+  };
+
+  const handleSelectStandardFloor = (floorId: string) => {
+    setActiveStandardFloorId(floorId);
+    setInspectFloorId(null);
+    pushNavState({
+      kind: 'workspace',
+      projectId: activeLoadedProjectKeyRef.current,
+      step: 'map',
+      floorId,
+      inspectFloorId: null,
+      modal: null,
+    });
+  };
+
+  const handleOpenInspectFloor = (floorId: string) => {
+    setInspectFloorId(floorId);
+    pushNavState({
+      kind: 'workspace',
+      projectId: activeLoadedProjectKeyRef.current,
+      step: activeTab,
+      floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+      inspectFloorId: floorId,
+      modal: null,
+    });
+  };
+
+  const handleCloseInspectFloor = () => {
+    setInspectFloorId(null);
+    setJumpHighlightCode(null);
+    if (!isHandlingPopStateRef.current && currentHistoryStateRef.current.inspectFloorId !== null) {
+      window.history.back();
+    }
+  };
+
+  // Browser / Mobile / PWA Hardware Back Navigation (popstate)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const onPopState = (e: PopStateEvent) => {
+      if (isExitingRef.current) return;
+      const raw = e.state;
+
+      // 1. Reached exit_guard or outside state -> Lobby double-back exit guard
+      if (!isAppHistoryState(raw) || raw.kind === 'exit_guard') {
+        const now = Date.now();
+        if (now - lastExitBackAttemptRef.current <= 2000) {
+          clearExitToast();
+          isExitingRef.current = true;
+          window.history.back();
+          return;
+        }
+        lastExitBackAttemptRef.current = now;
+        showExitToast();
+        const lobby = makeLobbyState(null, 1);
+        window.history.pushState(lobby, '', window.location.href);
+        currentHistoryStateRef.current = lobby;
+        closeAllModalsState();
+        setInspectFloorId(null);
+        setJumpHighlightCode(null);
+        setAppView('lobby');
+        return;
+      }
+
+      clearExitToast();
+      lastExitBackAttemptRef.current = 0;
+
+      isHandlingPopStateRef.current = true;
+      try {
+        currentHistoryStateRef.current = raw;
+
+        // Restore modal state cleanly
+        const targetModal = raw.modal;
+        setSettingsOpen(targetModal === 'settings');
+        setProjectAssetsOpen(targetModal === 'project_assets');
+        setDwgImportOpen(targetModal === 'dwg_import');
+        setAuditCenterOpen(targetModal === 'audit_center');
+        setPdfBasemapOpen(targetModal === 'pdf_basemap');
+        if (targetModal !== 'pdf_basemap') setPendingPdfBasemapFile(null);
+        setQuoteManagerOpen(targetModal === 'quote_manager');
+        if (targetModal !== 'append_conflict') setPendingAppendConflict(null);
+        if (targetModal !== 'rename_project') setLobbyEditingProjectId(null);
+        if (targetModal !== 'save_conflict' && !forcingOverwriteRef.current) {
+          conflictActiveRef.current = false;
+          setSaveConflict(null);
+        }
+
+        if (raw.kind === 'lobby') {
+          setInspectFloorId(null);
+          setJumpHighlightCode(null);
+          setAppView('lobby');
+          return;
+        }
+
+        // raw.kind === 'workspace'
+        const targetProjectId = raw.projectId;
+        const applyWorkspaceRestorations = (ws: WorkspaceState) => {
+          const safeStep = sanitizeWorkspaceTab(raw.step);
+          setActiveTab(safeStep);
+
+          const enabledStds = getStandardFloors(ws).filter((f) => f.enabled);
+          if (raw.floorId && enabledStds.some((f) => f.id === raw.floorId)) {
+            setActiveStandardFloorId(raw.floorId);
+          } else {
+            setActiveStandardFloorId(enabledStds[0]?.id ?? null);
+          }
+
+          if (
+            raw.inspectFloorId &&
+            ws.non_standard_floors.some((f) => f.id === raw.inspectFloorId)
+          ) {
+            setInspectFloorId(raw.inspectFloorId);
+          } else {
+            setInspectFloorId(null);
+          }
+
+          setAppView('workspace');
+        };
+
+        if (!targetProjectId) {
+          const lobby = makeLobbyState();
+          window.history.replaceState(lobby, '', window.location.href);
+          currentHistoryStateRef.current = lobby;
+          setAppView('lobby');
+          return;
+        }
+
+        if (targetProjectId === activeLoadedProjectKeyRef.current) {
+          applyWorkspaceRestorations(workspaceRef.current);
+          return;
+        }
+
+        const isKnownCloud = projectsRef.current.some(
+          (p) => p.project_name === targetProjectId
+        );
+        if (targetProjectId !== '__demo__' && !isKnownCloud) {
+          const lobby = makeLobbyState();
+          window.history.replaceState(lobby, '', window.location.href);
+          currentHistoryStateRef.current = lobby;
+          setInspectFloorId(null);
+          setAppView('lobby');
+          showToast('info', '該案場已不存在，已返回案場主選單');
+          return;
+        }
+
+        // Project needs async reload (e.g. switched away and returned via Back)
+        void (async () => {
+          const ok = await handleSelectProject(targetProjectId);
+          if (ok) {
+            setActiveLoadedProjectKey(targetProjectId);
+            applyWorkspaceRestorations(workspaceRef.current);
+          } else {
+            const lobby = makeLobbyState();
+            window.history.replaceState(lobby, '', window.location.href);
+            currentHistoryStateRef.current = lobby;
+            setInspectFloorId(null);
+            setAppView('lobby');
+          }
+        })();
+      } finally {
+        isHandlingPopStateRef.current = false;
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clearExitToast, closeAllModalsState, showExitToast, showToast]);
 
   const handleReorderProjects = useCallback((orderedIds: string[]) => {
     setProjectOrder(orderedIds);
@@ -1421,7 +1845,7 @@ export function App() {
     setHasUnsavedChanges(false);
     setAutoSaveState('idle');
     setActiveLoadedProjectKey(null);
-    setAppView('lobby');
+    rewindToLobbyHistory();
   };
 
   // Build exact GAS v2.0 compatible save_project payload & POST (with CONFLICT overwrite guard & concurrency queue)
@@ -1565,6 +1989,7 @@ export function App() {
               message: err.message,
               pendingState: targetState,
             });
+            openModalWithHistory('save_conflict');
             setAutoSaveState('error');
             setAutoSaveError('雲端已有較新版本，請確認是否覆蓋');
           } else {
@@ -2628,8 +3053,16 @@ export function App() {
       setInspectFloorId(null);
       setActiveStandardFloorId(stdMatch.id);
       setActiveTab('map');
+      pushNavState({
+        kind: 'workspace',
+        projectId: activeLoadedProjectKeyRef.current,
+        step: 'map',
+        floorId: stdMatch.id,
+        inspectFloorId: null,
+        modal: null,
+      });
     } else {
-      setInspectFloorId(floorId);
+      handleOpenInspectFloor(floorId);
     }
   };
 
@@ -2909,12 +3342,21 @@ export function App() {
           openingProjectId={openingProjectId}
           engineInfo={engineInfo}
           isEngineOnline={isEngineOnline}
-          onOpenProjectAssets={() => setProjectAssetsOpen(true)}
+          editingProjectId={lobbyEditingProjectId}
+          onEditingProjectIdChange={(nextId) => {
+            if (nextId !== null) {
+              setLobbyEditingProjectId(nextId);
+              openModalWithHistory('rename_project');
+            } else {
+              closeModalWithHistory('rename_project');
+            }
+          }}
+          onOpenProjectAssets={() => openModalWithHistory('project_assets')}
           onOpenProject={(cardId) => void handleOpenProjectFromLobby(cardId)}
           onReorderProjects={handleReorderProjects}
           onRenameProject={handleRenameProject}
           onRefreshList={() => void refreshCloudProjectList(gasConfig, { silentToast: false })}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => openModalWithHistory('settings')}
         />
       ) : (
         <>
@@ -2990,7 +3432,7 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={() => setAuditCenterOpen(true)}
+              onClick={() => openModalWithHistory('audit_center')}
               aria-label="AI 核對中心"
               className="px-2.5 sm:px-3 py-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap"
               title="門窗表 PDF 尺寸核對與標準層分類健檢"
@@ -3079,7 +3521,7 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => openModalWithHistory('settings')}
               className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition"
               title="GAS 雲端設定"
               aria-label="設定"
@@ -3095,7 +3537,7 @@ export function App() {
           workflowProgress={workspace.workflowProgress}
           collapsed={stepperCollapsed}
           preTaxTotal={computed.summary.self_total}
-          onSelectTab={setActiveTab}
+          onSelectTab={handleSelectWorkspaceTab}
           onToggleStep={handleToggleWorkflowStep}
           onToggleCollapsed={() => setStepperCollapsed((v) => !v)}
         />
@@ -3173,7 +3615,7 @@ export function App() {
                 type="button"
                 onClick={() => {
                   setOfflineTipOpen(false);
-                  setSettingsOpen(true);
+                  openModalWithHistory('settings');
                 }}
                 className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-semibold text-xs"
               >
@@ -3209,8 +3651,16 @@ export function App() {
               if (isStd) {
                 setActiveStandardFloorId(floorId);
                 setActiveTab('map');
+                pushNavState({
+                  kind: 'workspace',
+                  projectId: activeLoadedProjectKeyRef.current,
+                  step: 'map',
+                  floorId,
+                  inspectFloorId: null,
+                  modal: null,
+                });
               } else {
-                setInspectFloorId(floorId);
+                handleOpenInspectFloor(floorId);
               }
             }}
             onDeleteFloor={handleDeleteAnyFloor}
@@ -3230,7 +3680,7 @@ export function App() {
                     <button
                       key={fl.id}
                       type="button"
-                      onClick={() => setActiveStandardFloorId(fl.id)}
+                      onClick={() => handleSelectStandardFloor(fl.id)}
                       className={`shrink-0 px-3 py-1.5 rounded-full border text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
                         isActive
                           ? 'bg-amber-500/20 border-amber-400/80 text-amber-200 shadow-sm'
@@ -3262,7 +3712,7 @@ export function App() {
                 </p>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('floor_setup')}
+                  onClick={() => handleSelectWorkspaceTab('floor_setup')}
                   className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold transition cursor-pointer"
                 >
                   前往 1. 設定樓層
@@ -3322,7 +3772,7 @@ export function App() {
             }
             onInspectFloor={(id) => {
               setJumpHighlightCode(null);
-              setInspectFloorId(id);
+              handleOpenInspectFloor(id);
             }}
             onDeleteFloor={handleDeleteNonStandardFloor}
             onRenameFloor={handleRenameFloor}
@@ -3348,7 +3798,7 @@ export function App() {
             onDeleteCustomCategory={handleDeleteCustomCategory}
             onToggleMarkerIgnored={handleToggleMarkerIgnored}
             onJumpToFloor2D={handleJumpToFloor2D}
-            onOpenAuditCenter={() => setAuditCenterOpen(true)}
+            onOpenAuditCenter={() => openModalWithHistory('audit_center')}
             dimensionAuditResult={dimensionAuditResult}
             aiAuditDecisions={workspace.ai_audit_decisions || {}}
             onApplyAiDimension={handleApplyAiDimension}
@@ -3390,9 +3840,9 @@ export function App() {
             onUpdateAllocationRule={handleUpdateAllocationRule}
             onDeleteBillingItem={handleDeleteBillingItem}
             onApplyQuoteTemplate={handleApplyQuoteTemplate}
-            onOpenQuoteManager={() => setQuoteManagerOpen(true)}
+            onOpenQuoteManager={() => openModalWithHistory('quote_manager')}
             onSyncPriceToQuoteTemplate={handleSyncPriceToQuoteTemplate}
-            onOpenEquipmentTab={() => setActiveTab('equipment')}
+            onOpenEquipmentTab={() => handleSelectWorkspaceTab('equipment')}
             onExportExcel={() => void handleExportExcel()}
             exportingExcel={exportingExcel}
             standardFloor={activeStandardFloor ?? workspace.standard_floor}
@@ -3443,10 +3893,7 @@ export function App() {
               onNotify={showToast}
               onRestoreStampSnapshot={handleRestoreStampSnapshot}
               headerBadge={`非標準層 ×${inspectedFloor.multiplier}`}
-              onCloseModal={() => {
-                setInspectFloorId(null);
-                setJumpHighlightCode(null);
-              }}
+              onCloseModal={handleCloseInspectFloor}
             />
           </div>
         </div>
@@ -3466,7 +3913,7 @@ export function App() {
         defaultQuoteTemplateId={workspace.active_quote_template_id ?? null}
         activeProjectName={isDemoMode ? null : workspace.project_name}
         canAppend={!isDemoMode && Boolean(workspace.project_name)}
-        onClose={() => setDwgImportOpen(false)}
+        onClose={() => closeModalWithHistory('dwg_import')}
         onBatchImported={handleDwgBatchImported}
       />
 
@@ -3498,14 +3945,14 @@ export function App() {
           }
         }}
         onBatchImported={(res) => handleDwgBatchImported(res)}
-        onClose={() => setProjectAssetsOpen(false)}
+        onClose={() => closeModalWithHistory('project_assets')}
         onOpenDwgImport={handleDwgImportClick}
         onOpenPdfBasemapWithFile={(file) => {
           setPendingPdfBasemapFile(file ?? null);
-          setPdfBasemapOpen(true);
+          openModalWithHistory('pdf_basemap');
         }}
         onRestorePdfBasemap={handleRestorePdfBasemap}
-        onOpenAuditCenter={() => setAuditCenterOpen(true)}
+        onOpenAuditCenter={() => openModalWithHistory('audit_center')}
         onNotify={showToast}
       />
 
@@ -3517,13 +3964,21 @@ export function App() {
         engineBaseUrl={effectiveEngineBaseUrl}
         apiSecret={gasConfig.secret}
         scheduleDict={workspace.schedule_dict}
-        onClose={() => setAuditCenterOpen(false)}
-        onOpenProjectAssets={() => setProjectAssetsOpen(true)}
+        onClose={() => closeModalWithHistory('audit_center')}
+        onOpenProjectAssets={() => openModalWithHistory('project_assets')}
         onJumpCategoryAudit={() => {
           setAuditCenterOpen(false);
           setAppView('workspace');
           setActiveTab('map');
           setCategoryAuditNonce((n) => n + 1);
+          replaceNavState({
+            kind: 'workspace',
+            projectId: activeLoadedProjectKeyRef.current,
+            step: 'map',
+            floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+            inspectFloorId: null,
+            modal: null,
+          });
         }}
         onApplyDimension={(code, widthM, heightM) => {
           handleApplyAiDimension(code, widthM, heightM);
@@ -3552,10 +4007,7 @@ export function App() {
         apiSecret={gasConfig.secret}
         hasBackup={pdfBackup !== null}
         initialFile={pendingPdfBasemapFile}
-        onClose={() => {
-          setPdfBasemapOpen(false);
-          setPendingPdfBasemapFile(null);
-        }}
+        onClose={() => closeModalWithHistory('pdf_basemap')}
         onApply={handleApplyPdfBasemap}
         onRestore={handleRestorePdfBasemap}
       />
@@ -3564,7 +4016,7 @@ export function App() {
       {pendingAppendConflict && (
         <div
           className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-          onClick={() => setPendingAppendConflict(null)}
+          onClick={() => closeModalWithHistory('append_conflict')}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -3579,7 +4031,7 @@ export function App() {
               </div>
               <button
                 type="button"
-                onClick={() => setPendingAppendConflict(null)}
+                onClick={() => closeModalWithHistory('append_conflict')}
                 className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
               >
                 <X className="w-4 h-4" />
@@ -3617,7 +4069,7 @@ export function App() {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
                 type="button"
-                onClick={() => setPendingAppendConflict(null)}
+                onClick={() => closeModalWithHistory('append_conflict')}
                 className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
               >
                 取消
@@ -3665,7 +4117,7 @@ export function App() {
         engineBaseUrl={engineInfo.activeUrl}
         apiSecret={gasConfig.secret}
         isSyncingCloud={syncingTemplates}
-        onClose={() => setQuoteManagerOpen(false)}
+        onClose={() => closeModalWithHistory('quote_manager')}
         onSaveTemplates={handleSaveQuoteTemplates}
         onApplyTemplate={handleApplyQuoteTemplate}
         onRefreshFromCloud={() => syncTemplatesFromCloud(gasConfig, false)}
@@ -3677,9 +4129,7 @@ export function App() {
           className="fixed inset-0 z-[120] pointer-events-auto flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
           onClick={() => {
             if (forcingOverwrite) return;
-            conflictActiveRef.current = false;
-            setSaveConflict(null);
-            setAutoSavePausedByConflict(true);
+            closeModalWithHistory('save_conflict');
           }}
         >
           <div
@@ -3756,11 +4206,7 @@ export function App() {
               <button
                 type="button"
                 disabled={forcingOverwrite}
-                onClick={() => {
-                  conflictActiveRef.current = false;
-                  setSaveConflict(null);
-                  setAutoSavePausedByConflict(true);
-                }}
+                onClick={() => closeModalWithHistory('save_conflict')}
                 className="w-full py-2 text-xs text-slate-400 hover:text-white touch-manipulation"
               >
                 暫時取消，返回畫面檢視
@@ -3773,19 +4219,29 @@ export function App() {
       {/* GAS Settings Modal */}
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => closeModalWithHistory('settings')}
         config={gasConfig}
         isDemoMode={isDemoMode}
         activeProjectName={workspace.project_name}
         showDeleteCurrent={appView === 'workspace'}
         onSaveAndConnect={(cfg) => connectToGas(cfg)}
         onSwitchDemo={() => {
-          setWorkspace(createDemoWorkspace());
+          const demoWs = createDemoWorkspace();
+          workspaceRef.current = demoWs;
+          setWorkspace(demoWs);
           setIsDemoMode(true);
           setHasUnsavedChanges(false);
           setAutoSaveState('idle');
           setActiveLoadedProjectKey('__demo__');
           setAppView('workspace');
+          replaceNavState({
+            kind: 'workspace',
+            projectId: '__demo__',
+            step: activeTab,
+            floorId: demoWs.standard_floor.id,
+            inspectFloorId: null,
+            modal: null,
+          });
           showToast('info', '已切換至 Demo 範例案場');
         }}
         onClearConfig={() => {
@@ -3804,12 +4260,25 @@ export function App() {
           setSyncStatus('idle');
           setIsDemoMode(true);
           setActiveLoadedProjectKey(null);
-          setAppView('lobby');
+          rewindToLobbyHistory();
           void runSingleEngineProbe('', false);
           showToast('info', '已清除本機憑證與快取並切回 Demo 模式');
         }}
         onDeleteCurrentProject={handleDeleteCurrentProject}
       />
+
+      {/* Bottom Lightweight Lobby Exit Toast ("再按一次返回鍵離開") */}
+      {exitToastVisible && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[130] pointer-events-none px-4"
+        >
+          <div className="rounded-full bg-slate-900/95 border border-slate-700 px-4 py-2 text-xs font-bold text-slate-100 shadow-2xl backdrop-blur-md whitespace-nowrap">
+            再按一次返回鍵離開
+          </div>
+        </div>
+      )}
 
       {/* Toast Notification */}
       {toast && (
