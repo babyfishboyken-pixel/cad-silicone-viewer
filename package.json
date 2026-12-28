@@ -1,7 +1,7 @@
 {
   "name": "cad-silicone-viewer",
   "private": true,
-  "version": "1.2.29",
+  "version": "1.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,6 +9,9 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@dnd-kit/utilities": "^3.2.2",
     "exceljs": "^4.4.0",
     "lucide-react": "^0.511.0",
     "mathjs": "^14.2.1",

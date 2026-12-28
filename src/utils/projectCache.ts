@@ -7,6 +7,7 @@ const MAX_CACHED_PROJECTS = 20;
 
 const STORAGE_LAST_ACTIVE_PROJECT_ID = 'cad_silicone_last_active_project_id';
 const STORAGE_PROJECT_LIST_META = 'cad_silicone_project_list_meta';
+const STORAGE_PROJECT_ORDER = 'cad_silicone_project_order_v1';
 
 export interface CachedProjectRecord {
   projectId: string;
@@ -309,7 +310,87 @@ export function clearProjectMetaCache(): void {
   try {
     localStorage.removeItem(STORAGE_LAST_ACTIVE_PROJECT_ID);
     localStorage.removeItem(STORAGE_PROJECT_LIST_META);
+    localStorage.removeItem(STORAGE_PROJECT_ORDER);
   } catch {
     // ignore
   }
+}
+
+function normalizeOrderIds(ids: unknown): string[] {
+  if (!Array.isArray(ids)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of ids) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function loadProjectOrder(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PROJECT_ORDER);
+    if (!raw) return [];
+    return normalizeOrderIds(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export function saveProjectOrder(orderIds: string[]): void {
+  try {
+    const clean = normalizeOrderIds(orderIds);
+    localStorage.setItem(STORAGE_PROJECT_ORDER, JSON.stringify(clean));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function renameProjectInOrder(oldId: string, newId: string): string[] {
+  const from = String(oldId || '').trim();
+  const to = String(newId || '').trim();
+  const current = loadProjectOrder();
+  if (!from || !to || from === to) return current;
+  const replaced = current.map((id) => (id === from ? to : id));
+  const deduped = normalizeOrderIds(replaced);
+  saveProjectOrder(deduped);
+  return deduped;
+}
+
+export function removeProjectFromOrder(targetId: string): string[] {
+  const target = String(targetId || '').trim();
+  const current = loadProjectOrder();
+  if (!target) return current;
+  const next = current.filter((id) => id !== target);
+  saveProjectOrder(next);
+  return next;
+}
+
+export function applyProjectOrder<T extends { id: string }>(
+  items: T[],
+  savedOrder: string[],
+  demoId = '__demo__'
+): T[] {
+  const orderIndex = new Map<string, number>();
+  normalizeOrderIds(savedOrder).forEach((id, idx) => orderIndex.set(id, idx));
+
+  const newCloud: T[] = [];
+  const known: T[] = [];
+  const demoIfNew: T[] = [];
+
+  for (const item of items) {
+    if (orderIndex.has(item.id)) {
+      known.push(item);
+    } else if (item.id === demoId) {
+      demoIfNew.push(item);
+    } else {
+      newCloud.push(item);
+    }
+  }
+
+  known.sort((a, b) => (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0));
+  return [...newCloud, ...known, ...demoIfNew];
 }

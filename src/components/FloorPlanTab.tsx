@@ -223,6 +223,7 @@ interface FloorPlanTabProps {
   initialHighlightCode?: string | null;
   headerBadge?: string;
   onCloseModal?: () => void;
+  projectId?: string;
   projectName?: string;
   gasConfig?: GasConfig;
   isDemoMode?: boolean;
@@ -261,6 +262,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   initialHighlightCode,
   headerBadge,
   onCloseModal,
+  projectId,
   projectName,
   gasConfig,
   isDemoMode = false,
@@ -312,7 +314,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const pdfRepeatDelayRef = useRef<number | null>(null);
   const pdfRepeatIntervalRef = useRef<number | null>(null);
 
-  const effectiveProjectKey = projectName?.trim() || 'default_project';
+  const effectiveProjectKey = projectId?.trim() || projectName?.trim() || 'default_project';
   const [pdfCloudSyncText, setPdfCloudSyncText] = useState<string | null>(null);
   const cloudUnderlaySyncTimerRef = useRef<number | null>(null);
 
@@ -370,7 +372,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     const cloudRef = floor.pdf_underlay;
 
     const loadOrHydrate = async () => {
-      const localRec = await getFloorPdfBasemap(effectiveProjectKey, floor.id);
+      let localRec = await getFloorPdfBasemap(effectiveProjectKey, floor.id);
+      if (!localRec && projectName?.trim() && projectName.trim() !== effectiveProjectKey) {
+        localRec = await getFloorPdfBasemap(projectName.trim(), floor.id);
+      }
       if (cancelled) return;
 
       const cloudMatchesLocal =

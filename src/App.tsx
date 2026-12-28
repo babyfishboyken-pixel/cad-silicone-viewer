@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   CloudOff,
   FolderOpen,
+  LayoutGrid,
   Map as MapIcon,
   RefreshCw,
   Save,
@@ -30,6 +31,7 @@ import { FloorPlanTab } from './components/FloorPlanTab';
 import { FloorsTab } from './components/FloorsTab';
 import { PdfBasemapModal } from './components/PdfBasemapModal';
 import { ProjectAssetsModal } from './components/ProjectAssetsModal';
+import { ProjectLobby, type LobbyProjectCard } from './components/ProjectLobby';
 import { QuoteTemplateManagerModal } from './components/QuoteTemplateManagerModal';
 import { ScheduleTab } from './components/ScheduleTab';
 import { SettingsModal } from './components/SettingsModal';
@@ -79,15 +81,20 @@ import type {
 } from './types/project';
 import { calculateProject } from './utils/calcEngine';
 import {
+  applyProjectOrder,
   clearAllCachedProjects,
   clearProjectMetaCache,
   deleteCachedProject,
   getCachedProject,
   loadCachedProjectListMeta,
   loadLastActiveProjectId,
+  loadProjectOrder,
   putCachedProject,
+  removeProjectFromOrder,
+  renameProjectInOrder,
   saveCachedProjectListMeta,
   saveLastActiveProjectId,
+  saveProjectOrder,
   type CachedProjectRecord,
 } from './utils/projectCache';
 import {
@@ -141,7 +148,16 @@ interface ToastMessage {
   action?: ToastAction;
 }
 
+type AppView = 'lobby' | 'workspace';
+
 export function App() {
+  const [appView, setAppView] = useState<AppView>('lobby');
+  const [activeLoadedProjectKey, setActiveLoadedProjectKey] = useState<string | null>(null);
+  const [openingProjectId, setOpeningProjectId] = useState<string | null>(null);
+  const [refreshingList, setRefreshingList] = useState(false);
+  const [projectOrder, setProjectOrder] = useState<string[]>(() => loadProjectOrder());
+  const demoBaseline = useMemo(() => calculateProject(createDemoWorkspace()), []);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('billing');
   const [gasConfig, setGasConfig] = useState<GasConfig>({ url: '', secret: '', engineUrl: '' });
   const [isDemoMode, setIsDemoMode] = useState(true);
@@ -150,6 +166,13 @@ export function App() {
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => createDemoWorkspace());
   const [lastSyncedUpdatedAt, setLastSyncedUpdatedAt] = useState<string>('');
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+
+  const appViewRef = useRef<AppView>(appView);
+  appViewRef.current = appView;
+  const activeLoadedProjectKeyRef = useRef<string | null>(activeLoadedProjectKey);
+  activeLoadedProjectKeyRef.current = activeLoadedProjectKey;
+  const projectOrderRef = useRef<string[]>(projectOrder);
+  projectOrderRef.current = projectOrder;
 
   // Ref for fresh dirty state inside background SWR callbacks (avoids stale closures)
   const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
@@ -695,9 +718,70 @@ export function App() {
     [showToast, syncTemplatesFromCloud, runSingleEngineProbe]
   );
 
-  // Connect from Settings Modal (verifies ping + syncs list & active project)
+  // Lightweight list-only refresh for the Project Lobby (does NOT download full project geometry or leave lobby)
+  const refreshCloudProjectList = useCallback(
+    async (cfg: GasConfig, options?: { silentToast?: boolean }) => {
+      saveGasConfig(cfg);
+      setGasConfig(cfg);
+      void runSingleEngineProbe(cfg.engineUrl, false);
+
+      if (!cfg.url.trim()) {
+        setSyncStatus('idle');
+        return;
+      }
+
+      setRefreshingList(true);
+      setSyncStatus('syncing_list');
+      try {
+        const { projects: list, legacyFullProjects } = await fetchProjectList(cfg);
+        setProjects(list);
+        saveCachedProjectListMeta(list);
+
+        if (legacyFullProjects.length > 0) {
+          await Promise.all(
+            legacyFullProjects.map((item) =>
+              putCachedProject(item.id, item.workspace, item.updatedAt)
+            )
+          );
+        }
+
+        setSyncStatus('synced');
+        if (!options?.silentToast) {
+          showToast(
+            'success',
+            list.length > 0
+              ? `✓ 已更新雲端案場清單（共 ${list.length} 個）`
+              : '雲端連線成功，但試算表尚無案場資料'
+          );
+        }
+        void syncTemplatesFromCloud(cfg, true);
+      } catch (err) {
+        setSyncStatus('offline');
+        if (!options?.silentToast) {
+          showToast(
+            'info',
+            `無法連線雲端清單，顯示本機快取（${err instanceof Error ? err.message : '網路離線'}）`
+          );
+        }
+      } finally {
+        setRefreshingList(false);
+      }
+    },
+    [runSingleEngineProbe, showToast, syncTemplatesFromCloud]
+  );
+
+  // Connect from Settings Modal (in lobby: ping + refresh list only; in workspace: verify ping + sync list & active project)
   const connectToGas = useCallback(
     async (cfg: GasConfig, preferredProjectName?: string) => {
+      if (appViewRef.current === 'lobby') {
+        saveGasConfig(cfg);
+        setGasConfig(cfg);
+        if (cfg.url.trim()) {
+          await pingGas(cfg);
+        }
+        await refreshCloudProjectList(cfg, { silentToast: false });
+        return;
+      }
       await syncWithCloud(cfg, {
         preferredProjectId: preferredProjectName,
         verifyPing: true,
@@ -705,10 +789,10 @@ export function App() {
         silentToast: false,
       });
     },
-    [syncWithCloud]
+    [refreshCloudProjectList, syncWithCloud]
   );
 
-  // Startup (once): 0-second IndexedDB instant render (Stale-While-Revalidate) + background ?action=list check
+  // Startup (once): land on Project Lobby first, hydrate cached metadata, and silently refresh cloud project list
   useEffect(() => {
     let cancelled = false;
 
@@ -719,45 +803,18 @@ export function App() {
         showToast('success', '已透過網址參數完成一鍵綁定並自動清除敏感參數');
       }
 
+      const cachedMeta = loadCachedProjectListMeta();
+      if (cachedMeta.length > 0) {
+        setProjects(cachedMeta);
+      }
+
       if (!config.url) {
         void runSingleEngineProbe(config.engineUrl, false);
         return;
       }
 
-      // Phase 1 (< 0.1s): Instantly hydrate last active project from IndexedDB without blocking spinner!
-      const cachedMeta = loadCachedProjectListMeta();
-      if (cachedMeta.length > 0) {
-        setProjects(cachedMeta);
-      }
-      const lastId = loadLastActiveProjectId() || cachedMeta[0]?.project_name || '';
-      let cachedSnap: CachedProjectRecord | null = null;
-      if (lastId) {
-        cachedSnap = await getCachedProject(lastId);
-        if (!cancelled && cachedSnap) {
-          setWorkspace(cachedSnap.workspace);
-          setLastSyncedUpdatedAt(cachedSnap.updatedAt);
-          setIsDemoMode(false);
-          setHasUnsavedChanges(false);
-        }
-      }
-
       if (cancelled) return;
-
-      // Phase 2: Silent background ?action=list & version check
-      syncWithCloud(config, {
-        preferredProjectId: lastId || undefined,
-        cachedDisplayed: cachedSnap,
-        forceRefresh: false,
-        verifyPing: false,
-        silentToast: Boolean(cachedSnap),
-      }).catch((err) => {
-        if (cancelled) return;
-        setIsDemoMode(true);
-        showToast(
-          'error',
-          `雲端連線失敗（已切回 Demo 模式）：${err instanceof Error ? err.message : '未知錯誤'}`
-        );
-      });
+      await refreshCloudProjectList(config, { silentToast: true });
     };
 
     void boot();
@@ -903,6 +960,8 @@ export function App() {
         setWorkspace(syncCustomCategoriesAndBilling(finalWs));
         setLastSyncedUpdatedAt('');
         setIsDemoMode(false);
+        setActiveLoadedProjectKey(finalWs.project_name);
+        setAppView('workspace');
         markWorkspaceDirty();
         setActiveTab('map');
       } else {
@@ -940,8 +999,9 @@ export function App() {
   };
 
   // On-Demand Project Switching: Instant IndexedDB cache hit if version matches, otherwise single `?action=get&id=`
-  const handleSelectProject = async (projectName: string) => {
+  const handleSelectProject = async (projectName: string): Promise<boolean> => {
     if (
+      activeLoadedProjectKeyRef.current !== null &&
       projectName !== workspaceRef.current.project_name &&
       !isDemoMode &&
       gasConfig.url &&
@@ -955,7 +1015,7 @@ export function App() {
         const ok = await handleSaveToCloud(workspaceRef.current, false, true);
         if (!ok) {
           showToast('error', '目前案場尚未成功儲存至雲端，已取消切換案場以避免遺失變更');
-          return;
+          return false;
         }
       }
     }
@@ -977,9 +1037,9 @@ export function App() {
       setCloudNewerNotice(null);
       saveLastActiveProjectId('');
       showToast('info', '已切換至內建範例案場 (Demo Mode)');
-      return;
+      return true;
     }
-    if (!gasConfig.url) return;
+    if (!gasConfig.url) return false;
 
     setCloudNewerNotice(null);
     saveLastActiveProjectId(projectName);
@@ -997,7 +1057,7 @@ export function App() {
       setSyncStatus('synced');
       setAutoSaveState('synced');
       showToast('success', `⚡ 本機快取秒開：${cached.workspace.project_name}`);
-      return;
+      return true;
     }
 
     // 2. Cache miss or stale version -> on-demand download of ONLY this single project
@@ -1014,6 +1074,7 @@ export function App() {
       setSyncStatus('synced');
       setAutoSaveState('synced');
       showToast('success', `已載入雲端案場：${ws.project_name}`);
+      return true;
     } catch (err) {
       // If offline but stale cache exists, still let user open the cached copy safely!
       if (cached) {
@@ -1024,13 +1085,236 @@ export function App() {
         setSyncStatus('offline');
         setAutoSaveState('idle');
         showToast('info', `雲端無法連線，已開啟本機快取版本：${cached.workspace.project_name}`);
+        return true;
       } else {
         setSyncStatus('offline');
         setAutoSaveState('idle');
         showToast('error', err instanceof Error ? err.message : '讀取案場失敗');
+        return false;
       }
     } finally {
       setLoadingProject(false);
+    }
+  };
+
+  const handleOpenProjectFromLobby = async (cardId: string) => {
+    if (openingProjectId) return;
+    if (cardId === activeLoadedProjectKey) {
+      setAppView('workspace');
+      return;
+    }
+    setOpeningProjectId(cardId);
+    try {
+      const ok = await handleSelectProject(cardId);
+      if (ok) {
+        setActiveLoadedProjectKey(cardId);
+        setAppView('workspace');
+      }
+    } finally {
+      setOpeningProjectId(null);
+    }
+  };
+
+  const handleReturnToLobby = () => {
+    setInspectFloorId(null);
+    setJumpHighlightCode(null);
+    if (
+      !isDemoMode &&
+      gasConfig.url &&
+      (hasUnsavedChanges || autoSaveState === 'pending' || savingCloud)
+    ) {
+      showToast('info', '目前案場尚有未儲存變更，將於背景自動同步（點回卡片可繼續編輯）');
+    }
+    setAppView('lobby');
+  };
+
+  const handleReorderProjects = useCallback((orderedIds: string[]) => {
+    setProjectOrder(orderedIds);
+    saveProjectOrder(orderedIds);
+  }, []);
+
+  const handleRenameProject = async (oldName: string, rawNewName: string): Promise<boolean> => {
+    if (oldName === '__demo__') return false;
+    const newName = rawNewName.trim();
+    if (!newName) {
+      showToast('error', '案場名稱不可為空白');
+      return false;
+    }
+    if (newName === oldName) {
+      return true;
+    }
+
+    const isDuplicateInList = projects.some((p) => p.project_name === newName);
+    const isDuplicateActiveLocal =
+      activeLoadedProjectKeyRef.current !== null &&
+      !isDemoMode &&
+      workspaceRef.current.project_name === newName;
+    if (isDuplicateInList || isDuplicateActiveLocal) {
+      showToast('error', `案場名稱「${newName}」已存在，請使用其他名稱`);
+      return false;
+    }
+
+    const inCloudList = projects.some((p) => p.project_name === oldName);
+    const isTargetActive =
+      activeLoadedProjectKeyRef.current === oldName && !isDemoMode;
+
+    // Handle unsaved local-only project rename directly in state & order
+    if (!inCloudList) {
+      if (!isTargetActive) {
+        showToast('error', `找不到案場「${oldName}」`);
+        return false;
+      }
+      const prevWs = workspaceRef.current;
+      const preservedId = prevWs.project_id?.trim() || oldName;
+      const renamedWs: WorkspaceState = {
+        ...prevWs,
+        project_id: preservedId,
+        project_name: newName,
+        updated_at: new Date().toISOString(),
+      };
+      setWorkspace(renamedWs);
+      setActiveLoadedProjectKey(newName);
+      const nextOrder = renameProjectInOrder(oldName, newName);
+      setProjectOrder(nextOrder);
+      markWorkspaceDirty();
+      showToast('success', `✓ 已將案場重新命名為「${newName}」`);
+      return true;
+    }
+
+    if (!gasConfig.url) {
+      showToast('error', '尚未設定 Google Apps Script 連線，無法同步改名');
+      return false;
+    }
+
+    if (isTargetActive) {
+      clearAutoSaveTimer();
+      if (inFlightSavePromiseRef.current) {
+        try {
+          await inFlightSavePromiseRef.current;
+        } catch {
+          // proceed with latest workspaceRef snapshot
+        }
+      }
+    }
+
+    const prevProjects = projects;
+    const prevOrder = projectOrderRef.current;
+    const prevWorkspace = workspaceRef.current;
+    const prevActiveKey = activeLoadedProjectKeyRef.current;
+    const prevLastActiveId = loadLastActiveProjectId();
+
+    let sourceWorkspace: WorkspaceState;
+    try {
+      if (isTargetActive) {
+        sourceWorkspace = workspaceRef.current;
+      } else {
+        const listMeta = prevProjects.find((p) => p.project_name === oldName);
+        const cached = await getCachedProject(oldName);
+        if (cached && (!listMeta?.updated_at || cached.updatedAt === listMeta.updated_at)) {
+          sourceWorkspace = cached.workspace;
+        } else {
+          const fetched = await fetchProjectState(gasConfig, oldName);
+          sourceWorkspace = fetched.workspace;
+        }
+      }
+    } catch (err) {
+      showToast(
+        'error',
+        `讀取案場資料失敗，無法重新命名：${err instanceof Error ? err.message : '網路錯誤'}`
+      );
+      return false;
+    }
+
+    // Preserve immutable project_id and every floor's pdf_underlay Drive references untouched
+    const preservedProjectId = sourceWorkspace.project_id?.trim() || oldName;
+    const renamedWorkspace: WorkspaceState = {
+      ...sourceWorkspace,
+      project_id: preservedProjectId,
+      project_name: newName,
+      updated_at: new Date().toISOString(),
+    };
+
+    const optimisticProjects = prevProjects.map((p) =>
+      p.project_name === oldName ? { ...p, project_name: newName } : p
+    );
+    setProjects(optimisticProjects);
+    const nextOrder = renameProjectInOrder(oldName, newName);
+    setProjectOrder(nextOrder);
+    if (isTargetActive) {
+      setWorkspace(renamedWorkspace);
+      setActiveLoadedProjectKey(newName);
+    }
+
+    const freshComputed = calculateProject(renamedWorkspace);
+    const payload = buildGasSavePayload(renamedWorkspace, freshComputed);
+
+    try {
+      const res = await saveProjectToCloud(gasConfig, payload, {
+        force_overwrite: false,
+      });
+      const newTs = String(res.updatedAt || res.updated_at || new Date().toISOString()).trim();
+      const finalWorkspace: WorkspaceState = {
+        ...renamedWorkspace,
+        updated_at: newTs,
+      };
+
+      await putCachedProject(newName, finalWorkspace, newTs);
+      await deleteCachedProject(oldName);
+
+      const finalizedProjects = prevProjects.map((p) =>
+        p.project_name === oldName
+          ? {
+              ...p,
+              project_name: newName,
+              updated_at: newTs,
+              confirmed_total: freshComputed.summary.self_total,
+            }
+          : p
+      );
+      setProjects(finalizedProjects);
+      saveCachedProjectListMeta(finalizedProjects);
+      saveProjectOrder(nextOrder);
+
+      if (prevLastActiveId === oldName) {
+        saveLastActiveProjectId(newName);
+      }
+      if (cloudNewerNotice?.projectId === oldName) {
+        setCloudNewerNotice(null);
+      }
+      if (isTargetActive) {
+        setWorkspace(finalWorkspace);
+        setActiveLoadedProjectKey(newName);
+        lastSyncedUpdatedAtRef.current = newTs;
+        setLastSyncedUpdatedAt(newTs);
+        setHasUnsavedChanges(false);
+        setAutoSaveState('synced');
+      }
+
+      try {
+        await deleteProjectInCloud(gasConfig, oldName);
+        showToast('success', `✓ 已將案場重新命名為「${newName}」並同步至雲端`);
+      } catch {
+        showToast(
+          'info',
+          `已建立新名稱「${newName}」，但清理舊列「${oldName}」失敗（請稍後重整確認）`
+        );
+        void refreshCloudProjectList(gasConfig, { silentToast: true });
+      }
+      return true;
+    } catch (err) {
+      setProjects(prevProjects);
+      saveCachedProjectListMeta(prevProjects);
+      setProjectOrder(prevOrder);
+      saveProjectOrder(prevOrder);
+      if (isTargetActive) {
+        setWorkspace(prevWorkspace);
+        setActiveLoadedProjectKey(prevActiveKey);
+      }
+      showToast(
+        'error',
+        `案場改名失敗，已還原：${err instanceof Error ? err.message : '雲端寫入錯誤'}`
+      );
+      return false;
     }
   };
 
@@ -1080,34 +1364,21 @@ export function App() {
     const targetName = workspace.project_name;
     const res = await deleteProjectInCloud(gasConfig, targetName);
     await deleteCachedProject(targetName);
+    const nextOrder = removeProjectFromOrder(targetName);
+    setProjectOrder(nextOrder);
     setCloudNewerNotice(null);
     showToast('success', res.message || `已刪除雲端案場：${targetName}`);
     const { projects: list } = await fetchProjectList(gasConfig);
     setProjects(list);
     saveCachedProjectListMeta(list);
-    if (list.length > 0) {
-      const nextId = list[0].project_name;
-      saveLastActiveProjectId(nextId);
-      const cachedNext = await getCachedProject(nextId);
-      if (cachedNext && (!list[0].updated_at || cachedNext.updatedAt === list[0].updated_at)) {
-        setWorkspace(cachedNext.workspace);
-        setLastSyncedUpdatedAt(cachedNext.updatedAt);
-        setHasUnsavedChanges(false);
-      } else {
-        const { workspace: ws, serverUpdatedAt } = await fetchProjectState(gasConfig, nextId);
-        const effTs = serverUpdatedAt || list[0].updated_at || '';
-        await putCachedProject(nextId, ws, effTs);
-        setWorkspace(ws);
-        setLastSyncedUpdatedAt(effTs);
-        setHasUnsavedChanges(false);
-      }
-    } else {
-      saveLastActiveProjectId('');
-      setWorkspace(createDemoWorkspace());
-      setLastSyncedUpdatedAt('');
-      setIsDemoMode(true);
-      setHasUnsavedChanges(false);
-    }
+    saveLastActiveProjectId('');
+    setWorkspace(createDemoWorkspace());
+    setLastSyncedUpdatedAt('');
+    setIsDemoMode(true);
+    setHasUnsavedChanges(false);
+    setAutoSaveState('idle');
+    setActiveLoadedProjectKey(null);
+    setAppView('lobby');
   };
 
   // Build exact GAS v2.0 compatible save_project payload & POST (with CONFLICT overwrite guard & concurrency queue)
@@ -2406,37 +2677,131 @@ export function App() {
     },
   ];
 
+  const lobbyCards = useMemo<LobbyProjectCard[]>(() => {
+    const lastActiveId = loadLastActiveProjectId();
+    const raw: LobbyProjectCard[] = [];
+    const activeKey = activeLoadedProjectKey;
+    const isCurrentUnsavedNew =
+      activeKey !== null &&
+      !isDemoMode &&
+      !projects.some((p) => p.project_name === workspace.project_name);
+
+    if (isCurrentUnsavedNew) {
+      raw.push({
+        id: workspace.project_name,
+        name: workspace.project_name,
+        isDemo: false,
+        isUnsavedLocal: true,
+        isCurrentlyOpen: true,
+        hasUnsavedChanges,
+        confirmedTotal: computed.summary.self_total,
+        updatedAt: workspace.updated_at,
+        standardFloors: computed.space_bases.standard_floors,
+        unitCount: computed.space_bases.units_per_floor,
+        bathCount: computed.space_bases.baths_per_floor,
+      });
+    }
+
+    for (const p of projects) {
+      const isCurrent = activeKey === p.project_name && !isDemoMode;
+      raw.push({
+        id: p.project_name,
+        name: p.project_name,
+        isDemo: false,
+        isCurrentlyOpen: isCurrent,
+        isLastActive: !isCurrent && lastActiveId === p.project_name,
+        hasUnsavedChanges: isCurrent && hasUnsavedChanges,
+        confirmedTotal: isCurrent ? computed.summary.self_total : p.confirmed_total,
+        updatedAt: isCurrent && hasUnsavedChanges ? workspace.updated_at : p.updated_at,
+        source: p.source,
+        standardFloors: isCurrent ? computed.space_bases.standard_floors : p.standard_floors,
+        unitCount: isCurrent ? computed.space_bases.units_per_floor : p.unit_count,
+        bathCount: isCurrent ? computed.space_bases.baths_per_floor : p.bath_count,
+      });
+    }
+
+    const isDemoCurrent = activeKey === '__demo__' && isDemoMode;
+    raw.push({
+      id: '__demo__',
+      name: '範例案場 — 翡翠森活 15F（Demo）',
+      isDemo: true,
+      isCurrentlyOpen: isDemoCurrent,
+      confirmedTotal: isDemoCurrent
+        ? computed.summary.self_total
+        : demoBaseline.summary.self_total,
+      standardFloors: isDemoCurrent
+        ? computed.space_bases.standard_floors
+        : demoBaseline.space_bases.standard_floors,
+      unitCount: isDemoCurrent
+        ? computed.space_bases.units_per_floor
+        : demoBaseline.space_bases.units_per_floor,
+      bathCount: isDemoCurrent
+        ? computed.space_bases.baths_per_floor
+        : demoBaseline.space_bases.baths_per_floor,
+    });
+
+    return applyProjectOrder(raw, projectOrder, '__demo__');
+  }, [
+    activeLoadedProjectKey,
+    computed.space_bases.baths_per_floor,
+    computed.space_bases.standard_floors,
+    computed.space_bases.units_per_floor,
+    computed.summary.self_total,
+    demoBaseline.space_bases.baths_per_floor,
+    demoBaseline.space_bases.standard_floors,
+    demoBaseline.space_bases.units_per_floor,
+    demoBaseline.summary.self_total,
+    hasUnsavedChanges,
+    isDemoMode,
+    projectOrder,
+    projects,
+    workspace.project_name,
+    workspace.updated_at,
+  ]);
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col overflow-x-clip">
+      {appView === 'lobby' ? (
+        <ProjectLobby
+          cards={lobbyCards}
+          hasGasConfig={Boolean(gasConfig.url)}
+          syncStatus={syncStatus}
+          refreshingList={refreshingList}
+          openingProjectId={openingProjectId}
+          onOpenProject={(cardId) => void handleOpenProjectFromLobby(cardId)}
+          onReorderProjects={handleReorderProjects}
+          onRenameProject={handleRenameProject}
+          onRefreshList={() => void refreshCloudProjectList(gasConfig, { silentToast: false })}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+      ) : (
+        <>
       {/* ================================================================= */}
       {/* TOP COMPACT ACTION BAR                                            */}
       {/* ================================================================= */}
       <header className="sticky top-0 z-30 bg-slate-950/90 backdrop-blur-md border-b border-slate-800/90 safe-top">
         <div className="max-w-7xl mx-auto px-2.5 sm:px-4 h-14 flex items-center justify-between gap-2">
-          {/* Left: Project Selector Dropdown */}
+          {/* Left: Main Menu Button (returns to Project Lobby) */}
           <div className="flex items-center gap-2 min-w-0 flex-1 max-w-md">
-            <select
-              value={isDemoMode ? '__demo__' : workspace.project_name}
-              onChange={(e) => void handleSelectProject(e.target.value)}
-              aria-label="切換案場"
-              className="w-full min-w-0 truncate rounded-xl bg-slate-900 border border-slate-700/90 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-bold text-slate-100 focus:outline-none focus:border-sky-400"
+            <button
+              type="button"
+              onClick={handleReturnToLobby}
+              aria-label={`返回案場主選單（目前案場：${workspace.project_name}）`}
+              title={`點擊返回案場主選單（未稅總計 $${computed.summary.self_total.toLocaleString()}）`}
+              className="group min-w-0 max-w-full flex items-center gap-2 rounded-xl bg-slate-900 hover:bg-slate-800/95 border border-slate-700/90 hover:border-sky-500/55 px-2.5 sm:px-3 py-1.5 text-left transition cursor-pointer"
             >
-              {!isDemoMode &&
-                !projects.some((p) => p.project_name === workspace.project_name) && (
-                  <option value={workspace.project_name}>
-                    🆕 {workspace.project_name}（尚未存雲端）
-                  </option>
-                )}
-              {projects.map((p) => (
-                <option key={p.project_name} value={p.project_name}>
-                  ☁️ {p.project_name}
-                  {p.confirmed_total != null
-                    ? ` ($${Number(p.confirmed_total).toLocaleString()})`
-                    : ''}
-                </option>
-              ))}
-              <option value="__demo__">🧪 範例案場 — 翡翠森活 15F (Demo)</option>
-            </select>
+              <span className="shrink-0 p-1 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-400 group-hover:bg-sky-500/25 transition">
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </span>
+              <div className="min-w-0 flex flex-col leading-tight">
+                <span className="truncate text-xs sm:text-sm font-bold text-slate-100">
+                  {workspace.project_name}
+                </span>
+                <span className="hidden sm:inline-block truncate text-[10px] text-slate-400 group-hover:text-sky-300 transition">
+                  主選單 · 未稅 ${computed.summary.self_total.toLocaleString()}
+                </span>
+              </div>
+            </button>
 
             <span
               title={`版本型號：${__APP_FULL_VERSION__}`}
@@ -2769,6 +3134,7 @@ export function App() {
             allCategories={allCategories}
             spaceBases={computed.space_bases}
             initialHighlightCode={jumpHighlightCode}
+            projectId={workspace.project_id}
             projectName={workspace.project_name}
             gasConfig={gasConfig}
             isDemoMode={isDemoMode}
@@ -2917,6 +3283,7 @@ export function App() {
               allCategories={allCategories}
               spaceBases={computed.space_bases}
               initialHighlightCode={jumpHighlightCode}
+              projectId={workspace.project_id}
               projectName={workspace.project_name}
               gasConfig={gasConfig}
               isDemoMode={isDemoMode}
@@ -2988,7 +3355,12 @@ export function App() {
         activeQuoteTemplateName={
           quoteTemplates.find((t) => t.id === workspace.active_quote_template_id)?.name
         }
-        onSelectProject={handleSelectProject}
+        onSelectProject={async (name) => {
+          const ok = await handleSelectProject(name);
+          if (ok) {
+            setActiveLoadedProjectKey(name);
+          }
+        }}
         onBatchImported={(res) => handleDwgBatchImported(res)}
         onClose={() => setProjectAssetsOpen(false)}
         onOpenDwgImport={handleDwgImportClick}
@@ -3161,6 +3533,8 @@ export function App() {
         onApplyTemplate={handleApplyQuoteTemplate}
         onRefreshFromCloud={() => syncTemplatesFromCloud(gasConfig, false)}
       />
+        </>
+      )}
 
       {/* Cloud Save Conflict Protection Modal */}
       {saveConflict && (
@@ -3268,11 +3642,15 @@ export function App() {
         config={gasConfig}
         isDemoMode={isDemoMode}
         activeProjectName={workspace.project_name}
+        showDeleteCurrent={appView === 'workspace'}
         onSaveAndConnect={(cfg) => connectToGas(cfg)}
         onSwitchDemo={() => {
           setWorkspace(createDemoWorkspace());
           setIsDemoMode(true);
           setHasUnsavedChanges(false);
+          setAutoSaveState('idle');
+          setActiveLoadedProjectKey('__demo__');
+          setAppView('workspace');
           showToast('info', '已切換至 Demo 範例案場');
         }}
         onClearConfig={() => {
@@ -3281,6 +3659,7 @@ export function App() {
           void clearAllCachedProjects();
           setGasConfig({ url: '', secret: '', engineUrl: '' });
           setProjects([]);
+          setProjectOrder([]);
           setCloudNewerNotice(null);
           clearAutoSaveTimer();
           pendingDirtyRef.current = false;
@@ -3288,6 +3667,8 @@ export function App() {
           setAutoSaveError(null);
           setSyncStatus('idle');
           setIsDemoMode(true);
+          setActiveLoadedProjectKey(null);
+          setAppView('lobby');
           void runSingleEngineProbe('', false);
           showToast('info', '已清除本機憑證與快取並切回 Demo 模式');
         }}

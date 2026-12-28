@@ -1828,6 +1828,7 @@ export function buildGasSavePayload(
 
   const workspace_state = {
     schema_version: '2.0',
+    project_id: state.project_id,
     unit_divisor: state.unit_divisor ?? 100,
     custom_categories: collectCustomCategories(
       state.custom_categories || [],
@@ -1894,6 +1895,7 @@ export function buildGasSavePayload(
   };
 
   return {
+    project_id: state.project_id,
     project_name: state.project_name,
     source: '手機雲端工作台',
     updated_at: new Date().toISOString(),

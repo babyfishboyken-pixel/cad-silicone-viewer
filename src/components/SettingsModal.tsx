@@ -21,6 +21,7 @@ interface SettingsModalProps {
   config: GasConfig;
   isDemoMode: boolean;
   activeProjectName: string;
+  showDeleteCurrent?: boolean;
   onSaveAndConnect: (cfg: GasConfig) => Promise<void>;
   onSwitchDemo: () => void;
   onClearConfig: () => void;
@@ -33,6 +34,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   config,
   isDemoMode,
   activeProjectName,
+  showDeleteCurrent = true,
   onSaveAndConnect,
   onSwitchDemo,
   onClearConfig,
@@ -271,7 +273,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             切換至內建範例案場 (Demo)
           </button>
 
-          {!isDemoMode && config.url && (
+          {showDeleteCurrent && !isDemoMode && config.url && (
             <div className="pt-2 border-t border-slate-800">
               <button
                 type="button"
