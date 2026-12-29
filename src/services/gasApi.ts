@@ -197,11 +197,24 @@ export function getDetectedGasVersion(url: string): string | null {
   return gasVersionCache.get(key) ?? null;
 }
 
-export function isGasV4OrNewer(url: string): boolean {
+export function isGasVersionAtLeast(
+  url: string,
+  minMajor: number,
+  minMinor = 0
+): boolean {
   const v = getDetectedGasVersion(url);
   if (!v) return false;
-  const major = parseInt(v.split('.')[0], 10);
-  return Number.isFinite(major) && major >= 4;
+  const parts = v.split('.');
+  const major = parseInt(parts[0] || '0', 10);
+  const minor = parseInt(parts[1] || '0', 10);
+  if (!Number.isFinite(major)) return false;
+  if (major > minMajor) return true;
+  if (major < minMajor) return false;
+  return (Number.isFinite(minor) ? minor : 0) >= minMinor;
+}
+
+export function isGasV4OrNewer(url: string): boolean {
+  return isGasVersionAtLeast(url, 4, 0);
 }
 
 export function supportsBrowserGzip(): boolean {
@@ -330,54 +343,66 @@ async function gasGet<T>(
     secret: config.secret,
   });
 
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw markUncertainTransport(
-        new Error('雲端請求逾時（未在時間內收到回應，請確認網路狀態或稍後重試）')
-      );
+  const maxAttempts = 2;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      window.clearTimeout(timer);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw markUncertainTransport(
+          new Error('雲端請求逾時（未在時間內收到回應，請確認網路狀態或稍後重試）')
+        );
+      }
+      if (err instanceof TypeError) {
+        if (attempt + 1 < maxAttempts) {
+          await new Promise((r) => window.setTimeout(r, 1200));
+          continue;
+        }
+        throw markUncertainTransport(
+          new Error('無法連線至 Google 試算表（網路中斷或連線逾時）')
+        );
+      }
+      throw err;
     }
-    if (err instanceof TypeError) {
-      throw markUncertainTransport(
-        new Error('無法連線至 Google 試算表（網路中斷或連線逾時）')
-      );
-    }
-    throw err;
-  } finally {
     window.clearTimeout(timer);
-  }
 
-  if (!response.ok) {
-    const statusErr = new Error(
-      `雲端回應錯誤 (HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''})`
-    );
-    if (response.status >= 500) {
-      throw markUncertainTransport(statusErr);
+    if (!response.ok) {
+      const statusErr = new Error(
+        `雲端回應錯誤 (HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''})`
+      );
+      if (response.status >= 500) {
+        if (attempt + 1 < maxAttempts) {
+          await new Promise((r) => window.setTimeout(r, 1200));
+          continue;
+        }
+        throw markUncertainTransport(statusErr);
+      }
+      throw statusErr;
     }
-    throw statusErr;
+    const text = await response.text();
+    try {
+      const json = JSON.parse(text);
+      recordGasVersionFromResponse(config.url, json, params.action);
+      if (json && json.ok === false) {
+        throw new Error(json.error || json.message || 'GAS 驗證或讀取失敗');
+      }
+      return json as T;
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        throw new Error('無法解析 GAS 回傳 JSON，請確認網址與 API Secret');
+      }
+      throw err;
+    }
   }
-  const text = await response.text();
-  try {
-    const json = JSON.parse(text);
-    recordGasVersionFromResponse(config.url, json, params.action);
-    if (json && json.ok === false) {
-      throw new Error(json.error || json.message || 'GAS 驗證或讀取失敗');
-    }
-    return json as T;
-  } catch (err) {
-    if (err instanceof SyntaxError) {
-      throw new Error('無法解析 GAS 回傳 JSON，請確認網址與 API Secret');
-    }
-    throw err;
-  }
+  throw markUncertainTransport(new Error('無法連線至 Google 試算表（已重試仍失敗）'));
 }
 
 // =========================================================================
@@ -625,6 +650,7 @@ export async function saveProjectToCloud(
     force_overwrite?: boolean;
     client_save_id?: string;
     device_id?: string;
+    skip_matrix?: boolean;
   }
 ): Promise<{
   ok: boolean;
@@ -637,6 +663,7 @@ export async function saveProjectToCloud(
   summary?: Record<string, unknown>;
 }> {
   const isForce = options?.force_overwrite === true;
+  const skipMatrix = options?.skip_matrix === true;
   const metaOpts: Record<string, unknown> = {
     ...(isForce
       ? { force_overwrite: true, forceOverwrite: true }
@@ -645,9 +672,13 @@ export async function saveProjectToCloud(
         : {}),
     ...(options?.client_save_id ? { client_save_id: options.client_save_id } : {}),
     ...(options?.device_id ? { device_id: options.device_id } : {}),
+    ...(skipMatrix ? { skip_matrix: true } : {}),
   };
 
-  const payloadJson = JSON.stringify(payload);
+  const effectivePayload: Record<string, unknown> = skipMatrix
+    ? { ...payload, matrix_rows: [] }
+    : payload;
+  const payloadJson = JSON.stringify(effectivePayload);
   const detectedVer = getDetectedGasVersion(config.url);
   const shouldTryGzip =
     supportsBrowserGzip() &&
@@ -674,7 +705,7 @@ export async function saveProjectToCloud(
           config,
           {
             action: 'save_project',
-            payload,
+            payload: effectivePayload,
             ...metaOpts,
           },
           90000
@@ -688,7 +719,7 @@ export async function saveProjectToCloud(
     config,
     {
       action: 'save_project',
-      payload,
+      payload: effectivePayload,
       ...metaOpts,
     },
     90000
@@ -765,6 +796,45 @@ export async function saveCloudQuoteTemplates(
   }
 }
 
+export async function renameProjectInCloud(
+  config: GasConfig,
+  oldName: string,
+  newName: string
+): Promise<{
+  ok: boolean;
+  gas_version?: string;
+  project_name?: string;
+  updatedAt?: string;
+  updated_at?: string;
+  message?: string;
+}> {
+  const from = String(oldName || '').trim();
+  const to = String(newName || '').trim();
+  if (!from || !to) {
+    throw new Error('案場名稱不可為空白');
+  }
+  const res = await gasPost<{
+    ok: boolean;
+    gas_version?: string;
+    project_name?: string;
+    updatedAt?: string;
+    updated_at?: string;
+    message?: string;
+  }>(
+    config,
+    {
+      action: 'rename_project',
+      old_name: from,
+      new_name: to,
+    },
+    60000
+  );
+  if (!res || res.ok !== true) {
+    throw new Error(res?.message || '雲端改名失敗（未收到確認回應）');
+  }
+  return res;
+}
+
 export async function deleteProjectInCloud(
   config: GasConfig,
   projectName: string
@@ -773,11 +843,15 @@ export async function deleteProjectInCloud(
   if (!cleanName) {
     throw new Error('案場名稱不可為空，無法刪除');
   }
-  const res = await gasPost<{ ok: boolean; message?: string }>(config, {
-    action: 'delete_project',
-    project_name: cleanName,
-    id: cleanName,
-  });
+  const res = await gasPost<{ ok: boolean; message?: string }>(
+    config,
+    {
+      action: 'delete_project',
+      project_name: cleanName,
+      id: cleanName,
+    },
+    60000
+  );
   if (!res || res.ok !== true) {
     throw new Error(res?.message || '雲端刪除失敗（未收到確認回應）');
   }

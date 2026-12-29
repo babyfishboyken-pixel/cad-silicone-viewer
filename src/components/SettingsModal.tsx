@@ -81,7 +81,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const isV4 = /^([4-9]|\d{2,})\./.test(ver);
       const verNote = isV4
         ? `（GAS v${ver} · 已啟用 Gzip＋Drive 大案場極速存檔）`
-        : '（舊版 GAS，建議更新部署 Code.gs v4.0 以支援多樓層極速存檔）';
+        : '（舊版 GAS，建議更新部署 Code.gs v4.1 以支援多樓層極速存檔、刪除與改名）';
       setPingSuccess(`連線正常：${res.message || 'OK'}${verNote}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ping 測試失敗');

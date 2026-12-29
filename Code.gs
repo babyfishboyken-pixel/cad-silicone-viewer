@@ -1,24 +1,25 @@
 /**
- * 工程矽利康全功能雲端中繼 API (v4.0 — Gzip 壓縮傳輸 + Google Drive 大案場快照 + O(1) 批次寫入 + 防覆蓋保護 + 報價單範本庫)
+ * 工程矽利康全功能雲端中繼 API (v4.1 — 懶載入分頁 + Gzip 壓縮傳輸 + Drive 快照快取 + 原子改名 + O(1) 批次寫入 + 防覆蓋保護)
  *
  * 支援 GET 端點（皆須帶 secret）：
  *   - ?action=ping
- *   - ?action=list                    -> 輕量案場目錄（僅讀 1_案場總覽摘要，< 5 KB，絕不讀 2D 線段）
- *   - ?action=get&id=<projectId>      -> 單一案場按需載入（支援 &accept_gz=1 直接回傳 Drive Gzip 快照，亦相容舊參數 &project=）
+ *   - ?action=list                    -> 輕量案場目錄（僅開 1_案場總覽，絕不讀 2D 線段）
+ *   - ?action=get&id=<projectId>      -> 單一案場按需載入（僅開 SYS_DATA，支援 &accept_gz=1 直接回傳 Drive Gzip 快照）
  *   - ?action=get_templates
  *   - ?action=get_quote_templates
  *   - （未帶 action 預設同 list，向下相容舊版客戶端）
  *
  * 支援 POST 端點（Content-Type: text/plain;charset=utf-8，Body JSON 含 secret 與 action）：
- *   - save_project / sync_project / save  -> 儲存整案（支援 payload_gz_b64；>250KB 自動存 Drive Gzip 快照；伺服器統一產生 ISO updatedAt）
+ *   - save_project / sync_project / save  -> 儲存整案（支援 payload_gz_b64 與 skip_matrix 快速自動存檔；>250KB 自動存 Drive Gzip 快照）
+ *   - rename_project                      -> 原子重新命名案場（保留底圖參照與其他案場）
  *   - update_item_status                  -> 單筆更新備註／狀態
  *   - save_templates                      -> 儲存範本與自訂積木
  *   - save_quote_templates                -> 儲存建商報價單範本庫
  *   - delete_project                      -> 刪除指定案場（清理 project_snapshots 快照，保留 project_assets 原始圖資）
  */
 const API_SECRET = 'YOUR_API_SECRET'; // 👈 部署前請在 Google Apps Script 編輯器改成你的專屬密碼（切勿寫死在公開原始碼）
-const GAS_VERSION = '4.0';
-const GAS_CAPABILITIES = ['gzip_payload', 'drive_snapshot', 'batch_sheets'];
+const GAS_VERSION = '4.1';
+const GAS_CAPABILITIES = ['gzip_payload', 'drive_snapshot', 'batch_sheets', 'rename_project', 'fast_autosave'];
 const PROJECT_ASSETS_PATH = ['數量計算APP資料', 'project_assets'];
 const PROJECT_SNAPSHOTS_PATH = ['數量計算APP資料', 'project_snapshots'];
 const DRIVE_SNAPSHOT_THRESHOLD_CHARS = 250000;
@@ -93,30 +94,64 @@ function getOrCreateSheet(ss, name, headers, hide) {
   return sheet;
 }
 
-function ensureAllSheets(ss) {
-  return {
-    overview: getOrCreateSheet(ss, SHEETS.OVERVIEW, [
+const SHEET_DEFS = {
+  overview: {
+    name: SHEETS.OVERVIEW,
+    headers: [
       '案場名稱', '最後更新時間', '更新來源', '未稅總計', '待確認預估總價',
       '待確認項數', '標準層樓層數', '每層戶數', '每層浴廁數'
-    ], false),
-    billing: getOrCreateSheet(ss, SHEETS.BILLING, [
+    ],
+    hide: false
+  },
+  billing: {
+    name: SHEETS.BILLING,
+    headers: [
       '案場名稱', '項目ID', '項次', '請款工項名稱', '狀態',
       '實作數量', '單位', '損耗係數', '合約單價', '預估金額', '備註', '最後更新時間'
-    ], false),
-    matrix: getOrCreateSheet(ss, SHEETS.MATRIX, [
+    ],
+    hide: false
+  },
+  matrix: {
+    name: SHEETS.MATRIX,
+    headers: [
       '案場名稱', '代表樓層', '工項分類', '圖面編號', '品項/材質',
       '高(m)', '寬(m)', '計算公式', '單顆施作尺寸', '各戶數量分布', '每層數量', '樓層數', '總數', '總米數/才數'
-    ], false),
-    quoteTemplates: getOrCreateSheet(ss, SHEETS.QUOTE_TEMPLATES, [
+    ],
+    hide: false
+  },
+  quoteTemplates: {
+    name: SHEETS.QUOTE_TEMPLATES,
+    headers: [
       '範本ID', '範本名稱', '建商/說明', '項次', '品項ID', '品項名稱',
       '單位', '未稅單價', '計算模式', '綁定來源(JSON)', '設備連動', '最後更新時間'
-    ], false),
-    sys: getOrCreateSheet(ss, SHEETS.SYS_DATA, [
-      '鍵值名稱', '最後更新時間', '分段數', 'Chunk_0'
-    ], true),
-    templates: getOrCreateSheet(ss, SHEETS.SYS_TEMPLATES, [
-      '鍵值名稱', '最後更新時間', '分段數', 'Chunk_0'
-    ], true)
+    ],
+    hide: false
+  },
+  sys: {
+    name: SHEETS.SYS_DATA,
+    headers: ['鍵值名稱', '最後更新時間', '分段數', 'Chunk_0'],
+    hide: true
+  },
+  templates: {
+    name: SHEETS.SYS_TEMPLATES,
+    headers: ['鍵值名稱', '最後更新時間', '分段數', 'Chunk_0'],
+    hide: true
+  }
+};
+
+function getSheet(ss, key) {
+  const def = SHEET_DEFS[key];
+  return getOrCreateSheet(ss, def.name, def.headers, def.hide);
+}
+
+function ensureAllSheets(ss) {
+  return {
+    overview: getSheet(ss, 'overview'),
+    billing: getSheet(ss, 'billing'),
+    matrix: getSheet(ss, 'matrix'),
+    quoteTemplates: getSheet(ss, 'quoteTemplates'),
+    sys: getSheet(ss, 'sys'),
+    templates: getSheet(ss, 'templates')
   };
 }
 
@@ -128,8 +163,6 @@ function doGet(e) {
       return jsonOut({ ok: false, error: '金鑰錯誤，拒絕存取' });
     }
 
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const sheets = ensureAllSheets(ss);
     // 未帶 action 參數時維持 list 預設行為，確保舊版客戶端向下相容
     const action = p.action || 'list';
 
@@ -143,9 +176,12 @@ function doGet(e) {
       });
     }
 
-    // 1. 輕量案場清單：只讀 1_案場總覽 9 欄摘要（絕不讀 SYS_DATA 分塊 JSON，體積 < 5 KB）
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    // 1. 輕量案場清單：只開 1_案場總覽 9 欄摘要（絕不讀 SYS_DATA 分塊 JSON，體積 < 5 KB）
     if (action === 'list') {
-      const lastRow = sheets.overview.getLastRow();
+      const overviewSheet = getSheet(ss, 'overview');
+      const lastRow = overviewSheet.getLastRow();
       if (lastRow <= 1) {
         return jsonOut({
           ok: true,
@@ -155,7 +191,7 @@ function doGet(e) {
           projects: []
         });
       }
-      const rows = sheets.overview.getRange(2, 1, lastRow - 1, 9).getValues();
+      const rows = overviewSheet.getRange(2, 1, lastRow - 1, 9).getValues();
 
       // 僅在有舊資料列缺 updatedAt 時，才輕量讀取 SYS_DATA 第 1~2 欄（完全不讀分塊內容）
       let sysMetaMap = null;
@@ -163,7 +199,7 @@ function doGet(e) {
         return r[0] && !normalizeTimestamp(r[1]);
       });
       if (needsSysFallback) {
-        sysMetaMap = loadSysTimestampsOnly(sheets.sys);
+        sysMetaMap = loadSysTimestampsOnly(getSheet(ss, 'sys'));
       }
 
       const projects = rows
@@ -210,7 +246,7 @@ function doGet(e) {
         return jsonOut({ ok: false, error: '缺少 id（或 project）參數' });
       }
       const wantGz = String(p.accept_gz || '') === '1';
-      const rec = loadProjectSnapshotWithMeta(sheets.sys, projectId, wantGz);
+      const rec = loadProjectSnapshotWithMeta(getSheet(ss, 'sys'), projectId, wantGz);
       if (!rec) {
         return jsonOut({ ok: false, error: '找不到該案場資料：' + projectId });
       }
@@ -260,11 +296,15 @@ function doGet(e) {
     }
 
     if (action === 'get_templates') {
-      const data = loadChunkedRecord(sheets.templates, 'GLOBAL_TEMPLATES') || {
+      const tplSheets = {
+        templates: getSheet(ss, 'templates'),
+        quoteTemplates: getSheet(ss, 'quoteTemplates')
+      };
+      const data = loadChunkedRecord(tplSheets.templates, 'GLOBAL_TEMPLATES') || {
         templates: [],
         custom_blocks: []
       };
-      const quoteTemplates = loadQuoteTemplatesFromSheetOrChunk(sheets);
+      const quoteTemplates = loadQuoteTemplatesFromSheetOrChunk(tplSheets);
       if (quoteTemplates) {
         data.quote_templates = quoteTemplates;
       }
@@ -272,7 +312,11 @@ function doGet(e) {
     }
 
     if (action === 'get_quote_templates') {
-      const quoteTemplates = loadQuoteTemplatesFromSheetOrChunk(sheets) || [];
+      const tplSheets = {
+        templates: getSheet(ss, 'templates'),
+        quoteTemplates: getSheet(ss, 'quoteTemplates')
+      };
+      const quoteTemplates = loadQuoteTemplatesFromSheetOrChunk(tplSheets) || [];
       return jsonOut({ ok: true, quote_templates: quoteTemplates });
     }
 
@@ -346,10 +390,9 @@ function doPost(e) {
     }
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const sheets = ensureAllSheets(ss);
     const action = body.action;
 
-    // 動作 1：儲存整案（支援 payload_gz_b64；>250KB 自動存 Google Drive Gzip 快照；統一由伺服器產生 ISO updatedAt）
+    // 動作 1：儲存整案（支援 payload_gz_b64 與 skip_matrix 快速自動存檔；>250KB 自動存 Drive Gzip 快照）
     if (action === 'sync_project' || action === 'save_project' || action === 'save') {
       let payload = body.payload || body.project;
       if (!payload && typeof body.payload_gz_b64 === 'string' && body.payload_gz_b64) {
@@ -365,11 +408,12 @@ function doPost(e) {
       payload.id = payload.id || projectName;
       payload.name = payload.name || projectName;
 
+      const sysSheet = getSheet(ss, 'sys');
       const expectedTs = normalizeTimestamp(body.expected_updated_at || body.expectedUpdatedAt);
       const clientSaveId = String(body.client_save_id || body.clientSaveId || '').trim();
       const forceFlag = body.force_overwrite === true || body.forceOverwrite === true;
       if (expectedTs && !forceFlag) {
-        const existingMeta = findSysRowMeta(sheets.sys, projectName);
+        const existingMeta = findSysRowMeta(sysSheet, projectName);
         if (existingMeta && existingMeta.updatedAt) {
           const existingMs = parseTimestampMs(existingMeta.updatedAt);
           const expectedMs = parseTimestampMs(expectedTs);
@@ -377,7 +421,7 @@ function doPost(e) {
             ? Math.abs(existingMs - expectedMs) > 1000
             : (existingMeta.updatedAt !== expectedTs);
           if (isDiff) {
-            const ptr = readFirstChunkPointer(sheets.sys, existingMeta.rowIndex);
+            const ptr = readFirstChunkPointer(sysSheet, existingMeta.rowIndex);
             let existingLastSaveId = '';
             let existingSource = '其他裝置';
             let existingConfirmedTotal = 0;
@@ -386,7 +430,7 @@ function doPost(e) {
               existingSource = String(ptr.source || '其他裝置');
               existingConfirmedTotal = Number(ptr.confirmed_total) || 0;
             } else {
-              const existingRec = loadProjectSnapshotWithMeta(sheets.sys, projectName, false);
+              const existingRec = loadProjectSnapshotWithMeta(sysSheet, projectName, false);
               const existingPayload = existingRec ? existingRec.payload : null;
               existingLastSaveId = String((existingPayload && existingPayload.last_client_save_id) || '');
               existingSource = String((existingPayload && existingPayload.source) || '其他裝置');
@@ -419,10 +463,13 @@ function doPost(e) {
       payload.source = payload.source || (action === 'sync_project' ? '電腦本機推播' : '手機/雲端工作台編輯');
       recalcPayloadSummary(payload);
 
-      saveProjectSnapshot(sheets.sys, projectName, payload, ts);
-      upsertOverviewRow(sheets.overview, payload);
-      replaceBillingRows(sheets.billing, payload);
-      replaceMatrixRows(sheets.matrix, payload);
+      saveProjectSnapshot(sysSheet, projectName, payload, ts);
+      upsertOverviewRow(getSheet(ss, 'overview'), payload);
+      replaceBillingRows(getSheet(ss, 'billing'), payload);
+      if (body.skip_matrix !== true) {
+        replaceMatrixRows(getSheet(ss, 'matrix'), payload);
+      }
+      SpreadsheetApp.flush();
 
       return jsonOut({
         ok: true,
@@ -447,7 +494,8 @@ function doPost(e) {
         return jsonOut({ ok: false, error: '參數不完整或狀態值無效' });
       }
 
-      const existingRec = loadProjectSnapshotWithMeta(sheets.sys, projectName, false);
+      const sysSheet = getSheet(ss, 'sys');
+      const existingRec = loadProjectSnapshotWithMeta(sysSheet, projectName, false);
       const payload = existingRec ? existingRec.payload : null;
       if (!payload) return jsonOut({ ok: false, error: '找不到案場：' + projectName });
 
@@ -465,9 +513,10 @@ function doPost(e) {
       payload.source = '手機現場更新';
       recalcPayloadSummary(payload);
 
-      saveProjectSnapshot(sheets.sys, projectName, payload, ts);
-      upsertOverviewRow(sheets.overview, payload);
-      replaceBillingRows(sheets.billing, payload);
+      saveProjectSnapshot(sysSheet, projectName, payload, ts);
+      upsertOverviewRow(getSheet(ss, 'overview'), payload);
+      replaceBillingRows(getSheet(ss, 'billing'), payload);
+      SpreadsheetApp.flush();
 
       return jsonOut({
         ok: true,
@@ -483,10 +532,16 @@ function doPost(e) {
     if (action === 'save_templates') {
       const ts = nowIso();
       const data = body.data || { templates: [], custom_blocks: [] };
-      saveChunkedRecord(sheets.templates, 'GLOBAL_TEMPLATES', data, ts);
+      const tplSheet = getSheet(ss, 'templates');
+      saveChunkedRecord(tplSheet, 'GLOBAL_TEMPLATES', data, ts);
       if (Array.isArray(data.quote_templates)) {
-        saveQuoteTemplatesToSheetAndChunk(sheets, data.quote_templates, ts);
+        saveQuoteTemplatesToSheetAndChunk(
+          { templates: tplSheet, quoteTemplates: getSheet(ss, 'quoteTemplates') },
+          data.quote_templates,
+          ts
+        );
       }
+      SpreadsheetApp.flush();
       return jsonOut({ ok: true, updatedAt: ts, updated_at: ts, message: '範本與積木庫已同步至雲端' });
     }
 
@@ -494,7 +549,12 @@ function doPost(e) {
     if (action === 'save_quote_templates') {
       const ts = nowIso();
       const quoteTemplates = Array.isArray(body.quote_templates) ? body.quote_templates : [];
-      saveQuoteTemplatesToSheetAndChunk(sheets, quoteTemplates, ts);
+      saveQuoteTemplatesToSheetAndChunk(
+        { templates: getSheet(ss, 'templates'), quoteTemplates: getSheet(ss, 'quoteTemplates') },
+        quoteTemplates,
+        ts
+      );
+      SpreadsheetApp.flush();
       return jsonOut({
         ok: true,
         updatedAt: ts,
@@ -503,21 +563,89 @@ function doPost(e) {
       });
     }
 
+    // 動作 4.5：原子重新命名案場（保留底圖參照與其他案場）
+    if (action === 'rename_project') {
+      const oldName = String(body.old_name || body.oldName || '').trim();
+      const newName = String(body.new_name || body.newName || '').trim();
+      if (!oldName || !newName) {
+        return jsonOut({ ok: false, error: '缺少 old_name 或 new_name' });
+      }
+      if (oldName === newName) {
+        return jsonOut({ ok: true, gas_version: GAS_VERSION, project_name: newName, message: '案場名稱未變更' });
+      }
+
+      const sysSheet = getSheet(ss, 'sys');
+      const overviewSheet = getSheet(ss, 'overview');
+      if (findSysRowMeta(sysSheet, newName)) {
+        return jsonOut({ ok: false, error: '案場名稱已存在：' + newName });
+      }
+
+      const oldMeta = findSysRowMeta(sysSheet, oldName);
+      if (!oldMeta) {
+        return jsonOut({ ok: false, error: '找不到原案場資料：' + oldName });
+      }
+      const oldPtr = readFirstChunkPointer(sysSheet, oldMeta.rowIndex);
+      const oldRec = loadProjectSnapshotWithMeta(sysSheet, oldName, false);
+      if (!oldRec || !oldRec.payload) {
+        return jsonOut({ ok: false, error: '無法讀取原案場內容：' + oldName });
+      }
+
+      const ts = nowIso();
+      const payload = oldRec.payload;
+      payload.project_name = newName;
+      payload.name = newName;
+      payload.updatedAt = ts;
+      payload.updated_at = ts;
+
+      saveProjectSnapshot(sysSheet, newName, payload, ts);
+      const newMeta = findSysRowMeta(sysSheet, newName);
+      const newPtr = newMeta ? readFirstChunkPointer(sysSheet, newMeta.rowIndex) : null;
+
+      // 更新 1_案場總覽 案場名稱與時間戳（找不到舊列則補插）
+      renameOverviewRow(overviewSheet, oldName, newName, payload);
+      renameColumnAInBatch(getSheet(ss, 'billing'), oldName, newName);
+      renameColumnAInBatch(getSheet(ss, 'matrix'), oldName, newName);
+
+      // 刪除舊 SYS_DATA 列與不同 ID 的舊 Drive 快照
+      deleteRowsByKey(sysSheet, oldName);
+      if (
+        oldPtr &&
+        oldPtr.__storage === 'drive_gzip' &&
+        oldPtr.driveFileId &&
+        (!newPtr || newPtr.driveFileId !== oldPtr.driveFileId)
+      ) {
+        trashDriveFileById(oldPtr.driveFileId);
+      }
+      SpreadsheetApp.flush();
+
+      return jsonOut({
+        ok: true,
+        gas_version: GAS_VERSION,
+        capabilities: GAS_CAPABILITIES,
+        project_name: newName,
+        updatedAt: ts,
+        updated_at: ts,
+        message: '已將案場重新命名為：' + newName
+      });
+    }
+
     // 動作 5：刪除案場（清理 project_snapshots 快照，保留 project_assets 原始圖資）
     if (action === 'delete_project') {
       const name = String(body.project_name || body.id || '').trim();
       if (!name) return jsonOut({ ok: false, error: '缺少 project_name' });
-      const sysMeta = findSysRowMeta(sheets.sys, name);
+      const sysSheet = getSheet(ss, 'sys');
+      const sysMeta = findSysRowMeta(sysSheet, name);
       if (sysMeta) {
-        const ptr = readFirstChunkPointer(sheets.sys, sysMeta.rowIndex);
+        const ptr = readFirstChunkPointer(sysSheet, sysMeta.rowIndex);
         if (ptr && ptr.__storage === 'drive_gzip' && ptr.driveFileId) {
           trashDriveFileById(ptr.driveFileId);
         }
       }
-      deleteRowsByKey(sheets.sys, name);
-      deleteRowsByKey(sheets.overview, name);
-      replaceRowsByKeyBatch(sheets.billing, name, 12, []);
-      replaceRowsByKeyBatch(sheets.matrix, name, 14, []);
+      deleteRowsByKey(sysSheet, name);
+      deleteRowsByKey(getSheet(ss, 'overview'), name);
+      replaceRowsByKeyBatch(getSheet(ss, 'billing'), name, 12, []);
+      replaceRowsByKeyBatch(getSheet(ss, 'matrix'), name, 14, []);
+      SpreadsheetApp.flush();
       return jsonOut({ ok: true, gas_version: GAS_VERSION, message: '已刪除案場：' + name });
     }
 
@@ -768,11 +896,24 @@ function readFirstChunkPointer(sheet, rowIndex) {
 }
 
 function getOrCreateSnapshotsFolder(createIfMissing) {
+  const props = PropertiesService.getScriptProperties();
+  const cachedId = props.getProperty('SNAPSHOTS_FOLDER_ID');
+  if (cachedId) {
+    try {
+      const cachedFolder = DriveApp.getFolderById(cachedId);
+      if (cachedFolder && !cachedFolder.isTrashed()) {
+        return cachedFolder;
+      }
+    } catch (_) {}
+  }
   let current = DriveApp.getRootFolder();
   for (let i = 0; i < PROJECT_SNAPSHOTS_PATH.length; i++) {
     current = getOrCreateChildFolder(current, PROJECT_SNAPSHOTS_PATH[i], createIfMissing);
     if (!current) return null;
   }
+  try {
+    props.setProperty('SNAPSHOTS_FOLDER_ID', current.getId());
+  } catch (_) {}
   return current;
 }
 
@@ -952,16 +1093,23 @@ function replaceRowsByKeyBatch(sheet, keyName, colCount, newRows) {
   const lastRow = sheet.getLastRow();
   const prevDataRows = lastRow > 1 ? lastRow - 1 : 0;
   let kept = [];
+  let removedCount = 0;
   if (prevDataRows > 0) {
     const existing = sheet.getRange(2, 1, prevDataRows, colCount).getValues();
     for (let i = 0; i < existing.length; i++) {
       const k = String(existing[i][0] || '').trim();
-      if (k && k !== target) {
+      if (k === target) {
+        removedCount++;
+      } else if (k) {
         kept.push(existing[i]);
       }
     }
   }
-  const finalRows = kept.concat(newRows || []);
+  const addRows = newRows || [];
+  if (removedCount === 0 && addRows.length === 0) {
+    return;
+  }
+  const finalRows = kept.concat(addRows);
   if (finalRows.length > 0) {
     const neededRows = 1 + finalRows.length;
     if (sheet.getMaxRows() < neededRows) {
@@ -970,7 +1118,46 @@ function replaceRowsByKeyBatch(sheet, keyName, colCount, newRows) {
     sheet.getRange(2, 1, finalRows.length, colCount).setValues(finalRows);
   }
   if (prevDataRows > finalRows.length) {
-    sheet.deleteRows(2 + finalRows.length, prevDataRows - finalRows.length);
+    const excess = prevDataRows - finalRows.length;
+    const clearStart = 2 + finalRows.length;
+    sheet.getRange(clearStart, 1, excess, colCount).clearContent();
+    if (sheet.getMaxRows() - excess >= 2) {
+      sheet.deleteRows(clearStart, excess);
+    }
+  }
+}
+
+function renameOverviewRow(sheet, oldName, newName, payload) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow > 1) {
+    const names = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+    const target = String(oldName).trim();
+    for (let i = 0; i < names.length; i++) {
+      if (String(names[i][0] || '').trim() === target) {
+        const storedTs = "'" + String(payload.updatedAt || payload.updated_at || nowIso());
+        sheet.getRange(i + 2, 1, 1, 2).setValues([[newName, storedTs]]);
+        return;
+      }
+    }
+  }
+  upsertOverviewRow(sheet, payload);
+}
+
+function renameColumnAInBatch(sheet, oldName, newName) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return;
+  const range = sheet.getRange(2, 1, lastRow - 1, 1);
+  const vals = range.getValues();
+  const target = String(oldName).trim();
+  let changed = false;
+  for (let i = 0; i < vals.length; i++) {
+    if (String(vals[i][0] || '').trim() === target) {
+      vals[i][0] = newName;
+      changed = true;
+    }
+  }
+  if (changed) {
+    range.setValues(vals);
   }
 }
 
@@ -1065,12 +1252,17 @@ function writeProjectManifest(folder, manifest) {
 }
 
 function upsertDriveFile(folder, fileName, blob) {
+  // Atomic write: create new file FIRST, then trash older duplicates only after creation succeeds
+  const created = folder.createFile(blob);
+  const newId = created.getId();
   const it = folder.getFilesByName(fileName);
   while (it.hasNext()) {
-    try { it.next().setTrashed(true); } catch (_) {}
+    const existing = it.next();
+    if (existing.getId() !== newId) {
+      try { existing.setTrashed(true); } catch (_) {}
+    }
   }
-  const created = folder.createFile(blob);
-  return created.getId();
+  return newId;
 }
 
 function trashDriveFileById(fileId) {

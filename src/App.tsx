@@ -43,10 +43,12 @@ import {
   fetchProjectState,
   getDetectedGasVersion,
   isGasV4OrNewer,
+  isGasVersionAtLeast,
   loadCachedCustomBlocks,
   loadCachedQuoteTemplates,
   loadCachedTemplates,
   pingGas,
+  renameProjectInCloud,
   saveCachedCustomBlocks,
   saveCachedQuoteTemplates,
   saveCachedTemplates,
@@ -1783,6 +1785,67 @@ export function App() {
     const prevActiveKey = activeLoadedProjectKeyRef.current;
     const prevLastActiveId = loadLastActiveProjectId();
 
+    // Fast atomic rename when GAS v4.1+ is deployed and target has no unsaved local edits
+    const canTryAtomicRename =
+      isGasVersionAtLeast(gasConfig.url, 4, 1) &&
+      (!isTargetActive || !hasUnsavedChangesRef.current);
+
+    if (canTryAtomicRename) {
+      try {
+        const res = await renameProjectInCloud(gasConfig, oldName, newName);
+        const newTs = String(res.updatedAt || res.updated_at || new Date().toISOString()).trim();
+        const prevCached = await getCachedProject(oldName);
+        if (isTargetActive) {
+          const renamedActive: WorkspaceState = {
+            ...workspaceRef.current,
+            project_name: newName,
+            updated_at: newTs,
+          };
+          workspaceRef.current = renamedActive;
+          setWorkspace(renamedActive);
+          setActiveLoadedProjectKey(newName);
+          setBaseUpdatedAt(newTs);
+          setHasUnsavedChanges(false);
+          setAutoSaveState('synced');
+          await putCachedProject(newName, renamedActive, newTs);
+        } else if (prevCached) {
+          const renamedCached: WorkspaceState = {
+            ...prevCached.workspace,
+            project_name: newName,
+            updated_at: newTs,
+          };
+          await putCachedProject(newName, renamedCached, newTs);
+        }
+        await deleteCachedProject(oldName);
+        clearUncertainSelfSave(oldName);
+        renameProjectWorkflowCount(oldName, newName);
+        setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
+        const nextOrder = renameProjectInOrder(oldName, newName);
+        setProjectOrder(nextOrder);
+        saveProjectOrder(nextOrder);
+        const finalizedProjects = prevProjects.map((p) =>
+          p.project_name === oldName ? { ...p, project_name: newName, updated_at: newTs } : p
+        );
+        setProjects(finalizedProjects);
+        saveCachedProjectListMeta(finalizedProjects);
+        if (prevLastActiveId === oldName) {
+          saveLastActiveProjectId(newName);
+        }
+        if (cloudNewerNotice?.projectId === oldName) {
+          setCloudNewerNotice(null);
+        }
+        showToast('success', `✓ 已將案場重新命名為「${newName}」並同步至雲端`);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (!msg.includes('未知的 POST action')) {
+          showToast('error', `案場改名失敗：${msg || '雲端寫入錯誤'}`);
+          return false;
+        }
+        // Fallback transparently to legacy save+delete flow below
+      }
+    }
+
     let sourceWorkspace: WorkspaceState;
     try {
       if (isTargetActive) {
@@ -2015,15 +2078,55 @@ export function App() {
       }
 
       // Strictly await cloud confirmation before removing from UI or local cache (no fake delete)
-      await deleteProjectInCloud(gasConfig, targetId);
+      let verifiedAfterTimeout = false;
+      let latestListFromProbe: ProjectListItem[] | null = null;
+      try {
+        await deleteProjectInCloud(gasConfig, targetId);
+      } catch (delErr) {
+        const isUncertain = Boolean(
+          (delErr as { isUncertainTransport?: boolean })?.isUncertainTransport
+        );
+        if (isUncertain) {
+          try {
+            const { projects: verifyList } = await fetchProjectList(gasConfig, {
+              timeoutMs: 12000,
+            });
+            const stillExists = verifyList.some((p) => p.project_name === targetId);
+            if (!stillExists) {
+              verifiedAfterTimeout = true;
+              latestListFromProbe = verifyList;
+            } else if (!isGasV4OrNewer(gasConfig.url)) {
+              throw new Error(
+                '雲端刪除逾時，且試算表中該案場仍存在。偵測到 GAS 仍為舊版（v3.0），請更新部署最新版 Code.gs（v4.1）後再試。'
+              );
+            }
+          } catch (probeErr) {
+            if (
+              probeErr instanceof Error &&
+              probeErr.message.includes('偵測到 GAS 仍為舊版')
+            ) {
+              throw probeErr;
+            }
+            // probe itself failed; rethrow original delete error below
+          }
+        }
+        if (!verifiedAfterTimeout) {
+          throw delErr;
+        }
+      }
 
       await deleteCachedProject(targetId);
       clearUncertainSelfSave(targetId);
-      setProjects((prev) => {
-        const nextList = prev.filter((p) => p.project_name !== targetId);
-        saveCachedProjectListMeta(nextList);
-        return nextList;
-      });
+      if (latestListFromProbe) {
+        setProjects(latestListFromProbe);
+        saveCachedProjectListMeta(latestListFromProbe);
+      } else {
+        setProjects((prev) => {
+          const nextList = prev.filter((p) => p.project_name !== targetId);
+          saveCachedProjectListMeta(nextList);
+          return nextList;
+        });
+      }
       const nextOrder = removeProjectFromOrder(targetId);
       setProjectOrder(nextOrder);
       removeProjectWorkflowCount(targetId);
@@ -2053,7 +2156,12 @@ export function App() {
       deletingLobbyProjectRef.current = null;
       setDeletingLobbyProjectId(null);
       closeModalWithHistory('delete_project');
-      showToast('success', `✓ 已從雲端刪除案場：${card.name}（Google Drive 底圖備份已保留）`);
+      showToast(
+        'success',
+        verifiedAfterTimeout
+          ? `✅ 雲端已確認刪除成功（逾時後自動核對確認）：${card.name}`
+          : `✓ 已從雲端刪除案場：${card.name}（Google Drive 底圖備份已保留）`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : '雲端刪除失敗，請確認網路與 GAS 狀態';
       setDeleteProjectError(msg);
@@ -2075,7 +2183,37 @@ export function App() {
   const handleDeleteCurrentProject = async () => {
     if (isDemoMode || !gasConfig.url) return;
     const targetName = workspace.project_name;
-    const res = await deleteProjectInCloud(gasConfig, targetName);
+    let verifiedAfterTimeout = false;
+    let verifiedList: ProjectListItem[] | null = null;
+    let resMessage = '';
+    try {
+      const res = await deleteProjectInCloud(gasConfig, targetName);
+      resMessage = res.message || '';
+    } catch (delErr) {
+      const isUncertain = Boolean(
+        (delErr as { isUncertainTransport?: boolean })?.isUncertainTransport
+      );
+      if (isUncertain) {
+        try {
+          const { projects: probeList } = await fetchProjectList(gasConfig, { timeoutMs: 12000 });
+          if (!probeList.some((p) => p.project_name === targetName)) {
+            verifiedAfterTimeout = true;
+            verifiedList = probeList;
+          } else if (!isGasV4OrNewer(gasConfig.url)) {
+            throw new Error(
+              '雲端刪除逾時，且試算表中該案場仍存在。偵測到 GAS 仍為舊版（v3.0），請更新部署最新版 Code.gs（v4.1）後再試。'
+            );
+          }
+        } catch (probeErr) {
+          if (probeErr instanceof Error && probeErr.message.includes('偵測到 GAS 仍為舊版')) {
+            throw probeErr;
+          }
+        }
+      }
+      if (!verifiedAfterTimeout) {
+        throw delErr;
+      }
+    }
     await deleteCachedProject(targetName);
     clearUncertainSelfSave(targetName);
     const nextOrder = removeProjectFromOrder(targetName);
@@ -2083,8 +2221,13 @@ export function App() {
     removeProjectWorkflowCount(targetName);
     setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
     setCloudNewerNotice(null);
-    showToast('success', res.message || `已刪除雲端案場：${targetName}`);
-    const { projects: list } = await fetchProjectList(gasConfig);
+    showToast(
+      'success',
+      verifiedAfterTimeout
+        ? `✅ 雲端已確認刪除成功（逾時後自動核對確認）：${targetName}`
+        : resMessage || `已刪除雲端案場：${targetName}`
+    );
+    const list = verifiedList ?? (await fetchProjectList(gasConfig)).projects;
     setProjects(list);
     saveCachedProjectListMeta(list);
     saveLastActiveProjectId('');
@@ -2113,6 +2256,18 @@ export function App() {
       if (savingInFlightRef.current) {
         if (!forceOverwrite) {
           pendingDirtyRef.current = true;
+          if (!silent && inFlightSavePromiseRef.current) {
+            // Manual save click waits for the in-flight auto-save and then performs a full save (with matrix)
+            try {
+              await inFlightSavePromiseRef.current;
+            } catch {
+              // proceed to manual save
+            }
+            if (!conflictActiveRef.current) {
+              return handleSaveToCloud(overrideState ?? workspaceRef.current, false, false);
+            }
+            return false;
+          }
           if (inFlightSavePromiseRef.current) {
             return inFlightSavePromiseRef.current;
           }
@@ -2166,6 +2321,7 @@ export function App() {
             force_overwrite: forceOverwrite,
             client_save_id: clientSaveId,
             device_id: device.deviceId,
+            skip_matrix: silent && !forceOverwrite,
           });
           const newTs = String(res.updatedAt || res.updated_at || new Date().toISOString()).trim();
           clearUncertainSelfSave(targetState.project_name);
@@ -2422,7 +2578,7 @@ export function App() {
                   getDetectedGasVersion(gasConfig.url) === '3.0')
               ) {
                 msg =
-                  '雲端存檔逾時：您目前部署的 Google Apps Script 為舊版（v3.0），寫入大型多樓層案場時會超過試算表執行時間上限。請將最新版 Code.gs（v4.0，含 Gzip 壓縮＋Drive 快照＋批次寫入）重新部署至 GAS 即可秒速完成存檔。';
+                  '雲端存檔逾時：您目前部署的 Google Apps Script 為舊版（v3.0），寫入大型多樓層案場時會超過試算表執行時間上限。請將最新版 Code.gs（v4.1，含 Gzip 壓縮＋Drive 快照＋批次寫入）重新部署至 GAS 即可秒速完成存檔。';
               }
             }
             if (forceOverwrite) {
@@ -3848,6 +4004,12 @@ export function App() {
         <ProjectLobby
           cards={lobbyCards}
           hasGasConfig={Boolean(gasConfig.url)}
+          isLegacyGas={Boolean(
+            gasConfig.url &&
+              getDetectedGasVersion(gasConfig.url) &&
+              !isGasV4OrNewer(gasConfig.url)
+          )}
+          detectedGasVersion={gasConfig.url ? getDetectedGasVersion(gasConfig.url) : null}
           syncStatus={syncStatus}
           refreshingList={refreshingList}
           openingProjectId={openingProjectId}
@@ -3964,40 +4126,70 @@ export function App() {
               <span className="hidden lg:inline">重整</span>
             </button>
 
-            {/* Unified Cloud Sync Status + Save to Cloud Button */}
+            {/* Unified Cloud Sync Status + Save to Cloud Button (Truthful on both mobile & desktop) */}
             {(() => {
               const isErr = !isDemoMode && Boolean(gasConfig.url) && autoSaveState === 'error';
-              const isSavingOrPending =
+              const isSaving =
                 !isDemoMode &&
                 Boolean(gasConfig.url) &&
-                (savingCloud ||
-                  autoSaveState === 'saving' ||
-                  hasUnsavedChanges ||
-                  autoSaveState === 'pending');
+                (savingCloud || autoSaveState === 'saving');
+              const isDirty =
+                !isDemoMode &&
+                Boolean(gasConfig.url) &&
+                !isErr &&
+                !isSaving &&
+                (hasUnsavedChanges || autoSaveState === 'pending');
               const isSynced =
-                !isDemoMode && Boolean(gasConfig.url) && !isErr && !isSavingOrPending;
+                !isDemoMode &&
+                Boolean(gasConfig.url) &&
+                !isErr &&
+                !isSaving &&
+                !isDirty &&
+                autoSaveState === 'synced';
 
               const btnClass = isErr
                 ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/55 text-rose-200'
-                : isSavingOrPending
-                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-300 shadow-md shadow-amber-950/40'
-                  : isSynced
-                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/45 text-emerald-300'
-                    : hasUnsavedChanges
-                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-300'
+                : isSaving
+                  ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                  : isDirty
+                    ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-300 shadow-md shadow-amber-950/40'
+                    : isSynced
+                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/45 text-emerald-300'
                       : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700';
 
               const btnTitle = isErr
-                ? autoSaveError || '雲端同步失敗，點擊立即重試'
-                : savingCloud || autoSaveState === 'saving'
-                  ? '雲端同步中…'
-                  : hasUnsavedChanges || autoSaveState === 'pending'
-                    ? '有變更（3秒後自動儲存），點擊可立即儲存至雲端'
+                ? autoSaveError || '雲端存檔失敗，點擊立即重試'
+                : isSaving
+                  ? '正在同步寫入雲端 Google 試算表…'
+                  : isDirty
+                    ? '尚有未儲存變更，點擊立即儲存至雲端'
                     : lastCloudSyncDisplay
-                      ? `最後同步時間：${lastCloudSyncDisplay}，點擊可手動儲存`
+                      ? `已確認雲端同步完成（${lastCloudSyncDisplay}），點擊可手動儲存完整明細`
                       : lastSyncedUpdatedAt
-                        ? `最後同步：${formatTaiwanDateTime(lastSyncedUpdatedAt)}，點擊可手動儲存`
+                        ? `最後同步：${formatTaiwanDateTime(lastSyncedUpdatedAt)}，點擊可手動儲存完整明細`
                         : '儲存至雲端 Google 試算表';
+
+              const mobileLabel = isErr
+                ? '重試'
+                : isSaving
+                  ? '儲存中'
+                  : isDirty
+                    ? '儲存'
+                    : isSynced
+                      ? '已同步'
+                      : '儲存';
+
+              const desktopLabel = isErr
+                ? '存檔失敗・重試'
+                : isSaving
+                  ? '儲存中...'
+                  : isDirty
+                    ? '未儲存・儲存'
+                    : isSynced
+                      ? lastCloudSyncDisplay
+                        ? `已同步 ${lastCloudSyncDisplay}`
+                        : '已同步'
+                      : '儲存至雲端';
 
               return (
                 <button
@@ -4007,27 +4199,23 @@ export function App() {
                   className={`relative px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap ${btnClass}`}
                   title={btnTitle}
                 >
-                  {savingCloud || autoSaveState === 'saving' ? (
-                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  {isSaving ? (
+                    <RefreshCw className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" />
+                  ) : isErr ? (
+                    <AlertCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  ) : isSynced ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   ) : (
-                    <Save className="w-4 h-4" />
+                    <Save className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   )}
-                  <span className="hidden sm:inline">
-                    {isErr
-                      ? '同步失敗・重試'
-                      : savingCloud || autoSaveState === 'saving'
-                        ? '儲存中...'
-                        : '儲存至雲端'}
-                  </span>
-                  {(hasUnsavedChanges || autoSaveState === 'pending') &&
-                    !savingCloud &&
-                    autoSaveState !== 'saving' &&
-                    !isErr && (
-                      <span
-                        className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-300 ring-2 ring-slate-950 animate-pulse"
-                        aria-label="尚有未儲存變更"
-                      />
-                    )}
+                  <span className="sm:hidden">{mobileLabel}</span>
+                  <span className="hidden sm:inline">{desktopLabel}</span>
+                  {isDirty && (
+                    <span
+                      className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-300 ring-2 ring-slate-950 animate-pulse"
+                      aria-label="尚有未儲存變更"
+                    />
+                  )}
                 </button>
               );
             })()}

@@ -22,6 +22,7 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import {
+  AlertTriangle,
   Check,
   ChevronRight,
   Clock,
@@ -59,6 +60,8 @@ export interface LobbyProjectCard {
 interface ProjectLobbyProps {
   cards: LobbyProjectCard[];
   hasGasConfig: boolean;
+  isLegacyGas?: boolean;
+  detectedGasVersion?: string | null;
   syncStatus: 'idle' | 'syncing_list' | 'fetching_project' | 'synced' | 'offline';
   refreshingList: boolean;
   openingProjectId: string | null;
@@ -491,6 +494,8 @@ const SortableProjectCard: React.FC<SortableProjectCardProps> = ({
 export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
   cards,
   hasGasConfig,
+  isLegacyGas = false,
+  detectedGasVersion = null,
   syncStatus,
   refreshingList,
   openingProjectId,
@@ -716,6 +721,33 @@ export const ProjectLobby: React.FC<ProjectLobbyProps> = ({
 
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-5 pt-4 pb-10 space-y-4">
+        {/* Proactive Legacy GAS Warning Banner */}
+        {hasGasConfig && isLegacyGas && (
+          <div className="rounded-2xl bg-amber-950/45 border border-amber-500/45 p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="p-2 rounded-xl bg-amber-500/20 text-amber-300 shrink-0">
+                <AlertTriangle className="w-4 h-4" />
+              </div>
+              <div className="space-y-0.5 text-xs">
+                <div className="font-bold text-amber-200">
+                  偵測到雲端 GAS 仍為舊版（{detectedGasVersion ? `v${detectedGasVersion}` : 'v3.0'}），存檔與刪除容易逾時
+                </div>
+                <p className="text-slate-300 leading-relaxed">
+                  請將專案最新版 <code className="text-amber-200">Code.gs</code>（v4.1）貼至 Google Apps Script 並部署為「新版本」（網址不變），即可啟用 Gzip 壓縮、Drive 快照與批次極速讀寫。
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="shrink-0 px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              前往設定測試版本
+            </button>
+          </div>
+        )}
+
         {/* Unconfigured Cloud Notice */}
         {!hasGasConfig && (
           <div className="rounded-2xl bg-sky-950/40 border border-sky-500/35 p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3">
