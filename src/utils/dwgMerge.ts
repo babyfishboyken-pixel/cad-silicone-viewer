@@ -1,5 +1,5 @@
 import type { FloorPlanData, ScheduleEntry, WorkspaceState } from '../types/project';
-import { findScheduleEntry, normalizeCode } from './codeUtils';
+import { extractShortSectionTag, findScheduleEntry, normalizeCode } from './codeUtils';
 import { getAllWorkspaceFloors } from './floorHelpers';
 
 /** Width/height tolerance (meters) under which same-name codes are considered identical */
@@ -15,7 +15,7 @@ export interface MergeParsedDwgOptions {
   /** How to handle incoming floor names that already exist on target */
   floorConflictPolicy?: 'rename' | 'skip';
   /** How to handle incoming codes whose dimensions differ from existing target codes */
-  codeConflictPolicy?: 'split' | 'skip';
+  codeConflictPolicy?: 'split' | 'skip' | 'keep_existing';
 }
 
 export interface DwgMergeConflictReport {
@@ -80,13 +80,21 @@ export interface MergeParsedDwgResult {
   splitCodes: Array<{ from: string; to: string }>;
 }
 
-/** Sanitize a section label into a code-safe suffix (keeps CJK, letters, digits, dash). */
+/** Sanitize a section label into a short code-safe suffix (max 8 chars, avoids embedding full filenames). */
 export function sanitizeSectionSuffix(raw: string | undefined | null): string {
-  return String(raw ?? '')
-    .trim()
-    .replace(/\s+/g, '')
-    .replace(/[^\p{L}\p{N}\-_]/gu, '')
-    .slice(0, 24);
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  return extractShortSectionTag(trimmed, 2).slice(0, 8);
+}
+
+function isLikelyDefaultFallbackEntry(entry: ScheduleEntry): boolean {
+  const w = Number(entry.width) || 0;
+  const h = Number(entry.height) || 0;
+  const isDefaultHeight = Math.abs(h - 2.2) < 0.005;
+  const isDefaultFallbackRect = Math.abs(w - 1.0) < 0.005 && Math.abs(h - 2.1) < 0.005;
+  const note = String(entry.note || '');
+  const hasRealScheduleNote = Boolean(note) && !note.includes('預設');
+  return (isDefaultHeight || isDefaultFallbackRect) && !hasRealScheduleNote;
 }
 
 function sameSize(a: ScheduleEntry, b: ScheduleEntry): boolean {
@@ -178,7 +186,19 @@ export function mergeParsedDwgIntoProject(
       continue;
     }
 
-    if (opts.codeConflictPolicy === 'skip') {
+    if (opts.codeConflictPolicy === 'skip' || opts.codeConflictPolicy === 'keep_existing') {
+      renameMap.set(norm, existing.entry.code || existing.key);
+      mergedCodes.push(existing.entry.code || existing.key);
+      continue;
+    }
+
+    // Avoid splitting when incoming entry only fell back to parser defaults (e.g. missing schedule DWG)
+    if (
+      !opts.forceSplit &&
+      !opts.codeConflictPolicy &&
+      isLikelyDefaultFallbackEntry(inEntry) &&
+      !isLikelyDefaultFallbackEntry(existing.entry)
+    ) {
       renameMap.set(norm, existing.entry.code || existing.key);
       mergedCodes.push(existing.entry.code || existing.key);
       continue;

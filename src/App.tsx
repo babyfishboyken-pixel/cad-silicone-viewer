@@ -1127,7 +1127,7 @@ export function App() {
     result: DwgBatchImportResult,
     conflictOverride?: {
       floorConflictPolicy: 'rename' | 'skip';
-      codeConflictPolicy: 'split' | 'skip';
+      codeConflictPolicy: 'split' | 'skip' | 'keep_existing';
     }
   ): boolean => {
     const okItems = result.items.filter((it) => it.payload);
@@ -3105,6 +3105,86 @@ export function App() {
     showToast('info', `已刪除編號 ${targetNorm} 並清理平面圖殘留標點`);
   };
 
+  const handleCleanupSuffixedCodes = (
+    plan: Array<{ fromCode: string; toCode: string; action: 'merge' | 'rename' }>
+  ) => {
+    if (!plan || plan.length === 0) return;
+    const renameMap = new Map<string, string>();
+    for (const item of plan) {
+      const fromNorm = normalizeCode(item.fromCode);
+      if (fromNorm) renameMap.set(fromNorm, item.toCode);
+    }
+
+    mutateWorkspace((prev) => {
+      const nextDict = { ...prev.schedule_dict };
+      for (const item of plan) {
+        const fromFound = findScheduleEntry(nextDict, item.fromCode);
+        if (!fromFound) continue;
+        if (item.action === 'rename') {
+          const existingTo = findScheduleEntry(nextDict, item.toCode);
+          if (!existingTo) {
+            nextDict[item.toCode] = {
+              ...fromFound.entry,
+              code: item.toCode,
+            };
+          }
+        }
+        delete nextDict[fromFound.key];
+      }
+
+      const rewriteFloorMarkers = (fl: FloorPlanData): FloorPlanData => {
+        let changed = false;
+        const nextMarkers = fl.markers.map((m) => {
+          const mapped = renameMap.get(normalizeCode(m.code));
+          if (!mapped || mapped === m.code) return m;
+          changed = true;
+          return { ...m, code: mapped };
+        });
+        return changed ? { ...fl, markers: nextMarkers } : fl;
+      };
+
+      const nextHidden = Array.from(
+        new Set(
+          (prev.hidden_schedule_codes || []).map((c) => {
+            const mapped = renameMap.get(normalizeCode(c));
+            return mapped ? normalizeCode(mapped) : normalizeCode(c);
+          })
+        )
+      ).filter(Boolean);
+
+      let nextDecisions = prev.ai_audit_decisions;
+      if (nextDecisions) {
+        const decCopy = { ...nextDecisions };
+        let decChanged = false;
+        for (const [fromNorm, toCode] of renameMap.entries()) {
+          const toNorm = normalizeCode(toCode);
+          if (decCopy[fromNorm]) {
+            if (!decCopy[toNorm]) decCopy[toNorm] = decCopy[fromNorm];
+            delete decCopy[fromNorm];
+            decChanged = true;
+          }
+        }
+        if (decChanged) nextDecisions = decCopy;
+      }
+
+      return withSyncedFloors(
+        {
+          ...prev,
+          schedule_dict: nextDict,
+          hidden_schedule_codes: nextHidden,
+          ...(nextDecisions ? { ai_audit_decisions: nextDecisions } : {}),
+        },
+        getStandardFloors(prev).map(rewriteFloorMarkers),
+        prev.non_standard_floors.map(rewriteFloorMarkers)
+      );
+    });
+
+    showToast(
+      'success',
+      `🧹 已清理並合併 ${plan.length} 筆冗長門窗編號，全案已即時重算（可按右上角復原）`
+    );
+  };
+
   const handleAddScheduleEntry = (entry: ScheduleEntry) => {
     mutateWorkspace((prev) => {
       const enrichedEntry: ScheduleEntry =
@@ -4509,6 +4589,7 @@ export function App() {
             onToggleHideCode={handleToggleHideScheduleCode}
             onRestoreAllHiddenCodes={handleRestoreAllHiddenScheduleCodes}
             onDeleteEntry={handleDeleteScheduleEntry}
+            onCleanupSuffixedCodes={handleCleanupSuffixedCodes}
             engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
           />
         )}
@@ -4781,13 +4862,13 @@ export function App() {
                   const pending = pendingAppendConflict;
                   setPendingAppendConflict(null);
                   handleDwgBatchImported(pending.result, {
-                    floorConflictPolicy: 'skip',
-                    codeConflictPolicy: 'skip',
+                    floorConflictPolicy: 'rename',
+                    codeConflictPolicy: 'keep_existing',
                   });
                 }}
-                className="py-2 px-3 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-xs font-extrabold"
+                className="py-2 px-3 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold"
               >
-                略過重複項目
+                沿用既有尺寸並合併（推薦）
               </button>
               <button
                 type="button"

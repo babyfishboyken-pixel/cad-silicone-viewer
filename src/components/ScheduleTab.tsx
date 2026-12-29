@@ -34,7 +34,7 @@ import type {
   ScheduleEntry,
 } from '../types/project';
 import { getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
-import { findScheduleEntry, normalizeCode } from '../utils/codeUtils';
+import { findScheduleEntry, normalizeCode, splitSuffixedCode } from '../utils/codeUtils';
 import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPress';
 import {
   PERIMETER_MODE_LABELS,
@@ -97,6 +97,9 @@ interface ScheduleTabProps {
   onToggleHideCode?: (code: string, hide: boolean) => void;
   onRestoreAllHiddenCodes?: () => void;
   onDeleteEntry?: (code: string) => void;
+  onCleanupSuffixedCodes?: (
+    plan: Array<{ fromCode: string; toCode: string; action: 'merge' | 'rename' }>
+  ) => void;
   engineBaseUrl?: string;
 }
 
@@ -191,6 +194,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onToggleHideCode,
   onRestoreAllHiddenCodes,
   onDeleteEntry,
+  onCleanupSuffixedCodes,
   engineBaseUrl = '',
 }) => {
   const [search, setSearch] = useState('');
@@ -260,6 +264,55 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     allocItems: 112,
   });
   const [showAddForm, setShowAddForm] = useState(false);
+  const [cleanupModalOpen, setCleanupModalOpen] = useState(false);
+
+  const noisyCodeCleanupPlan = useMemo(() => {
+    const plan: Array<{
+      fromCode: string;
+      toCode: string;
+      action: 'merge' | 'rename';
+      fromDim: string;
+      toDim: string;
+    }> = [];
+    const claimedTargets = new Set<string>();
+
+    for (const entry of Object.values(scheduleDict)) {
+      if (!entry) continue;
+      const split = splitSuffixedCode(entry.code);
+      if (!split.isLongOrNoisySuffix || !split.baseCode) continue;
+      const baseNorm = normalizeCode(split.baseCode);
+      const existing = findScheduleEntry(scheduleDict, split.baseCode);
+      const fromDim = `${entry.width.toFixed(2)}×${entry.height.toFixed(2)}`;
+
+      if (existing && normalizeCode(existing.entry.code) !== normalizeCode(entry.code)) {
+        plan.push({
+          fromCode: entry.code,
+          toCode: existing.entry.code,
+          action: 'merge',
+          fromDim,
+          toDim: `${existing.entry.width.toFixed(2)}×${existing.entry.height.toFixed(2)}`,
+        });
+      } else if (claimedTargets.has(baseNorm)) {
+        plan.push({
+          fromCode: entry.code,
+          toCode: split.baseCode,
+          action: 'merge',
+          fromDim,
+          toDim: fromDim,
+        });
+      } else {
+        claimedTargets.add(baseNorm);
+        plan.push({
+          fromCode: entry.code,
+          toCode: split.baseCode,
+          action: 'rename',
+          fromDim,
+          toDim: fromDim,
+        });
+      }
+    }
+    return plan;
+  }, [scheduleDict]);
 
   // Distribution detail modal state
   const [detailModal, setDetailModal] = useState<{
@@ -864,6 +917,17 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                 已隱藏 {hiddenCodeSet.size} 項
               </button>
             )}
+            {noisyCodeCleanupPlan.length > 0 && onCleanupSuffixedCodes && (
+              <button
+                type="button"
+                onClick={() => setCleanupModalOpen(true)}
+                title="將冗長檔名後綴編號合併／精簡回乾淨編號，並同步全棟標點"
+                className="px-2.5 py-1 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/55 text-[11px] font-extrabold text-amber-200 inline-flex items-center gap-1 transition cursor-pointer"
+              >
+                <Sparkles className="w-3 h-3 text-amber-300" />
+                清理冗長編號 ({noisyCodeCleanupPlan.length})
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowSearch((v) => !v)}
@@ -1422,10 +1486,25 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                           }`}
                           title="長按編號可隱藏或刪除"
                         >
-                          <div className="h-6 flex items-center">
-                            <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight select-none">
-                              {entry.code}
-                            </span>
+                          <div className="min-h-6 flex flex-col justify-center max-w-[116px]">
+                            {(() => {
+                              const split = splitSuffixedCode(entry.code);
+                              return (
+                                <>
+                                  <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight select-none">
+                                    {split.baseCode || entry.code}
+                                  </span>
+                                  {split.suffix && (
+                                    <span
+                                      title={entry.code}
+                                      className="font-mono text-[9.5px] text-slate-400 leading-tight truncate select-none"
+                                    >
+                                      -{split.suffix}
+                                    </span>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </div>
                         </td>
                       )}
@@ -2556,6 +2635,94 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           onDeleteEntry?.(targetCode);
         }}
       />
+
+      {/* Modal: 一鍵清理冗長編號預覽確認 */}
+      {cleanupModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[105] flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setCleanupModalOpen(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-amber-500/50 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <div className="p-2 rounded-xl bg-amber-500/20 text-amber-300 shrink-0">
+                    <Sparkles className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-extrabold text-white">
+                      一鍵清理冗長編號並合併同名項目（共 {noisyCodeCleanupPlan.length} 筆）
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      將把多餘檔名後綴合併回主編號（保留主編號門窗表尺寸），並同步更新全棟各樓層標點。
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCleanupModalOpen(false)}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1.5 text-xs">
+                {noisyCodeCleanupPlan.map((item) => (
+                  <div
+                    key={item.fromCode}
+                    className="flex items-center justify-between gap-2 py-1 border-b border-slate-800/70 last:border-b-0"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono text-[11px] text-slate-400 truncate" title={item.fromCode}>
+                        {item.fromCode} <span className="text-slate-500">({item.fromDim})</span>
+                      </div>
+                    </div>
+                    <span className="text-slate-500 shrink-0">→</span>
+                    <div className="shrink-0 text-right">
+                      <span className="font-mono font-extrabold text-emerald-300">
+                        {item.toCode}
+                      </span>{' '}
+                      <span className="text-[10.5px] font-mono text-slate-400">
+                        ({item.action === 'merge' ? `保留 ${item.toDim}` : item.toDim})
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setCleanupModalOpen(false)}
+                  className="py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const plan = noisyCodeCleanupPlan.map((p) => ({
+                      fromCode: p.fromCode,
+                      toCode: p.toCode,
+                      action: p.action,
+                    }));
+                    setCleanupModalOpen(false);
+                    onCleanupSuffixedCodes?.(plan);
+                  }}
+                  className="py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold"
+                >
+                  確認一鍵清理並合併
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

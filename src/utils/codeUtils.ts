@@ -152,3 +152,92 @@ export function countCodeOccurrencesAcrossFloors(
     displayTotal: totalQty > 0 ? totalQty : markerDotCount,
   };
 }
+
+export interface SplitSuffixedCodeResult {
+  baseCode: string;
+  suffix: string;
+  isLongOrNoisySuffix: boolean;
+}
+
+/**
+ * Splits a door/window code into its core code prefix (e.g. "W13", "D15A", "D2-1")
+ * and any appended filename/section suffix (e.g. "惠民段115-3F-26F平面圖五變2025-0").
+ */
+export function splitSuffixedCode(
+  code: string | null | undefined
+): SplitSuffixedCodeResult {
+  const raw = String(code ?? '').trim();
+  if (!raw) {
+    return { baseCode: '', suffix: '', isLongOrNoisySuffix: false };
+  }
+
+  // Standard sub-code like D2-1 or W3-2 without any extra suffix
+  if (/^[A-Za-z]{1,4}\d+[A-Za-z]?-\d{1,2}$/.test(raw)) {
+    return { baseCode: raw, suffix: '', isLongOrNoisySuffix: false };
+  }
+
+  const m = raw.match(/^([A-Za-z]{1,4}\d+[A-Za-z]?(?:-\d{1,2})?)-(.+)$/);
+  if (!m) {
+    return { baseCode: raw, suffix: '', isLongOrNoisySuffix: false };
+  }
+
+  const baseCode = m[1];
+  const suffix = m[2];
+  const hasCjk = /[\u4e00-\u9fff]/.test(suffix);
+  const isLongOrNoisySuffix = hasCjk || suffix.length > 6 || raw.length > 14;
+  return { baseCode, suffix, isLongOrNoisySuffix };
+}
+
+/**
+ * Returns a clean, compact code string for 2D plan markers and narrow labels:
+ * strips noisy/long filename suffixes while preserving short split tags (e.g. "D15A-2").
+ */
+export function formatDisplayCode(code: string | null | undefined): string {
+  const raw = String(code ?? '').trim();
+  if (!raw) return '';
+  const { baseCode, isLongOrNoisySuffix } = splitSuffixedCode(raw);
+  return isLongOrNoisySuffix && baseCode ? baseCode : raw;
+}
+
+/**
+ * Extracts a compact floor/section tag (max 8 chars, e.g. "3F-26F", "27F-RF", "B1-2F")
+ * from a long DWG filename or label so split codes never embed 40-char filenames.
+ */
+export function extractShortSectionTag(
+  rawLabel: string | null | undefined,
+  fallbackIndex = 2
+): string {
+  const s = String(rawLabel ?? '')
+    .trim()
+    .replace(/\.(dwg|dxf)$/i, '')
+    .trim();
+  if (!s) {
+    return String(Math.max(2, fallbackIndex));
+  }
+
+  if (s.length <= 8 && !/[\u4e00-\u9fff]/.test(s)) {
+    const cleanShort = s.replace(/[^\p{L}\p{N}\-_]/gu, '').slice(0, 8);
+    if (cleanShort) return cleanShort;
+  }
+
+  const rangeMatch = s.match(
+    /((?:B?\d{1,2}F?|R\d?F?)\s*[-~～至]\s*(?:B?\d{1,2}F?|RF|R\dF?))/i
+  );
+  if (rangeMatch) {
+    const normalized = rangeMatch[1]
+      .replace(/[~～至]/g, '-')
+      .replace(/\s+/g, '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9\-]/g, '')
+      .slice(0, 8);
+    if (normalized) return normalized;
+  }
+
+  const singleMatch = s.match(/\b(B\d{1,2}F?|\d{1,2}F|R[1-9]?F?)\b/i);
+  if (singleMatch) {
+    const normalized = singleMatch[1].toUpperCase().slice(0, 6);
+    if (normalized) return normalized;
+  }
+
+  return String(Math.max(2, fallbackIndex));
+}

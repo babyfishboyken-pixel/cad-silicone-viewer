@@ -31,6 +31,7 @@ import {
 } from '../services/localEngineApi';
 import type { DoorWindowPdfStatus } from '../types/audit';
 import type { ProjectListItem, QuoteTemplate } from '../types/project';
+import { extractShortSectionTag } from '../utils/codeUtils';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import type { DwgBatchImportItemResult, DwgBatchImportResult } from './DwgImportModal';
 
@@ -214,7 +215,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
           next.push({
             key,
             file: f,
-            sectionLabel: stripCadExt(f.name),
+            sectionLabel: extractShortSectionTag(f.name, next.length + 1),
             status: 'waiting',
           });
         }
@@ -325,7 +326,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
           const parsed = await parseCadFilesForViewer({
             engineBaseUrl,
             apiSecret,
-            scheduleFile: i === 0 ? scheduleDwgFile : null,
+            scheduleFile: scheduleDwgFile,
             planFiles: [item.file],
             projectName: targetName,
             unitDivisor,

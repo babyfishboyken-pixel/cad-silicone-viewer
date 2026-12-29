@@ -97,8 +97,10 @@ import {
   clearMarkerLocalOverrides,
   countCodeOccurrencesAcrossFloors,
   findScheduleEntry,
+  formatDisplayCode,
   hasMarkerLocalOverride,
   normalizeCode,
+  splitSuffixedCode,
 } from '../utils/codeUtils';
 import {
   getPolygonCentroid,
@@ -4620,7 +4622,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         : isCatMode
                           ? catPalette.stroke
                           : unitCol;
-                const labelText = isHotspotMode ? m.code : isCatMode ? shortCatLabel : m.code;
+                const shortCode = formatDisplayCode(m.code);
+                const labelText = isHotspotMode ? shortCode : isCatMode ? shortCatLabel : shortCode;
                 const labelFontSize = isHotspotMode
                   ? 8.2 * labelScale
                   : isCatMode
@@ -6784,9 +6787,24 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             {/* Compact Header */}
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <span className="px-2 py-0.5 rounded-lg bg-sky-500/20 text-sky-300 font-mono text-sm font-extrabold border border-sky-500/40 shrink-0">
-                  {displayCode}
-                </span>
+                {(() => {
+                  const splitSel = splitSuffixedCode(displayCode);
+                  return (
+                    <div className="flex items-center gap-1 shrink-0 max-w-[140px]">
+                      <span className="px-2 py-0.5 rounded-lg bg-sky-500/20 text-sky-300 font-mono text-sm font-extrabold border border-sky-500/40 shrink-0">
+                        {splitSel.baseCode || displayCode}
+                      </span>
+                      {splitSel.suffix && (
+                        <span
+                          title={displayCode}
+                          className="text-[10px] font-mono text-slate-400 truncate"
+                        >
+                          -{splitSel.suffix}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-white truncate flex items-center gap-1">
                     <span className="truncate">{spec.category}</span>
