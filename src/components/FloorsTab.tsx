@@ -1,9 +1,32 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
+import {
+  closestCenter,
+  defaultDropAnimationSideEffects,
+  DndContext,
+  DragOverlay,
+  KeyboardSensor,
+  MouseSensor,
+  TouchSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+  type DragStartEvent,
+  type DropAnimation,
+} from '@dnd-kit/core';
+import {
+  arrayMove,
+  rectSortingStrategy,
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import {
   AlertTriangle,
   Building2,
   Check,
   CheckCircle2,
+  GripVertical,
   Layers,
   Map as MapIcon,
   Minus,
@@ -33,6 +56,369 @@ interface FloorsTabProps {
   onResyncSubStandard?: (floorId: string) => void;
 }
 
+const dropAnimationConfig: DropAnimation = {
+  sideEffects: defaultDropAnimationSideEffects({
+    styles: {
+      active: {
+        opacity: '0.25',
+      },
+    },
+  }),
+  duration: 220,
+  easing: 'cubic-bezier(0.25, 1, 0.5, 1)',
+};
+
+const stopDragProps = {
+  onPointerDown: (e: React.PointerEvent) => e.stopPropagation(),
+  onMouseDown: (e: React.MouseEvent) => e.stopPropagation(),
+  onTouchStart: (e: React.TouchEvent) => e.stopPropagation(),
+};
+
+interface FloorCardContentProps {
+  floor: FloorPlanData;
+  standardFloor?: FloorPlanData;
+  scheduleDict: Record<string, ScheduleEntry>;
+  isEditing: boolean;
+  renameDraft: string;
+  canReorder: boolean;
+  isOverlay?: boolean;
+  onStartRename?: () => void;
+  onRenameDraftChange: (v: string) => void;
+  onSubmitRename: () => void;
+  onCancelRename: () => void;
+  onToggleCompleted?: (floorId: string, completed: boolean) => void;
+  onToggleFloor: (floorId: string, enabled: boolean) => void;
+  onChangeMultiplier: (floorId: string, multiplier: number) => void;
+  onResyncSubStandard?: (floorId: string) => void;
+  onToggleSubStandard?: (floorId: string) => void;
+  onInspectFloor: (floorId: string) => void;
+  onRequestDelete?: () => void;
+}
+
+const FloorCardContent: React.FC<FloorCardContentProps> = ({
+  floor,
+  standardFloor,
+  scheduleDict,
+  isEditing,
+  renameDraft,
+  canReorder,
+  isOverlay = false,
+  onStartRename,
+  onRenameDraftChange,
+  onSubmitRename,
+  onCancelRename,
+  onToggleCompleted,
+  onToggleFloor,
+  onChangeMultiplier,
+  onResyncSubStandard,
+  onToggleSubStandard,
+  onInspectFloor,
+  onRequestDelete,
+}) => {
+  const activeMarkers = floor.markers.filter((m) => !m.ignored);
+  let alumM = 0;
+  let fireCnt = 0;
+  for (const m of activeMarkers) {
+    const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+    if (
+      spec.category === '落地窗、房間窗' ||
+      spec.category === '工作陽台二次窗' ||
+      spec.category === '廁所窗' ||
+      spec.category === '梯廳排煙窗' ||
+      spec.category === '工作陽台三合一門'
+    ) {
+      alumM += 2 * (spec.width + spec.height) * (spec.need_interior_caulk ? 2 : 1);
+    } else if (spec.category === '梯廳防火門') {
+      fireCnt += 1;
+    }
+  }
+  const activeBaths = computeFloorBathStats(floor, scheduleDict, []).bathsPerFloor;
+  const isOutdatedSubStandard = isSubStandardOutdated(floor, standardFloor);
+
+  return (
+    <div className="space-y-2">
+      {/* Top Row: Grip + Title & Toggles */}
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="min-w-0 flex items-start gap-2 flex-1">
+          {canReorder && (
+            <div
+              className={`mt-0.5 shrink-0 text-slate-500 ${
+                isOverlay ? 'text-cyan-300' : 'group-hover:text-slate-300'
+              }`}
+              aria-hidden="true"
+              title="長按或拖曳排序"
+            >
+              <GripVertical className="w-4 h-4" />
+            </div>
+          )}
+          <div className="min-w-0 space-y-0.5 flex-1">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {isEditing && !isOverlay ? (
+                <form
+                  {...stopDragProps}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    onSubmitRename();
+                  }}
+                  className="flex items-center gap-1"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(e) => onRenameDraftChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') onCancelRename();
+                    }}
+                    className="px-2 py-0.5 rounded-lg bg-slate-950 border border-sky-400 text-xs font-bold text-white focus:outline-none w-36 sm:w-44"
+                  />
+                  <button
+                    type="submit"
+                    className="p-1 rounded-lg bg-sky-500 text-slate-950 hover:bg-sky-400"
+                    title="儲存名稱"
+                  >
+                    <Check className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onCancelRename}
+                    className="p-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white"
+                    title="取消"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </form>
+              ) : (
+                <>
+                  <h3 className="text-[13px] font-bold text-white leading-snug">{floor.name}</h3>
+                  {!isOverlay && onStartRename && (
+                    <button
+                      type="button"
+                      {...stopDragProps}
+                      onClick={onStartRename}
+                      title="重新命名此樓層"
+                      className="p-1 rounded-md text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                  )}
+                </>
+              )}
+              {floor.is_sub_standard && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">
+                  <Layers className="w-2.5 h-2.5" />
+                  次標準層
+                </span>
+              )}
+              {isOutdatedSubStandard && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/45">
+                  標準層已更新
+                </span>
+              )}
+              {floor.is_duplicate_standard && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                  <AlertTriangle className="w-2.5 h-2.5" />
+                  重複標準層
+                </span>
+              )}
+              {floor.enabled && !floor.is_duplicate_standard && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                  <CheckCircle2 className="w-2.5 h-2.5" />
+                  已併入
+                </span>
+              )}
+            </div>
+            {floor.hint && (
+              <p className="text-[11px] text-slate-400 truncate">{floor.hint}</p>
+            )}
+          </div>
+        </div>
+
+        <div {...stopDragProps} className="flex items-center gap-2 shrink-0">
+          {onToggleCompleted && (
+            <div className="flex flex-col items-center gap-0.5">
+              <span className="text-[9px] font-bold text-emerald-300/80 leading-none">
+                完成
+              </span>
+              <button
+                type="button"
+                onClick={() => onToggleCompleted(floor.id, !floor.is_completed)}
+                role="switch"
+                aria-checked={Boolean(floor.is_completed)}
+                aria-label={`標記 ${floor.name} 是否已完成`}
+                title={floor.is_completed ? '已標記完成（點擊取消）' : '標記此層已設置完成'}
+                className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center ${
+                  floor.is_completed
+                    ? 'bg-emerald-500 justify-end'
+                    : 'bg-slate-700 justify-start'
+                }`}
+              >
+                <span className="w-5 h-5 rounded-full bg-white shadow block" />
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-col items-center gap-0.5">
+            <span className="text-[9px] font-bold text-sky-300/80 leading-none">
+              併入
+            </span>
+            <button
+              type="button"
+              onClick={() => onToggleFloor(floor.id, !floor.enabled)}
+              role="switch"
+              aria-checked={floor.enabled}
+              aria-label={`切換 ${floor.name} 併入總表`}
+              title={floor.enabled ? '已併入總表（點擊關閉）' : '點擊併入總表'}
+              className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center ${
+                floor.enabled ? 'bg-sky-500 justify-end' : 'bg-slate-700 justify-start'
+              }`}
+            >
+              <span className="w-5 h-5 rounded-full bg-white shadow block" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Compact Single-Line Info Strip */}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2.5 py-1 rounded-lg bg-slate-950/75 border border-slate-800/80 text-[11px] text-slate-400">
+        <span className="whitespace-nowrap">
+          門窗 <strong className="font-mono text-slate-100">{activeMarkers.length}</strong> 樘
+        </span>
+        <span className="text-slate-700">·</span>
+        <span className="whitespace-nowrap">
+          鋁窗 <strong className="font-mono text-sky-300">{roundTo(alumM, 1)}</strong> M
+        </span>
+        <span className="text-slate-700">·</span>
+        <span className="whitespace-nowrap">
+          防火門 <strong className="font-mono text-slate-200">{fireCnt}</strong> / 浴廁{' '}
+          <strong className="font-mono text-cyan-300">{activeBaths}</strong>
+        </span>
+      </div>
+
+      {/* Compact Bottom Action Strip */}
+      <div
+        {...stopDragProps}
+        className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80"
+      >
+        <div className="flex items-center gap-1.5">
+          <span className="text-[11px] text-slate-400">層數</span>
+          <div className="flex items-center rounded-lg bg-slate-950 border border-slate-800 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => onChangeMultiplier(floor.id, Math.max(1, floor.multiplier - 1))}
+              className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800 active:bg-slate-700"
+              aria-label="減少乘數"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <span className="w-8 text-center font-mono text-xs font-bold text-white">
+              ×{floor.multiplier}
+            </span>
+            <button
+              type="button"
+              onClick={() => onChangeMultiplier(floor.id, floor.multiplier + 1)}
+              className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800 active:bg-slate-700"
+              aria-label="增加乘數"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-1 sm:flex-initial justify-end flex-wrap">
+          {isOutdatedSubStandard && onResyncSubStandard && (
+            <button
+              type="button"
+              onClick={() => onResyncSubStandard(floor.id)}
+              className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-extrabold whitespace-nowrap transition"
+              title="僅更新反灰繼承標點，保護保留本層手動修改的亮色標點"
+            >
+              <RefreshCw className="w-3 h-3 shrink-0" />
+              同步標準層變更
+            </button>
+          )}
+
+          {onToggleSubStandard && (
+            <button
+              type="button"
+              onClick={() => onToggleSubStandard(floor.id)}
+              aria-pressed={Boolean(floor.is_sub_standard)}
+              className={`inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border whitespace-nowrap transition ${
+                floor.is_sub_standard
+                  ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200 shadow'
+                  : 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-300'
+              }`}
+            >
+              <Layers className="w-3 h-3 shrink-0" />
+              次標準層
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onInspectFloor(floor.id)}
+            className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] font-semibold border border-slate-700 whitespace-nowrap transition"
+          >
+            <MapIcon className="w-3 h-3 shrink-0" />
+            2D 圖與微調
+          </button>
+
+          {onRequestDelete && (
+            <button
+              type="button"
+              onClick={onRequestDelete}
+              aria-label={`移除 ${floor.name}`}
+              title="移除此張非標準層平面圖"
+              className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 border border-slate-700/80 hover:border-rose-500/50 transition"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface SortableFloorCardProps extends FloorCardContentProps {}
+
+const SortableFloorCard: React.FC<SortableFloorCardProps> = (props) => {
+  const { floor, isEditing, canReorder } = props;
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: floor.id,
+    disabled: isEditing || !canReorder,
+  });
+
+  const style: React.CSSProperties = {
+    transform: CSS.Translate.toString(transform),
+    transition: transition || 'transform 220ms cubic-bezier(0.25, 1, 0.5, 1)',
+    touchAction: isDragging ? 'none' : 'pan-y',
+  };
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={style}
+      {...attributes}
+      {...(canReorder && !isEditing ? listeners : {})}
+      onContextMenu={(e) => {
+        if (isDragging) e.preventDefault();
+      }}
+      className={`group rounded-xl border p-3 select-none transition-colors ${
+        isDragging
+          ? 'opacity-25 scale-[0.98] border-dashed border-cyan-500/60 bg-slate-900/30'
+          : floor.is_completed
+            ? 'bg-slate-900 border-emerald-500/50 shadow-sm shadow-emerald-950/20'
+            : floor.enabled
+              ? 'bg-slate-900 border-sky-500/40 shadow-sm shadow-sky-950/20'
+              : 'bg-slate-900/50 border-slate-800/80 opacity-75'
+      } ${canReorder && !isEditing ? 'cursor-grab active:cursor-grabbing' : ''}`}
+    >
+      <FloorCardContent {...props} />
+    </div>
+  );
+};
+
 export const FloorsTab: React.FC<FloorsTabProps> = ({
   standardFloor,
   floors,
@@ -50,144 +436,58 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
   const [confirmDeleteFloor, setConfirmDeleteFloor] = useState<FloorPlanData | null>(null);
   const [renamingFloorId, setRenamingFloorId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [activeDragId, setActiveDragId] = useState<string | null>(null);
 
-  // Long-press drag-to-reorder state (touch & mouse friendly without breaking scroll)
-  const [draggingFloorId, setDraggingFloorId] = useState<string | null>(null);
-  const [draftOrderIds, setDraftOrderIds] = useState<string[] | null>(null);
-  const pressTimerRef = useRef<number | null>(null);
-  const dragStateRef = useRef<{
-    active: boolean;
-    floorId: string | null;
-    startX: number;
-    startY: number;
-    latestOrder: string[];
-    origOrder: string[];
-  }>({
-    active: false,
-    floorId: null,
-    startX: 0,
-    startY: 0,
-    latestOrder: [],
-    origOrder: [],
-  });
+  const sensors = useSensors(
+    useSensor(MouseSensor, {
+      activationConstraint: {
+        distance: 6,
+      },
+    }),
+    useSensor(TouchSensor, {
+      activationConstraint: {
+        delay: 280,
+        tolerance: 8,
+      },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    })
+  );
 
-  const clearPressTimer = () => {
-    if (pressTimerRef.current !== null) {
-      window.clearTimeout(pressTimerRef.current);
-      pressTimerRef.current = null;
-    }
-  };
-
-  useEffect(() => {
-    const onPointerMove = (e: PointerEvent) => {
-      const ds = dragStateRef.current;
-      if (!ds.floorId) return;
-      if (!ds.active) {
-        if (Math.hypot(e.clientX - ds.startX, e.clientY - ds.startY) >= 8) {
-          clearPressTimer();
-          ds.floorId = null;
-        }
-        return;
-      }
-      const hitEl = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
-      const cardEl = hitEl?.closest?.('[data-floor-card-id]') as HTMLElement | null;
-      const targetId = cardEl?.getAttribute('data-floor-card-id');
-      if (!targetId || targetId === ds.floorId) return;
-
-      const cur = ds.latestOrder;
-      const fromIdx = cur.indexOf(ds.floorId);
-      const toIdx = cur.indexOf(targetId);
-      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
-
-      const next = [...cur];
-      const [moved] = next.splice(fromIdx, 1);
-      next.splice(toIdx, 0, moved);
-      ds.latestOrder = next;
-      setDraftOrderIds(next);
-    };
-
-    const finishDrag = () => {
-      clearPressTimer();
-      const ds = dragStateRef.current;
-      if (ds.active && onReorderFloors) {
-        const changed = ds.latestOrder.some((id, idx) => id !== ds.origOrder[idx]);
-        if (changed) {
-          onReorderFloors(ds.latestOrder);
-        }
-      }
-      ds.active = false;
-      ds.floorId = null;
-      setDraggingFloorId(null);
-      setDraftOrderIds(null);
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      if (dragStateRef.current.active) {
-        e.preventDefault();
-      }
-    };
-
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', finishDrag);
-    window.addEventListener('pointercancel', finishDrag);
-    window.addEventListener('touchmove', onTouchMove, { passive: false });
-    return () => {
-      clearPressTimer();
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', finishDrag);
-      window.removeEventListener('pointercancel', finishDrag);
-      window.removeEventListener('touchmove', onTouchMove);
-    };
-  }, [onReorderFloors]);
-
-  const startCardLongPress = (e: React.PointerEvent, floorId: string) => {
-    if (!onReorderFloors) return;
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest('button, input, select, textarea, a, form, [role="switch"]')) return;
-
-    clearPressTimer();
-    const curIds = floors.map((f) => f.id);
-    dragStateRef.current = {
-      active: false,
-      floorId,
-      startX: e.clientX,
-      startY: e.clientY,
-      latestOrder: curIds,
-      origOrder: curIds,
-    };
-    pressTimerRef.current = window.setTimeout(() => {
-      pressTimerRef.current = null;
-      dragStateRef.current.active = true;
-      setDraggingFloorId(floorId);
-      setDraftOrderIds(dragStateRef.current.latestOrder);
-      try {
-        navigator.vibrate?.(15);
-      } catch {
-        // ignore unsupported vibrate
-      }
-    }, 350);
-  };
+  const canReorder = Boolean(onReorderFloors && floors.length > 1);
+  const activeDragFloor = useMemo(
+    () => (activeDragId ? floors.find((f) => f.id === activeDragId) ?? null : null),
+    [activeDragId, floors]
+  );
 
   const activeCount = floors.filter((f) => f.enabled).length;
   const completedCount = floors.filter((f) => Boolean(f.is_completed)).length;
   const totalLayers = floors.reduce((sum, f) => sum + (f.enabled ? f.multiplier : 0), 0);
 
-  // Preserve user-defined drag order (using draftOrderIds during active drag)
-  const orderedFloors = useMemo(() => {
-    if (!draftOrderIds) return floors;
-    const byId = new Map(floors.map((f) => [f.id, f]));
-    const out: FloorPlanData[] = [];
-    for (const id of draftOrderIds) {
-      const f = byId.get(id);
-      if (f) {
-        out.push(f);
-        byId.delete(id);
-      }
+  const handleDragStart = (event: DragStartEvent) => {
+    setActiveDragId(String(event.active.id));
+    try {
+      navigator.vibrate?.(15);
+    } catch {
+      // ignore unsupported vibrate
     }
-    for (const rest of byId.values()) out.push(rest);
-    return out;
-  }, [floors, draftOrderIds]);
+  };
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    setActiveDragId(null);
+    if (!over || active.id === over.id || !onReorderFloors) return;
+    const ids = floors.map((f) => f.id);
+    const oldIndex = ids.indexOf(String(active.id));
+    const newIndex = ids.indexOf(String(over.id));
+    if (oldIndex < 0 || newIndex < 0 || oldIndex === newIndex) return;
+    onReorderFloors(arrayMove(ids, oldIndex, newIndex));
+  };
+
+  const handleDragCancel = () => {
+    setActiveDragId(null);
+  };
 
   return (
     <div className="space-y-3 pb-6">
@@ -199,7 +499,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
             非標準層管理
           </h2>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            長按卡片可拖曳排序；綠鈕標記已完成、藍鈕控制併入總表（樓層歸屬請至「1. 設定樓層」切換）
+            電腦可直接拖曳卡片、手機長按卡片約 0.3 秒浮起後可自由拖曳排序；綠鈕標記已完成、藍鈕控制併入總表（樓層歸屬請至「1. 設定樓層」切換）
           </p>
         </div>
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -221,283 +521,76 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
         </div>
       </div>
 
-      {/* Compact Non-Standard Floor Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-        {orderedFloors.map((floor) => {
-          const activeMarkers = floor.markers.filter((m) => !m.ignored);
-          let alumM = 0;
-          let fireCnt = 0;
-          for (const m of activeMarkers) {
-            const spec = getEffectiveMarkerSchedule(m, scheduleDict);
-            if (
-              spec.category === '落地窗、房間窗' ||
-              spec.category === '工作陽台二次窗' ||
-              spec.category === '廁所窗' ||
-              spec.category === '梯廳排煙窗' ||
-              spec.category === '工作陽台三合一門'
-            ) {
-              alumM += 2 * (spec.width + spec.height) * (spec.need_interior_caulk ? 2 : 1);
-            } else if (spec.category === '梯廳防火門') {
-              fireCnt += 1;
-            }
-          }
-          const activeBaths = computeFloorBathStats(floor, scheduleDict, []).bathsPerFloor;
-          const isOutdatedSubStandard = isSubStandardOutdated(floor, standardFloor);
-
-          const isDragging = draggingFloorId === floor.id;
-
-          return (
-            <div
-              key={floor.id}
-              data-floor-card-id={floor.id}
-              onPointerDown={(e) => startCardLongPress(e, floor.id)}
-              onContextMenu={(e) => {
-                if (draggingFloorId) e.preventDefault();
-              }}
-              className={`rounded-xl border p-3 space-y-2 transition select-none ${
-                isDragging
-                  ? 'bg-slate-800 border-cyan-400 ring-2 ring-cyan-400/60 scale-[1.015] shadow-2xl shadow-cyan-950/60 z-20 relative cursor-grabbing'
-                  : floor.is_completed
-                    ? 'bg-slate-900 border-emerald-500/50 shadow-sm shadow-emerald-950/20'
-                    : floor.enabled
-                      ? 'bg-slate-900 border-sky-500/40 shadow-sm shadow-sky-950/20'
-                      : 'bg-slate-900/50 border-slate-800/80 opacity-75'
-              }`}
-            >
-              {/* Top Row: Title & Toggle */}
-              <div className="flex items-start justify-between gap-2.5">
-                <div className="min-w-0 space-y-0.5 flex-1">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {renamingFloorId === floor.id ? (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const trimmed = renameDraft.trim();
-                          if (trimmed && onRenameFloor) {
-                            onRenameFloor(floor.id, trimmed);
-                          }
-                          setRenamingFloorId(null);
-                        }}
-                        className="flex items-center gap-1"
-                      >
-                        <input
-                          type="text"
-                          autoFocus
-                          value={renameDraft}
-                          onChange={(e) => setRenameDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Escape') setRenamingFloorId(null);
-                          }}
-                          className="px-2 py-0.5 rounded-lg bg-slate-950 border border-sky-400 text-xs font-bold text-white focus:outline-none w-36 sm:w-44"
-                        />
-                        <button
-                          type="submit"
-                          className="p-1 rounded-lg bg-sky-500 text-slate-950 hover:bg-sky-400"
-                          title="儲存名稱"
-                        >
-                          <Check className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRenamingFloorId(null)}
-                          className="p-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white"
-                          title="取消"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </form>
-                    ) : (
-                      <>
-                        <h3 className="text-[13px] font-bold text-white leading-snug">{floor.name}</h3>
-                        {onRenameFloor && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingFloorId(floor.id);
-                              setRenameDraft(floor.name);
-                            }}
-                            title="重新命名此樓層"
-                            className="p-1 rounded-md text-slate-400 hover:text-sky-300 hover:bg-slate-800 transition"
-                          >
-                            <Pencil className="w-3 h-3" />
-                          </button>
-                        )}
-                      </>
-                    )}
-                    {floor.is_sub_standard && (
-                      <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">
-                        <Layers className="w-2.5 h-2.5" />
-                        次標準層
-                      </span>
-                    )}
-                    {isOutdatedSubStandard && (
-                      <span className="inline-flex items-center gap-0.5 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/45">
-                        標準層已更新
-                      </span>
-                    )}
-                    {floor.is_duplicate_standard && (
-                      <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                        <AlertTriangle className="w-2.5 h-2.5" />
-                        重複標準層
-                      </span>
-                    )}
-                    {floor.enabled && !floor.is_duplicate_standard && (
-                      <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                        <CheckCircle2 className="w-2.5 h-2.5" />
-                        已併入
-                      </span>
-                    )}
-                  </div>
-                  {floor.hint && (
-                    <p className="text-[11px] text-slate-400 truncate">{floor.hint}</p>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {onToggleCompleted && (
-                    <div className="flex flex-col items-center gap-0.5">
-                      <span className="text-[9px] font-bold text-emerald-300/80 leading-none">
-                        完成
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onToggleCompleted(floor.id, !floor.is_completed)}
-                        role="switch"
-                        aria-checked={Boolean(floor.is_completed)}
-                        aria-label={`標記 ${floor.name} 是否已完成`}
-                        title={floor.is_completed ? '已標記完成（點擊取消）' : '標記此層已設置完成'}
-                        className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center ${
-                          floor.is_completed
-                            ? 'bg-emerald-500 justify-end'
-                            : 'bg-slate-700 justify-start'
-                        }`}
-                      >
-                        <span className="w-5 h-5 rounded-full bg-white shadow block" />
-                      </button>
-                    </div>
-                  )}
-
-                  <div className="flex flex-col items-center gap-0.5">
-                    <span className="text-[9px] font-bold text-sky-300/80 leading-none">
-                      併入
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onToggleFloor(floor.id, !floor.enabled)}
-                      role="switch"
-                      aria-checked={floor.enabled}
-                      aria-label={`切換 ${floor.name} 併入總表`}
-                      title={floor.enabled ? '已併入總表（點擊關閉）' : '點擊併入總表'}
-                      className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center ${
-                        floor.enabled ? 'bg-sky-500 justify-end' : 'bg-slate-700 justify-start'
-                      }`}
-                    >
-                      <span className="w-5 h-5 rounded-full bg-white shadow block" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Compact Single-Line Info Strip */}
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2.5 py-1 rounded-lg bg-slate-950/75 border border-slate-800/80 text-[11px] text-slate-400">
-                <span className="whitespace-nowrap">
-                  門窗 <strong className="font-mono text-slate-100">{activeMarkers.length}</strong> 樘
-                </span>
-                <span className="text-slate-700">·</span>
-                <span className="whitespace-nowrap">
-                  鋁窗 <strong className="font-mono text-sky-300">{roundTo(alumM, 1)}</strong> M
-                </span>
-                <span className="text-slate-700">·</span>
-                <span className="whitespace-nowrap">
-                  防火門 <strong className="font-mono text-slate-200">{fireCnt}</strong> / 浴廁{' '}
-                  <strong className="font-mono text-cyan-300">{activeBaths}</strong>
-                </span>
-              </div>
-
-              {/* Compact Bottom Action Strip */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] text-slate-400">層數</span>
-                  <div className="flex items-center rounded-lg bg-slate-950 border border-slate-800 overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onChangeMultiplier(floor.id, Math.max(1, floor.multiplier - 1))
+      {/* Compact Non-Standard Floor Cards with Lift-Up & Auto-Parting */}
+      <DndContext
+        sensors={sensors}
+        collisionDetection={closestCenter}
+        onDragStart={handleDragStart}
+        onDragEnd={handleDragEnd}
+        onDragCancel={handleDragCancel}
+      >
+        <SortableContext items={floors.map((f) => f.id)} strategy={rectSortingStrategy}>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {floors.map((floor) => (
+              <SortableFloorCard
+                key={floor.id}
+                floor={floor}
+                standardFloor={standardFloor}
+                scheduleDict={scheduleDict}
+                isEditing={renamingFloorId === floor.id}
+                renameDraft={renameDraft}
+                canReorder={canReorder}
+                onStartRename={
+                  onRenameFloor
+                    ? () => {
+                        setRenamingFloorId(floor.id);
+                        setRenameDraft(floor.name);
                       }
-                      className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800 active:bg-slate-700"
-                      aria-label="減少乘數"
-                    >
-                      <Minus className="w-3 h-3" />
-                    </button>
-                    <span className="w-8 text-center font-mono text-xs font-bold text-white">
-                      ×{floor.multiplier}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onChangeMultiplier(floor.id, floor.multiplier + 1)}
-                      className="w-7 h-7 flex items-center justify-center text-slate-300 hover:bg-slate-800 active:bg-slate-700"
-                      aria-label="增加乘數"
-                    >
-                      <Plus className="w-3 h-3" />
-                    </button>
-                  </div>
-                </div>
+                    : undefined
+                }
+                onRenameDraftChange={setRenameDraft}
+                onSubmitRename={() => {
+                  const trimmed = renameDraft.trim();
+                  if (trimmed && onRenameFloor) {
+                    onRenameFloor(floor.id, trimmed);
+                  }
+                  setRenamingFloorId(null);
+                }}
+                onCancelRename={() => setRenamingFloorId(null)}
+                onToggleCompleted={onToggleCompleted}
+                onToggleFloor={onToggleFloor}
+                onChangeMultiplier={onChangeMultiplier}
+                onResyncSubStandard={onResyncSubStandard}
+                onToggleSubStandard={onToggleSubStandard}
+                onInspectFloor={onInspectFloor}
+                onRequestDelete={onDeleteFloor ? () => setConfirmDeleteFloor(floor) : undefined}
+              />
+            ))}
+          </div>
+        </SortableContext>
 
-                <div className="flex items-center gap-1.5 flex-1 sm:flex-initial justify-end flex-wrap">
-                  {isOutdatedSubStandard && onResyncSubStandard && (
-                    <button
-                      type="button"
-                      onClick={() => onResyncSubStandard(floor.id)}
-                      className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-extrabold whitespace-nowrap transition"
-                      title="僅更新反灰繼承標點，保護保留本層手動修改的亮色標點"
-                    >
-                      <RefreshCw className="w-3 h-3 shrink-0" />
-                      同步標準層變更
-                    </button>
-                  )}
-
-                  {onToggleSubStandard && (
-                    <button
-                      type="button"
-                      onClick={() => onToggleSubStandard(floor.id)}
-                      aria-pressed={Boolean(floor.is_sub_standard)}
-                      className={`inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border whitespace-nowrap transition ${
-                        floor.is_sub_standard
-                          ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200 shadow'
-                          : 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-300'
-                      }`}
-                    >
-                      <Layers className="w-3 h-3 shrink-0" />
-                      次標準層
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => onInspectFloor(floor.id)}
-                    className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] font-semibold border border-slate-700 whitespace-nowrap transition"
-                  >
-                    <MapIcon className="w-3 h-3 shrink-0" />
-                    2D 圖與微調
-                  </button>
-
-                  {onDeleteFloor && (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteFloor(floor)}
-                      aria-label={`移除 ${floor.name}`}
-                      title="移除此張非標準層平面圖"
-                      className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 border border-slate-700/80 hover:border-rose-500/50 transition"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
+        <DragOverlay dropAnimation={dropAnimationConfig}>
+          {activeDragFloor ? (
+            <div className="rounded-xl border p-3 bg-slate-900/95 border-cyan-400 ring-2 ring-cyan-400/55 shadow-2xl shadow-cyan-950/80 scale-[1.03] z-50 cursor-grabbing select-none">
+              <FloorCardContent
+                floor={activeDragFloor}
+                standardFloor={standardFloor}
+                scheduleDict={scheduleDict}
+                isEditing={false}
+                renameDraft=""
+                canReorder={canReorder}
+                isOverlay
+                onRenameDraftChange={() => {}}
+                onSubmitRename={() => {}}
+                onCancelRename={() => {}}
+                onToggleFloor={() => {}}
+                onChangeMultiplier={() => {}}
+                onInspectFloor={() => {}}
+              />
             </div>
-          );
-        })}
-      </div>
+          ) : null}
+        </DragOverlay>
+      </DndContext>
 
       {/* Secondary Confirmation Modal for Deleting a Non-Standard Floor */}
       <ConfirmDeleteModal

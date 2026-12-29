@@ -1519,6 +1519,10 @@ export function adaptCloudPayloadToWorkspace(
       payload.workflowProgress
   );
 
+  const rawFloorOrder = Array.isArray(ws.floor_order)
+    ? ws.floor_order.map((x) => String(x || '').trim()).filter(Boolean)
+    : undefined;
+
   const synced = syncCustomCategoriesAndBilling({
     project_id: String(ws.project_id ?? payload.project_id ?? projectName),
     project_name: projectName,
@@ -1540,6 +1544,7 @@ export function adaptCloudPayloadToWorkspace(
     standard_floor: standardFloor,
     standard_floors: standardFloors,
     non_standard_floors: nonStandardFloors,
+    ...(rawFloorOrder && rawFloorOrder.length > 0 ? { floor_order: rawFloorOrder } : {}),
     space_base_overrides: (asObj(ws.space_base_overrides) as WorkspaceState['space_base_overrides']) ?? {},
     billing_items,
     workflowProgress,
@@ -1932,6 +1937,9 @@ export function buildGasSavePayload(
       : {}),
     ...(state.hidden_schedule_codes && state.hidden_schedule_codes.length > 0
       ? { hidden_schedule_codes: state.hidden_schedule_codes }
+      : {}),
+    ...(state.floor_order && state.floor_order.length > 0
+      ? { floor_order: state.floor_order }
       : {}),
     space_base_overrides: state.space_base_overrides,
     floors: [

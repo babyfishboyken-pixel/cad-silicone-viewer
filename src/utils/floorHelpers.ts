@@ -40,16 +40,31 @@ export function getStandardFloors(
 }
 
 export function getAllWorkspaceFloors(
-  state: Pick<WorkspaceState, 'standard_floor' | 'standard_floors' | 'non_standard_floors'>
+  state: Pick<WorkspaceState, 'standard_floor' | 'standard_floors' | 'non_standard_floors' | 'floor_order'>
 ): FloorPlanData[] {
   const seen = new Set<string>();
-  const out: FloorPlanData[] = [];
+  const combined: FloorPlanData[] = [];
   for (const fl of [...getStandardFloors(state), ...state.non_standard_floors]) {
     if (!fl || seen.has(fl.id)) continue;
     seen.add(fl.id);
-    out.push(fl);
+    combined.push(fl);
   }
-  return out;
+  if (!Array.isArray(state.floor_order) || state.floor_order.length === 0) {
+    return combined;
+  }
+  const byId = new Map(combined.map((fl) => [fl.id, fl]));
+  const ordered: FloorPlanData[] = [];
+  for (const id of state.floor_order) {
+    const fl = byId.get(id);
+    if (fl) {
+      ordered.push(fl);
+      byId.delete(id);
+    }
+  }
+  for (const remaining of byId.values()) {
+    ordered.push(remaining);
+  }
+  return ordered;
 }
 
 export function withSyncedFloors(

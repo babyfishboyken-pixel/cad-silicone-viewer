@@ -318,6 +318,7 @@ export interface WorkspaceState {
   standard_floor: FloorPlanData;
   standard_floors?: FloorPlanData[];
   non_standard_floors: FloorPlanData[];
+  floor_order?: string[];
   space_base_overrides: SpaceBaseOverrides;
   billing_items: BillingItemConfig[];
   workflowProgress?: WorkflowProgress;

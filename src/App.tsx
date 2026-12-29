@@ -3470,6 +3470,42 @@ export function App() {
     );
   };
 
+  const handleReorderAllFloors = (orderedIds: string[]) => {
+    if (orderedIds.length === 0) return;
+    mutateWorkspace((prev) => {
+      const rank = new Map(orderedIds.map((id, idx) => [id, idx]));
+      const sortByRank = (list: FloorPlanData[]) =>
+        [...list].sort(
+          (a, b) =>
+            (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
+            (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER)
+        );
+      const nextStd = sortByRank(getStandardFloors(prev));
+      const nextNonStd = sortByRank(prev.non_standard_floors);
+      const allIds = [...nextStd, ...nextNonStd].map((f) => f.id);
+      const allSet = new Set(allIds);
+      const seen = new Set<string>();
+      const nextFloorOrder: string[] = [];
+      for (const id of orderedIds) {
+        if (allSet.has(id) && !seen.has(id)) {
+          seen.add(id);
+          nextFloorOrder.push(id);
+        }
+      }
+      for (const id of allIds) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          nextFloorOrder.push(id);
+        }
+      }
+      return withSyncedFloors(
+        { ...prev, floor_order: nextFloorOrder },
+        nextStd,
+        nextNonStd
+      );
+    });
+  };
+
   const handleReorderNonStandardFloors = (orderedIds: string[]) => {
     if (orderedIds.length === 0) return;
     mutateWorkspace((prev) => {
@@ -3485,9 +3521,27 @@ export function App() {
       for (const remaining of byId.values()) {
         next.push(remaining);
       }
+      let nextFloorOrder = prev.floor_order;
+      if (Array.isArray(prev.floor_order) && prev.floor_order.length > 0) {
+        const nonStdSet = new Set(next.map((f) => f.id));
+        let nonStdCursor = 0;
+        nextFloorOrder = prev.floor_order.map((id) => {
+          if (nonStdSet.has(id) && nonStdCursor < next.length) {
+            return next[nonStdCursor++].id;
+          }
+          return id;
+        });
+        while (nonStdCursor < next.length) {
+          const candidate = next[nonStdCursor++].id;
+          if (!nextFloorOrder.includes(candidate)) {
+            nextFloorOrder.push(candidate);
+          }
+        }
+      }
       return {
         ...prev,
         non_standard_floors: next,
+        ...(nextFloorOrder ? { floor_order: nextFloorOrder } : {}),
       };
     });
   };
@@ -4426,6 +4480,7 @@ export function App() {
             onChangeMultiplier={handleChangeFloorMultiplier}
             onRenameFloor={handleRenameFloor}
             onCloneFloor={handleCloneFloor}
+            onReorderFloors={handleReorderAllFloors}
             onInspectFloor={(floorId) => {
               setJumpHighlightCode(null);
               const isStd = standardFloors.some((f) => f.id === floorId);
