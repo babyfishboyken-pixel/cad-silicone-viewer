@@ -645,6 +645,15 @@ function parseFloor(
       : {}),
     enabled,
     ...(raw.is_completed ? { is_completed: true } : {}),
+    ...(asObj(raw.checklist_progress)
+      ? {
+          checklist_progress: {
+            ...(asObj(raw.checklist_progress)?.unit_assigned ? { unit_assigned: true } : {}),
+            ...(asObj(raw.checklist_progress)?.category_checked ? { category_checked: true } : {}),
+            ...(asObj(raw.checklist_progress)?.calc_checked ? { calc_checked: true } : {}),
+          },
+        }
+      : {}),
     multiplier,
     is_duplicate_standard,
     hint:
@@ -1713,6 +1722,12 @@ export function buildGasSavePayload(
     is_duplicate_of_standard: Boolean(fl.is_duplicate_standard),
     included: fl.enabled,
     ...(fl.is_completed ? { is_completed: true } : {}),
+    ...(fl.checklist_progress &&
+    (fl.checklist_progress.unit_assigned ||
+      fl.checklist_progress.category_checked ||
+      fl.checklist_progress.calc_checked)
+      ? { checklist_progress: fl.checklist_progress }
+      : {}),
     floor_count:
       fl.is_standard && enabledStdCount === 1 ? space_bases.standard_floors : fl.multiplier,
     y_up: Boolean(fl.y_up),

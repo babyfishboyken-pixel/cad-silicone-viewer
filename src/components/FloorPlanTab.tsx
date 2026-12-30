@@ -6391,6 +6391,85 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           </div>
         </div>
 
+        {/* 1.歸戶確認 / 2.分類確認 / 3.計算確認 Toggle Strip (between 2D map and bath parity bar) */}
+        {!fullscreen && (() => {
+          const cp = floor.checklist_progress || {};
+          const items: Array<{
+            key: 'unit_assigned' | 'category_checked' | 'calc_checked';
+            label: string;
+          }> = [
+            { key: 'unit_assigned', label: '1. 歸戶確認' },
+            { key: 'category_checked', label: '2. 分類確認' },
+            { key: 'calc_checked', label: '3. 計算確認' },
+          ];
+          const doneCount = items.filter((it) => Boolean(cp[it.key])).length;
+          return (
+            <div
+              aria-label="本層作業完成確認"
+              className="rounded-2xl bg-slate-900/90 border border-slate-800 px-3 py-2 flex flex-wrap items-center justify-between gap-2.5"
+            >
+              <div className="flex flex-wrap items-center gap-3 sm:gap-5">
+                {items.map((it) => {
+                  const checked = Boolean(cp[it.key]);
+                  return (
+                    <div key={it.key} className="inline-flex items-center gap-2">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={checked}
+                        aria-label={`切換 ${it.label} 是否完成`}
+                        onClick={() =>
+                          commitFloorChange((prev) => ({
+                            ...prev,
+                            checklist_progress: {
+                              ...(prev.checklist_progress || {}),
+                              [it.key]: !checked,
+                            },
+                          }))
+                        }
+                        className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center cursor-pointer ${
+                          checked
+                            ? 'bg-emerald-500 justify-end'
+                            : 'bg-slate-700 justify-start'
+                        }`}
+                      >
+                        <span className="w-5 h-5 rounded-full bg-white shadow block" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          commitFloorChange((prev) => ({
+                            ...prev,
+                            checklist_progress: {
+                              ...(prev.checklist_progress || {}),
+                              [it.key]: !checked,
+                            },
+                          }))
+                        }
+                        className={`text-xs font-extrabold transition cursor-pointer whitespace-nowrap ${
+                          checked ? 'text-emerald-300' : 'text-slate-200 hover:text-white'
+                        }`}
+                      >
+                        {it.label}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <span
+                className={`px-2.5 py-0.5 rounded-full border text-[11px] font-bold font-mono shrink-0 ${
+                  doneCount === items.length
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-slate-950 border-slate-800 text-slate-400'
+                }`}
+              >
+                確認 {doneCount}/{items.length}
+              </span>
+            </div>
+          );
+        })()}
+
         {/* MIDDLE: Relocated Bath Space vs. Toilet Door Parity Bar (Single-line compact by default; click to expand per-unit breakdown) */}
         {!fullscreen && (
           <div

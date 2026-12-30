@@ -158,6 +158,11 @@ export interface FloorPlanData {
   pdf_underlay?: FloorPdfUnderlayRef | null;
   enabled: boolean;
   is_completed?: boolean;
+  checklist_progress?: {
+    unit_assigned?: boolean;
+    category_checked?: boolean;
+    calc_checked?: boolean;
+  };
   multiplier: number;
   is_duplicate_standard?: boolean;
   hint?: string;
