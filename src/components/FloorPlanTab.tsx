@@ -154,7 +154,8 @@ type ToolMode =
   | 'add_marker'
   | 'delete_marker'
   | 'add_space'
-  | 'delete_space';
+  | 'delete_space'
+  | 'ignore_marker';
 type SpaceCategoryKey = 'bath' | 'kitchen' | 'living' | 'bedroom' | 'balcony' | 'public';
 
 interface SpaceVisibilityState {
@@ -283,7 +284,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [toolMode, setToolMode] = useState<ToolMode>('browse');
   const [displayMode, setDisplayMode] = useState<'code' | 'category'>('code');
   const [stampCategory, setStampCategory] = useState<DoorCategory | null>(null);
-  const [stampScope, setStampScope] = useState<'single' | 'code'>('code');
+  const [stampScope, setStampScope] = useState<'single' | 'code'>('single');
   const [targetUnit, setTargetUnit] = useState<string>(unitsList[0] || 'A1');
   const [fullscreen, setFullscreen] = useState(false);
   const [showZones, setShowZones] = useState(true);
@@ -822,7 +823,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   // Selected entity for anchored speech-bubble popover or floating zone bar
   const [selectedMarkerId, setSelectedMarkerId] = useState<string | null>(null);
-  const [markerEditScope, setMarkerEditScope] = useState<'code' | 'single'>('code');
+  const [markerEditScope, setMarkerEditScope] = useState<'code' | 'single'>('single');
   const [selectedBathId, setSelectedBathId] = useState<string | null>(null);
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
   const [anchorTick, setAnchorTick] = useState(0);
@@ -1736,7 +1737,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       toolMode === 'polygon' ||
       toolMode === 'add_space' ||
       toolMode === 'delete_marker' ||
-      toolMode === 'delete_space'
+      toolMode === 'delete_space' ||
+      toolMode === 'ignore_marker'
     ) {
       // Allow single-finger pan when dragging > 12px while preserving clean taps for tool actions
       gestureRef.current = {
@@ -1957,7 +1959,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         }
       }
     } else if (
-      (toolMode === 'delete_marker' || toolMode === 'delete_space') &&
+      (toolMode === 'delete_marker' ||
+        toolMode === 'delete_space' ||
+        toolMode === 'ignore_marker') &&
       pointersRef.current.size === 0
     ) {
       gestureRef.current.type = 'none';
@@ -2390,6 +2394,18 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setPendingDeleteMarker(marker);
   };
 
+  const handleToggleIgnoreMarkerOnMap = (marker: FloorMarker) => {
+    const nextIgnored = !marker.ignored;
+    updateMarker(marker.id, { ignored: nextIgnored });
+    const displayCode = formatDisplayCode(marker.code) || marker.code;
+    onNotify?.(
+      nextIgnored ? 'info' : 'success',
+      nextIgnored
+        ? `已將此位置「${displayCode}」設為忽略不計（僅影響本平面圖此位置）`
+        : `✓ 已恢復此位置「${displayCode}」計入算量`
+    );
+  };
+
   const confirmDeleteMarkerOnMap = (marker: FloorMarker) => {
     const norm = normalizeCode(marker.code) || marker.code;
     const delKey = `${norm}@${Math.round(marker.x)},${Math.round(marker.y)}`;
@@ -2802,8 +2818,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     }
 
     setSelectedMarkerId(marker.id);
-    // Default to 'code' (套用全案) so users never silently edit only 1 dot; local overrides are indicated via badge
-    setMarkerEditScope(preferredScope ?? 'code');
+    // Default to 'single' (僅修改此位置) so users don't accidentally overwrite the whole floor/project
+    setMarkerEditScope(preferredScope ?? 'single');
   };
 
   // Anti-accidental 450ms long-press (or desktop double-click) for 2D SVG markers (paused during Stamp & LAYOFF Mode)
@@ -4582,7 +4598,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   : {};
 
                 const stampHandlers =
-                  !isHotspotMode && (isStamping || toolMode === 'delete_marker')
+                  !isHotspotMode &&
+                  (isStamping || toolMode === 'delete_marker' || toolMode === 'ignore_marker')
                     ? {
                         onPointerDown: (e: React.PointerEvent) => {
                           if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -4632,6 +4649,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                             if (toolMode === 'delete_marker') {
                               modalShieldUntilRef.current = performance.now() + 360;
                               handleDeleteMarkerOnMap(m);
+                            } else if (toolMode === 'ignore_marker') {
+                              handleToggleIgnoreMarkerOnMap(m);
                             } else {
                               handleStampMarker(m);
                             }
@@ -4696,7 +4715,10 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     {...hotspotHandlers}
                     {...stampHandlers}
                     className={`no-select-touch ${
-                      isHotspotMode || toolMode === 'browse' || toolMode === 'delete_marker'
+                      isHotspotMode ||
+                      toolMode === 'browse' ||
+                      toolMode === 'delete_marker' ||
+                      toolMode === 'ignore_marker'
                         ? 'cursor-pointer'
                         : 'pointer-events-none'
                     }`}
@@ -5885,6 +5907,33 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">刪除空間</span>
                 </button>
 
+                {/* 4e. 🚫 忽略不計印章 */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setToolMode((prev) => (prev === 'ignore_marker' ? 'browse' : 'ignore_marker'));
+                    setStampCategory(null);
+                    setLayoffMode(false);
+                    setRectDraft(null);
+                    setPolyPoints([]);
+                    setHighlightBaths(false);
+                    setSelectedMarkerId(null);
+                    setSelectedBathId(null);
+                    setSelectedZoneId(null);
+                  }}
+                  aria-pressed={toolMode === 'ignore_marker'}
+                  aria-label="忽略不計"
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`w-12 py-1.5 px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition select-none ${
+                    toolMode === 'ignore_marker'
+                      ? 'bg-amber-500 text-slate-950 border-amber-200 shadow'
+                      : 'bg-slate-900/70 border-transparent text-amber-300 hover:text-white hover:bg-slate-800/80'
+                  }`}
+                >
+                  <EyeOff className="w-4 h-4" />
+                  <span className="text-[9.5px] font-bold leading-tight whitespace-nowrap">忽略不計</span>
+                </button>
+
                 <div className="w-8 h-px bg-slate-700/80 my-0.5" />
 
                 {/* 5. ⛶ 全螢幕 */}
@@ -6098,7 +6147,9 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           ? '🏷️ 新增空間：單擊圖面位置放置空間標籤'
                           : toolMode === 'delete_space'
                             ? '🗑️ 刪除空間：點擊圖面空間標籤即可移除'
-                            : toolMode === 'browse'
+                            : toolMode === 'ignore_marker'
+                              ? '🚫 忽略不計：點擊圖面門窗標點可切換忽略／恢復（僅影響此位置）'
+                              : toolMode === 'browse'
                         ? displayMode === 'category'
                           ? '🏷️ 分類模式 · 點右側分類表進入蓋章 · 長按標點編輯'
                           : '🖐️ 單指平移 · 雙指縮放 · 長按標點(或雙擊)編輯'
