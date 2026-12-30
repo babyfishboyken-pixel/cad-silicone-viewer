@@ -285,6 +285,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   const [displayMode, setDisplayMode] = useState<'code' | 'category'>('code');
   const [stampCategory, setStampCategory] = useState<DoorCategory | null>(null);
   const [stampScope, setStampScope] = useState<'single' | 'code'>('single');
+  const [ignoreScope, setIgnoreScope] = useState<'single' | 'code'>('single');
   const [targetUnit, setTargetUnit] = useState<string>(unitsList[0] || 'A1');
   const [fullscreen, setFullscreen] = useState(false);
   const [showZones, setShowZones] = useState(true);
@@ -2396,8 +2397,41 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   const handleToggleIgnoreMarkerOnMap = (marker: FloorMarker) => {
     const nextIgnored = !marker.ignored;
-    updateMarker(marker.id, { ignored: nextIgnored });
     const displayCode = formatDisplayCode(marker.code) || marker.code;
+    const targetNorm = normalizeCode(marker.code) || marker.code;
+
+    if (ignoreScope === 'code') {
+      const sameCodeCount = floor.markers.filter(
+        (m) => (normalizeCode(m.code) || m.code) === targetNorm
+      ).length;
+      commitFloorChange((prev) => ({
+        ...prev,
+        markers: prev.markers.map((m) =>
+          (normalizeCode(m.code) || m.code) === targetNorm
+            ? {
+                ...m,
+                ignored: nextIgnored,
+                ...(!prev.is_standard && prev.is_sub_standard
+                  ? {
+                      isInheritedFromStandard: false,
+                      aligned_to_standard: false,
+                      inheritedFromStandardMarkerId: undefined,
+                    }
+                  : {}),
+              }
+            : m
+        ),
+      }));
+      onNotify?.(
+        nextIgnored ? 'info' : 'success',
+        nextIgnored
+          ? `已忽略本圖「${displayCode}」（共 ${sameCodeCount} 處）`
+          : `✓ 已恢復本圖「${displayCode}」（共 ${sameCodeCount} 處）計入算量`
+      );
+      return;
+    }
+
+    updateMarker(marker.id, { ignored: nextIgnored });
     onNotify?.(
       nextIgnored ? 'info' : 'success',
       nextIgnored
@@ -6135,6 +6169,56 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
+              ) : toolMode === 'ignore_marker' ? (
+                <div
+                  aria-label="忽略不計模式狀態條"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="pointer-events-auto rounded-xl bg-slate-950/92 border border-amber-400/70 shadow-2xl backdrop-blur-md px-2.5 py-1.5 flex flex-wrap items-center justify-center gap-1.5"
+                >
+                  <span className="text-[11px] font-extrabold text-amber-300 whitespace-nowrap">
+                    🚫 忽略不計：點擊門窗標點切換忽略／恢復
+                  </span>
+
+                  <div
+                    role="group"
+                    aria-label="忽略不計範圍切換"
+                    className="inline-flex items-center rounded-lg bg-slate-900 border border-slate-700 p-0.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setIgnoreScope('single')}
+                      aria-pressed={ignoreScope === 'single'}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold transition whitespace-nowrap ${
+                        ignoreScope === 'single'
+                          ? 'bg-amber-400 text-slate-950 shadow'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      📍 僅修改此位置
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIgnoreScope('code')}
+                      aria-pressed={ignoreScope === 'code'}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold transition whitespace-nowrap ${
+                        ignoreScope === 'code'
+                          ? 'bg-sky-500 text-slate-950 shadow'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      🌐 套用本圖
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('browse')}
+                    aria-label="退出忽略不計模式"
+                    className="p-0.5 rounded-md text-slate-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               ) : (
                 <span className="px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-800/90 text-[10.5px] sm:text-[11px] font-semibold text-slate-300 backdrop-blur truncate max-w-full">
                   {highlightBaths
@@ -6147,9 +6231,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           ? '🏷️ 新增空間：單擊圖面位置放置空間標籤'
                           : toolMode === 'delete_space'
                             ? '🗑️ 刪除空間：點擊圖面空間標籤即可移除'
-                            : toolMode === 'ignore_marker'
-                              ? '🚫 忽略不計：點擊圖面門窗標點可切換忽略／恢復（僅影響此位置）'
-                              : toolMode === 'browse'
+                            : toolMode === 'browse'
                         ? displayMode === 'category'
                           ? '🏷️ 分類模式 · 點右側分類表進入蓋章 · 長按標點編輯'
                           : '🖐️ 單指平移 · 雙指縮放 · 長按標點(或雙擊)編輯'
