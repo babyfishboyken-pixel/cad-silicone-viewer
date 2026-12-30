@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Trash2, X } from 'lucide-react';
 
@@ -21,8 +21,11 @@ export const ConfirmDeleteModal: React.FC<ConfirmDeleteModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
+  const openedAtRef = useRef<number>(0);
+
   useEffect(() => {
     if (!open) return;
+    openedAtRef.current = performance.now();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onCancel();
     };
@@ -30,15 +33,26 @@ export const ConfirmDeleteModal: React.FC<ConfirmDeleteModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onCancel]);
 
+  const isShielded = () => performance.now() - openedAtRef.current < 340;
+
   if (!open || typeof document === 'undefined') return null;
 
   return createPortal(
     <div
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-      onClick={onCancel}
+      onClick={() => {
+        if (isShielded()) return;
+        onCancel();
+      }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
+        onClickCapture={(e) => {
+          if (isShielded()) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
         className="w-full max-w-sm rounded-2xl bg-slate-900 border border-rose-500/50 shadow-2xl p-5 space-y-4"
       >
         <div className="flex items-start justify-between gap-3">

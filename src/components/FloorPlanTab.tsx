@@ -1254,6 +1254,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   });
 
   // Strict single-finger tap tracker for polygon & add_marker modes (prevents pinch-zoom accidental vertices)
+  const modalShieldUntilRef = useRef<number>(0);
   const tapGuardRef = useRef<{
     activePointerId: number | null;
     startX: number;
@@ -1594,6 +1595,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     };
   }, [resetCanvasInteractionState, commitLiveTransform]);
 
+  // Reset all pointer/gesture/tap state whenever switching tool modes (prevents stale moved=true or stuck pointers)
+  useEffect(() => {
+    resetCanvasInteractionState();
+  }, [toolMode, resetCanvasInteractionState]);
+
   // Block native selectstart / contextmenu on 2D canvas container for Android Chrome long-press hygiene
   useEffect(() => {
     const el = canvasContainerRef.current;
@@ -1698,6 +1704,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       return;
     }
 
+    // Fresh single-pointer touch/click: clear any stale multiTouchGuard or moved flag
+    if (pointersRef.current.size === 1) {
+      gestureRef.current.moved = false;
+      tapGuardRef.current.multiTouchGuard = false;
+    }
+
     if (toolMode === 'browse') {
       gestureRef.current = {
         type: 'pan',
@@ -1722,11 +1734,20 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     } else if (
       toolMode === 'add_marker' ||
       toolMode === 'polygon' ||
-      toolMode === 'add_space'
+      toolMode === 'add_space' ||
+      toolMode === 'delete_marker' ||
+      toolMode === 'delete_space'
     ) {
-      // NEVER place a polygon vertex or add-marker on pointerdown!
-      // Record single-pointer tap candidate and validate strictly on pointerup.
-      if (!tapGuardRef.current.multiTouchGuard) {
+      // Allow single-finger pan when dragging > 12px while preserving clean taps for tool actions
+      gestureRef.current = {
+        type: 'pan',
+        startPan: { ...liveViewRef.current.pan },
+        startZoom: liveViewRef.current.zoom,
+        startCenter: { x: e.clientX, y: e.clientY },
+        startDist: 0,
+        moved: false,
+      };
+      if (toolMode === 'add_marker' || toolMode === 'polygon' || toolMode === 'add_space') {
         tapGuardRef.current = {
           activePointerId: e.pointerId,
           startX: e.clientX,
@@ -1817,7 +1838,6 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       if (moveDist > tapGuardRef.current.maxMoveDist) {
         tapGuardRef.current.maxMoveDist = moveDist;
       }
-      return;
     }
 
     if (gestureRef.current.type === 'pan' && pointersRef.current.size === 1) {
@@ -1834,7 +1854,8 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           layoffTapRef.current.maxMoveDist = ltDist;
         }
       }
-      if (distPx > 6 && !gestureRef.current.moved) {
+      const panThreshold = toolMode === 'browse' ? 6 : 12;
+      if (distPx > panThreshold && !gestureRef.current.moved) {
         gestureRef.current.moved = true;
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -1893,21 +1914,30 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       );
       const elapsedMs = performance.now() - tg.startTime;
 
-      // Strict 3-condition validation: maxTouches === 1 (never multi-touch), movement < 8px, press < 350ms
+      // Strict single-tap validation: maxTouches === 1 (never multi-touch), movement < 14px, press < 800ms
       const isCleanSingleTap =
+        !gestureRef.current.moved &&
         !tg.multiTouchGuard &&
         tg.maxTouches === 1 &&
         tg.activePointerId === e.pointerId &&
-        finalMoveDist < 8 &&
-        elapsedMs < 350;
+        finalMoveDist < 14 &&
+        elapsedMs < 800;
+
+      gestureRef.current.type = 'none';
+      gestureRef.current.moved = false;
+      resetTapGuard();
 
       if (isCleanSingleTap) {
         const wPt = clientToWorld(e.clientX, e.clientY);
         if (toolMode === 'polygon') {
           setPolyPoints((prev) => [...prev, wPt]);
         } else if (toolMode === 'add_space') {
+          e.preventDefault();
+          modalShieldUntilRef.current = performance.now() + 360;
           setAddSpaceDraft({ point: wPt, name: '客廳' });
         } else if (toolMode === 'add_marker') {
+          e.preventDefault();
+          modalShieldUntilRef.current = performance.now() + 360;
           const detected = detectUnitAtPoint(wPt);
           const defaultCode =
             sortedScheduleCodes.find((s) => s.code === 'D3')?.code ||
@@ -1926,6 +1956,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           });
         }
       }
+    } else if (
+      (toolMode === 'delete_marker' || toolMode === 'delete_space') &&
+      pointersRef.current.size === 0
+    ) {
+      gestureRef.current.type = 'none';
+      // Keep moved flag only through the immediate click event on SVG children, then clear on next frame
+      requestAnimationFrame(() => {
+        gestureRef.current.moved = false;
+      });
     } else if (
       layoffMode &&
       hasCadLayers &&
@@ -4547,7 +4586,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     ? {
                         onPointerDown: (e: React.PointerEvent) => {
                           if (e.pointerType === 'mouse' && e.button !== 0) return;
-                          if (pointersRef.current.size >= 1) {
+                          if (pointersRef.current.size >= 1 && !pointersRef.current.has(e.pointerId)) {
                             stampTapRef.current = null;
                             return;
                           }
@@ -4565,7 +4604,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                           if (!st || st.pointerId !== e.pointerId) return;
                           if (
                             pointersRef.current.size >= 2 ||
-                            Math.hypot(e.clientX - st.startX, e.clientY - st.startY) >= 8
+                            Math.hypot(e.clientX - st.startX, e.clientY - st.startY) >= 14
                           ) {
                             stampTapRef.current = null;
                           }
@@ -4581,12 +4620,17 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                             gestureRef.current.type !== 'pinch' &&
                             st.maxTouches === 1 &&
                             pointersRef.current.size <= 1 &&
-                            dist < 8 &&
-                            elapsed < 400
+                            dist < 14 &&
+                            elapsed < 800
                           ) {
                             pointersRef.current.delete(e.pointerId);
+                            gestureRef.current.type = 'none';
+                            gestureRef.current.moved = false;
+                            resetTapGuard();
+                            e.preventDefault();
                             e.stopPropagation();
                             if (toolMode === 'delete_marker') {
+                              modalShieldUntilRef.current = performance.now() + 360;
                               handleDeleteMarkerOnMap(m);
                             } else {
                               handleStampMarker(m);
@@ -7327,11 +7371,26 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       {addMarkerDraft && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => setAddMarkerDraft(null)}
+          onClick={() => {
+            if (performance.now() < modalShieldUntilRef.current) return;
+            setAddMarkerDraft(null);
+          }}
         >
           <form
-            onSubmit={handleConfirmAddMarker}
+            onSubmit={(e) => {
+              if (performance.now() < modalShieldUntilRef.current) {
+                e.preventDefault();
+                return;
+              }
+              handleConfirmAddMarker(e);
+            }}
             onClick={(e) => e.stopPropagation()}
+            onClickCapture={(e) => {
+              if (performance.now() < modalShieldUntilRef.current) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }}
             className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-violet-500/55 shadow-2xl max-h-[90vh] flex flex-col overflow-hidden"
           >
             <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-2">
@@ -7714,11 +7773,15 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       {addSpaceDraft && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-          onClick={() => setAddSpaceDraft(null)}
+          onClick={() => {
+            if (performance.now() < modalShieldUntilRef.current) return;
+            setAddSpaceDraft(null);
+          }}
         >
           <form
             onSubmit={(e) => {
               e.preventDefault();
+              if (performance.now() < modalShieldUntilRef.current) return;
               const clean = addSpaceDraft.name.trim();
               if (!clean) return;
               const pt = addSpaceDraft.point;
@@ -7748,6 +7811,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
               onNotify?.('success', `✓ 已新增空間標籤「${clean}」`);
             }}
             onClick={(e) => e.stopPropagation()}
+            onClickCapture={(e) => {
+              if (performance.now() < modalShieldUntilRef.current) {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }}
             className="w-full max-w-sm rounded-2xl bg-slate-900 border border-indigo-500/50 shadow-2xl p-5 space-y-4"
           >
             <div className="flex items-center justify-between">
