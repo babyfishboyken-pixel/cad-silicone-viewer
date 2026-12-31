@@ -1282,3 +1282,48 @@ export async function deletePreReviewMemoryViaEngine(
   }
   return handleEngineJsonResponse(res, '刪除 AI 習慣記憶失敗', targetUrl);
 }
+
+/**
+ * Fetches a pre-rendered door/window PDF schedule page PNG from the local/remote engine
+ * and returns an Object URL (caller must revoke when done).
+ */
+export async function fetchPreReviewPdfPageBlobUrl(
+  engineBaseUrl: string,
+  apiSecret: string,
+  projectId: string,
+  page: number
+): Promise<string> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址，無法載入門窗詳圖預覽。');
+  }
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  const targetUrl = `${baseUrl}/api/pre-review/${encodeURIComponent(projectId)}/pdf-page/${page}`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 20000);
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError(`載入門窗詳圖第 ${page} 頁`, targetUrl, err, 20);
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  if (res.status === 401) {
+    throw new Error('API Secret 驗證失敗，無法載入門窗詳圖預覽。');
+  }
+  if (!res.ok) {
+    throw new Error(`載入門窗詳圖第 ${page} 頁失敗 (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}

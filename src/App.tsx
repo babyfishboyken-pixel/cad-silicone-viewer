@@ -85,6 +85,7 @@ import type {
   BathroomMarker,
   BillingItemConfig,
   BlockDefinition,
+  BlockLinkMode,
   BuilderTemplate,
   CadLayer,
   DoorCategory,
@@ -4204,8 +4205,76 @@ export function App() {
     ws: WorkspaceState,
     chg: AiPreReviewAppliedChange
   ): WorkspaceState => {
+    let nextWs = ws;
+
+    const rawPrevBilling = chg.extra_meta?.previous_billing_items;
+    if (Array.isArray(rawPrevBilling) && rawPrevBilling.length > 0) {
+      const snapMap = new Map<
+        string,
+        {
+          enabled?: boolean;
+          responsibility?: BillingItemConfig['responsibility'];
+          link_mode?: BlockLinkMode;
+          base_multiplier?: number;
+          manual_qty?: number;
+          manual_qty_override?: number | null;
+          source_keys?: string[];
+        }
+      >();
+      for (const entry of rawPrevBilling) {
+        if (!entry || typeof entry !== 'object') continue;
+        const o = entry as Record<string, unknown>;
+        const bid = String(o.id || '');
+        if (!bid) continue;
+        snapMap.set(bid, {
+          enabled: typeof o.enabled === 'boolean' ? o.enabled : undefined,
+          responsibility: o.responsibility as BillingItemConfig['responsibility'] | undefined,
+          link_mode: o.link_mode as BlockLinkMode | undefined,
+          base_multiplier:
+            typeof o.base_multiplier === 'number' ? o.base_multiplier : undefined,
+          manual_qty: typeof o.manual_qty === 'number' ? o.manual_qty : undefined,
+          manual_qty_override:
+            o.manual_qty_override === null || typeof o.manual_qty_override === 'number'
+              ? (o.manual_qty_override as number | null)
+              : undefined,
+          source_keys: Array.isArray(o.source_keys)
+            ? o.source_keys.map((x) => String(x))
+            : undefined,
+        });
+      }
+      if (snapMap.size > 0) {
+        nextWs = {
+          ...nextWs,
+          billing_items: nextWs.billing_items.map((bi) => {
+            const snap = snapMap.get(bi.id);
+            if (!snap) return bi;
+            // HARD GUARD: never restore or mutate unit_price
+            const restored: BillingItemConfig = {
+              ...bi,
+              ...(snap.enabled !== undefined ? { enabled: snap.enabled } : {}),
+              ...(snap.responsibility !== undefined ? { responsibility: snap.responsibility } : {}),
+              ...(snap.link_mode !== undefined ? { link_mode: snap.link_mode } : {}),
+              ...(snap.base_multiplier !== undefined
+                ? { base_multiplier: snap.base_multiplier }
+                : {}),
+              ...(snap.manual_qty !== undefined ? { manual_qty: snap.manual_qty } : {}),
+              ...(snap.manual_qty_override !== undefined
+                ? { manual_qty_override: snap.manual_qty_override }
+                : {}),
+            };
+            if (snap.source_keys !== undefined) {
+              restored.source_keys = snap.source_keys;
+            } else {
+              delete restored.source_keys;
+            }
+            return restored;
+          }),
+        };
+      }
+    }
+
     const rawOverrides = chg.extra_meta?.previous_marker_overrides;
-    if (!Array.isArray(rawOverrides) || rawOverrides.length === 0) return ws;
+    if (!Array.isArray(rawOverrides) || rawOverrides.length === 0) return nextWs;
     const byFloor = new Map<
       string,
       Array<{
@@ -4256,10 +4325,49 @@ export function App() {
       };
     };
     return withSyncedFloors(
-      ws,
-      getStandardFloors(ws).map(patchFl),
-      ws.non_standard_floors.map(patchFl)
+      nextWs,
+      getStandardFloors(nextWs).map(patchFl),
+      nextWs.non_standard_floors.map(patchFl)
     );
+  };
+
+  const reopenPendingItemsForRevertedChanges = (
+    pendingItems: NonNullable<WorkspaceState['ai_pre_review_report']>['pending_items'],
+    revertedChanges: AiPreReviewAppliedChange[]
+  ) => {
+    const reopenMap = new Map<string, Set<string>>();
+    for (const chg of revertedChanges) {
+      const fid =
+        typeof chg.extra_meta?.from_pending_id === 'string'
+          ? chg.extra_meta.from_pending_id
+          : null;
+      if (!fid) continue;
+      const pdfCodes = reopenMap.get(fid) || new Set<string>();
+      if (typeof chg.extra_meta?.pdf_row_code === 'string') {
+        pdfCodes.add(chg.extra_meta.pdf_row_code);
+      }
+      reopenMap.set(fid, pdfCodes);
+    }
+    if (reopenMap.size === 0) return pendingItems;
+    return pendingItems.map((p) => {
+      const pdfCodes = reopenMap.get(p.id);
+      if (!pdfCodes) return p;
+      let nextExtra = p.extra_meta;
+      if (pdfCodes.size > 0 && nextExtra?.pdf_row_decisions && typeof nextExtra.pdf_row_decisions === 'object') {
+        const nextDec = { ...(nextExtra.pdf_row_decisions as Record<string, string>) };
+        for (const c of pdfCodes) {
+          delete nextDec[c];
+        }
+        nextExtra = { ...nextExtra, pdf_row_decisions: nextDec };
+      }
+      return {
+        ...p,
+        status: 'pending' as const,
+        resolved_value_label: undefined,
+        ...(pdfCodes.size > 0 ? { acknowledged_note: undefined } : {}),
+        ...(nextExtra !== p.extra_meta ? { extra_meta: nextExtra } : {}),
+      };
+    });
   };
 
   const handleRevertAppliedChange = (changeId: string) => {
@@ -4285,10 +4393,6 @@ export function App() {
         }
       );
       patched = restoreExtraMetaOnRevert(patched, target);
-      const fromPendingId =
-        typeof target.extra_meta?.from_pending_id === 'string'
-          ? target.extra_meta.from_pending_id
-          : null;
       return {
         ...patched,
         ai_pre_review_report: {
@@ -4296,13 +4400,7 @@ export function App() {
           applied_changes: report.applied_changes.map((c) =>
             c.id === changeId ? { ...c, reverted: true } : c
           ),
-          pending_items: fromPendingId
-            ? report.pending_items.map((p) =>
-                p.id === fromPendingId
-                  ? { ...p, status: 'pending', resolved_value_label: undefined }
-                  : p
-              )
-            : report.pending_items,
+          pending_items: reopenPendingItemsForRevertedChanges(report.pending_items, [target]),
         },
       };
     });
@@ -4330,7 +4428,7 @@ export function App() {
       const report = prev.ai_pre_review_report;
       if (!report) return prev;
       let acc = prev;
-      const reopenedPendingIds = new Set<string>();
+      const revertedList: AiPreReviewAppliedChange[] = [];
       for (const chg of report.applied_changes) {
         if (idSet.has(chg.id) && !chg.reverted) {
           acc = applyFieldChangeToWorkspace(
@@ -4347,9 +4445,7 @@ export function App() {
             }
           );
           acc = restoreExtraMetaOnRevert(acc, chg);
-          if (typeof chg.extra_meta?.from_pending_id === 'string') {
-            reopenedPendingIds.add(chg.extra_meta.from_pending_id);
-          }
+          revertedList.push(chg);
         }
       }
       return {
@@ -4359,14 +4455,7 @@ export function App() {
           applied_changes: report.applied_changes.map((c) =>
             idSet.has(c.id) ? { ...c, reverted: true } : c
           ),
-          pending_items:
-            reopenedPendingIds.size > 0
-              ? report.pending_items.map((p) =>
-                  reopenedPendingIds.has(p.id)
-                    ? { ...p, status: 'pending', resolved_value_label: undefined }
-                    : p
-                )
-              : report.pending_items,
+          pending_items: reopenPendingItemsForRevertedChanges(report.pending_items, revertedList),
         },
       };
     });
@@ -4389,7 +4478,7 @@ export function App() {
       const report = prev.ai_pre_review_report;
       if (!report) return prev;
       let acc = prev;
-      const reopenedPendingIds = new Set<string>();
+      const revertedList: AiPreReviewAppliedChange[] = [];
       for (const chg of report.applied_changes) {
         if (!chg.reverted) {
           acc = applyFieldChangeToWorkspace(
@@ -4406,9 +4495,7 @@ export function App() {
             }
           );
           acc = restoreExtraMetaOnRevert(acc, chg);
-          if (typeof chg.extra_meta?.from_pending_id === 'string') {
-            reopenedPendingIds.add(chg.extra_meta.from_pending_id);
-          }
+          revertedList.push(chg);
         }
       }
       return {
@@ -4416,14 +4503,7 @@ export function App() {
         ai_pre_review_report: {
           ...report,
           applied_changes: report.applied_changes.map((c) => ({ ...c, reverted: true })),
-          pending_items:
-            reopenedPendingIds.size > 0
-              ? report.pending_items.map((p) =>
-                  reopenedPendingIds.has(p.id)
-                    ? { ...p, status: 'pending', resolved_value_label: undefined }
-                    : p
-                )
-              : report.pending_items,
+          pending_items: reopenPendingItemsForRevertedChanges(report.pending_items, revertedList),
         },
       };
     });
@@ -4739,7 +4819,8 @@ export function App() {
   const handleIgnoreDuplicateMarkerFromPreReview = (
     pendingItemId: string,
     floorId: string,
-    markerId: string
+    markerId: string,
+    returnAfter = true
   ) => {
     mutateWorkspace((prev) => {
       const report = prev.ai_pre_review_report;
@@ -4786,8 +4867,272 @@ export function App() {
         },
       };
     });
-    handleReturnToPreReview();
+    if (returnAfter) {
+      handleReturnToPreReview();
+    }
     showToast('success', `✓ 已排除重複點位 ${markerId}（可單筆還原）`);
+  };
+
+  const handleResolvePdfDiscrepancyRow = (
+    itemId: string,
+    code: string,
+    choice: 'table' | 'elevation',
+    elevDims: { width: number; height: number },
+    allRowCodes: string[]
+  ) => {
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      const item = report.pending_items.find((p) => p.id === itemId);
+      if (!item) return prev;
+
+      const prevDecisions =
+        item.extra_meta?.pdf_row_decisions &&
+        typeof item.extra_meta.pdf_row_decisions === 'object'
+          ? { ...(item.extra_meta.pdf_row_decisions as Record<string, 'table' | 'elevation'>) }
+          : {};
+      prevDecisions[code] = choice;
+
+      let nextWs = prev;
+      let nextApplied = report.applied_changes;
+
+      if (choice === 'elevation') {
+        const found = findScheduleEntry(prev.schedule_dict, code);
+        if (found) {
+          const normCode = normalizeCode(code);
+          const prevW = found.entry.width;
+          const prevH = found.entry.height;
+          nextWs = {
+            ...prev,
+            schedule_dict: {
+              ...prev.schedule_dict,
+              [found.key]: {
+                ...found.entry,
+                width: elevDims.width,
+                height: elevDims.height,
+              },
+            },
+            ai_audit_decisions: {
+              ...(prev.ai_audit_decisions || {}),
+              [normCode]: {
+                status: 'applied',
+                aiWidthM: elevDims.width,
+                aiHeightM: elevDims.height,
+                appliedWidthM: elevDims.width,
+                appliedHeightM: elevDims.height,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+          };
+          const newChange: AiPreReviewAppliedChange = {
+            id: `ai_pdf_${code}_${Date.now()}`,
+            scope: 'schedule',
+            target_id: code,
+            target_label: `${code} · 門窗尺寸改採立面標註`,
+            field: 'dimensions',
+            previous_value: { width: prevW, height: prevH },
+            new_value: { width: elevDims.width, height: elevDims.height },
+            reason: `使用者對比門窗詳圖 PDF 後決定 ${code} 改採立面尺寸`,
+            confidence: 'user',
+            reverted: false,
+            group_key: 'user::resolved_conflicts',
+            group_label: '已人工拍板項目（支援單筆還原）',
+            extra_meta: {
+              from_pending_id: itemId,
+              pdf_row_code: code,
+              ai_width_m: elevDims.width,
+              ai_height_m: elevDims.height,
+            },
+          };
+          nextApplied = [newChange, ...report.applied_changes];
+        }
+      }
+
+      const allDecided =
+        allRowCodes.length > 0 && allRowCodes.every((c) => prevDecisions[c] !== undefined);
+      const anyElevation = allRowCodes.some((c) => prevDecisions[c] === 'elevation');
+      const summaryLabel = allRowCodes
+        .filter((c) => prevDecisions[c])
+        .map((c) => `${c}:${prevDecisions[c] === 'elevation' ? '立面' : '表列'}`)
+        .join('、');
+
+      return {
+        ...nextWs,
+        ai_pre_review_report: {
+          ...report,
+          applied_changes: nextApplied,
+          pending_items: report.pending_items.map((p) => {
+            if (p.id !== itemId) return p;
+            return {
+              ...p,
+              extra_meta: { ...(p.extra_meta || {}), pdf_row_decisions: prevDecisions },
+              ...(allDecided
+                ? {
+                    status: anyElevation ? ('applied' as const) : ('acknowledged' as const),
+                    resolved_value_label: anyElevation ? summaryLabel : undefined,
+                    acknowledged_note: !anyElevation ? summaryLabel : p.acknowledged_note,
+                  }
+                : {}),
+            };
+          }),
+        },
+      };
+    });
+    showToast(
+      'success',
+      choice === 'elevation'
+        ? `✓ ${code} 已改採立面尺寸（可單筆還原）`
+        : `✓ ${code} 已確認維持表列尺寸`
+    );
+  };
+
+  const handleApplyFloorBathOverride = (
+    itemId: string,
+    floorId: string,
+    nextBathCount: number,
+    floorName: string
+  ) => {
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      const allFls = [...getStandardFloors(prev), ...prev.non_standard_floors];
+      const targetFl = allFls.find((f) => f.id === floorId);
+      if (!targetFl) return prev;
+      const prevOverride = targetFl.bath_count_override ?? null;
+      const patch = (fl: FloorPlanData): FloorPlanData =>
+        fl.id === floorId ? { ...fl, bath_count_override: nextBathCount } : fl;
+      const nextWs = withSyncedFloors(
+        prev,
+        getStandardFloors(prev).map(patch),
+        prev.non_standard_floors.map(patch)
+      );
+      const newChange: AiPreReviewAppliedChange = {
+        id: `ai_bath_ov_${Date.now()}`,
+        scope: 'floor',
+        floor_id: floorId,
+        target_label: `${floorName} · 浴廁數覆寫（含無障礙廁所）`,
+        field: 'bath_count_override',
+        previous_value: prevOverride,
+        new_value: nextBathCount,
+        reason: `使用者確認為本包施作，將 ${floorName} 浴廁數覆寫為 ${nextBathCount} 間（連動所有總浴廁計價工項）`,
+        confidence: 'user',
+        reverted: false,
+        group_key: 'user::resolved_conflicts',
+        group_label: '已人工拍板項目（支援單筆還原）',
+        extra_meta: { from_pending_id: itemId },
+      };
+      return {
+        ...nextWs,
+        ai_pre_review_report: {
+          ...report,
+          applied_changes: [newChange, ...report.applied_changes],
+          pending_items: report.pending_items.map((p) =>
+            p.id === itemId
+              ? {
+                  ...p,
+                  status: 'applied',
+                  resolved_value_label: `本包施作（${floorName} 浴廁設為 ${nextBathCount} 間）`,
+                }
+              : p
+          ),
+        },
+      };
+    });
+    showToast('success', `✓ 已將 ${floorName} 浴廁數設為 ${nextBathCount} 間並連動請款金額`);
+  };
+
+  const handleApplyZeroEquipmentBatch = (
+    itemId: string,
+    updates: Array<{
+      billingItemId: string;
+      name: string;
+      isSelf: boolean;
+      link_mode: BlockLinkMode;
+      base_multiplier: number;
+      manual_qty: number;
+    }>
+  ) => {
+    if (updates.length === 0) return;
+    const selfCount = updates.filter((u) => u.isSelf).length;
+    const otherCount = updates.length - selfCount;
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      const item = report.pending_items.find((p) => p.id === itemId);
+      const updMap = new Map(updates.map((u) => [u.billingItemId, u]));
+      const prevBillingSnapshots: Array<Record<string, unknown>> = [];
+
+      const nextBillingItems = prev.billing_items.map((bi) => {
+        const u = updMap.get(bi.id);
+        if (!u) return bi;
+        prevBillingSnapshots.push({
+          id: bi.id,
+          enabled: bi.enabled,
+          responsibility: bi.responsibility,
+          link_mode: bi.link_mode,
+          base_multiplier: bi.base_multiplier,
+          manual_qty: bi.manual_qty,
+          manual_qty_override: bi.manual_qty_override,
+          ...(Array.isArray(bi.source_keys) ? { source_keys: [...bi.source_keys] } : {}),
+        });
+        // HARD GUARD: never modify unit_price
+        if (!u.isSelf) {
+          return {
+            ...bi,
+            enabled: false,
+            responsibility: 'other' as const,
+          };
+        }
+        const updatedBi: BillingItemConfig = {
+          ...bi,
+          enabled: true,
+          responsibility: 'self' as const,
+          link_mode: u.link_mode,
+          base_multiplier: u.base_multiplier,
+          manual_qty: u.manual_qty,
+          manual_qty_override: null,
+        };
+        delete updatedBi.source_keys;
+        return updatedBi;
+      });
+
+      const newChange: AiPreReviewAppliedChange = {
+        id: `ai_eqbatch_${Date.now()}`,
+        scope: 'billing',
+        field: 'equipment_batch',
+        target_label: item?.target_label || '手動 0 值設備工項批次設定',
+        previous_value: `${updates.length} 項原為 0`,
+        new_value: `${selfCount} 項本包 / ${otherCount} 項非本包`,
+        reason: `使用者於預審確認頁批次設定設備工項連動基數與本包狀態`,
+        confidence: 'user',
+        reverted: false,
+        group_key: 'user::resolved_conflicts',
+        group_label: '已人工拍板項目（支援單筆還原）',
+        extra_meta: {
+          previous_billing_items: prevBillingSnapshots,
+          from_pending_id: itemId,
+        },
+      };
+
+      return {
+        ...prev,
+        billing_items: nextBillingItems,
+        ai_pre_review_report: {
+          ...report,
+          applied_changes: [newChange, ...report.applied_changes],
+          pending_items: report.pending_items.map((p) =>
+            p.id === itemId
+              ? {
+                  ...p,
+                  status: 'applied',
+                  resolved_value_label: `已設定 ${selfCount} 項本包 / ${otherCount} 項非本包`,
+                }
+              : p
+          ),
+        },
+      };
+    });
+    showToast('success', `✓ 已套用設備設定（${selfCount} 項本包／${otherCount} 項非本包，可單筆還原）`);
   };
 
   const handleReorderAllFloors = (orderedIds: string[]) => {
@@ -5885,7 +6230,10 @@ export function App() {
         {showPreReviewPage ? (
           <AiPreReviewPage
             projectName={workspace.project_name}
+            projectId={workspace.project_id || workspace.project_name}
             activeQuoteTemplateId={workspace.active_quote_template_id ?? null}
+            workspace={workspace}
+            computed={computed}
             floors={allWorkspaceFloors}
             allCategories={allCategories}
             report={workspace.ai_pre_review_report}
@@ -5895,6 +6243,8 @@ export function App() {
             busyApplying={preReviewApplying}
             busyMemory={preReviewMemoryBusy}
             isEngineOnline={isEngineOnline}
+            engineBaseUrl={effectiveEngineBaseUrl}
+            apiSecret={gasConfig.secret || ''}
             onGenerateBundle={handleGeneratePreReviewBundle}
             onApplyPreReview={handleApplyPreReview}
             onRevertAppliedChange={handleRevertAppliedChange}
@@ -5905,6 +6255,12 @@ export function App() {
             onApplyPendingCandidate={handleApplyPendingCandidate}
             onAcknowledgePendingItem={handleAcknowledgePendingItem}
             onReopenPendingItem={handleReopenPendingItem}
+            onResolvePdfDiscrepancyRow={handleResolvePdfDiscrepancyRow}
+            onApplyFloorBathOverride={handleApplyFloorBathOverride}
+            onApplyZeroEquipmentBatch={handleApplyZeroEquipmentBatch}
+            onIgnoreDuplicateMarkerInline={(pendingItemId, floorId, markerId) =>
+              handleIgnoreDuplicateMarkerFromPreReview(pendingItemId, floorId, markerId, false)
+            }
             onRefreshMemory={() => void refreshPreReviewMemory()}
             onDeleteMemoryRule={(id) => void handleDeletePreReviewMemoryRule(id)}
             onJumpToFloor={handleJumpFromPreReviewToFloor}
