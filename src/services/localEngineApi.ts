@@ -282,6 +282,16 @@ export async function probeEngineOnce(
   };
 }
 
+export interface ParseForViewerJobStatus {
+  job_id: string;
+  status: 'running' | 'completed' | 'failed';
+  progress_pct: number;
+  current_stage: string;
+  elapsed_s: number;
+  error?: string | null;
+  result?: { ok: true; payload: Record<string, unknown> } | null;
+}
+
 export interface ParseForViewerParams {
   engineBaseUrl: string;
   apiSecret: string;
@@ -289,10 +299,14 @@ export interface ParseForViewerParams {
   planFiles: File[];
   projectName: string;
   unitDivisor: 100 | 1000 | 1;
+  onProgress?: (status: ParseForViewerJobStatus) => void;
+  signal?: AbortSignal;
 }
 
 /**
- * Direct DWG/DXF upload to `<engineBaseUrl>/api/parse-for-viewer` with `X-API-Secret` header.
+ * Direct DWG/DXF upload to `<engineBaseUrl>/api/parse-for-viewer/start` + job polling
+ * (falls back automatically to sync `/api/parse-for-viewer` if backend is an older version).
+ * Eliminates 120s HTTP timeout on giant multi-floor DWGs while preserving 100% identical accuracy.
  */
 export async function parseCadFilesForViewer(
   params: ParseForViewerParams
@@ -310,83 +324,171 @@ export async function parseCadFilesForViewer(
     safePlanFiles.push(await materializeUploadFile(pf));
   }
 
-  const fd = new FormData();
-  if (safeScheduleFile) {
-    fd.append('schedule_file', safeScheduleFile);
-  }
-  for (const pf of safePlanFiles) {
-    fd.append('plan_files', pf);
-  }
-  if (params.projectName.trim()) {
-    fd.append('project_name', params.projectName.trim());
-  }
-  fd.append('unit_divisor', String(params.unitDivisor));
+  const buildFormData = () => {
+    const fd = new FormData();
+    if (safeScheduleFile) {
+      fd.append('schedule_file', safeScheduleFile);
+    }
+    for (const pf of safePlanFiles) {
+      fd.append('plan_files', pf);
+    }
+    if (params.projectName.trim()) {
+      fd.append('project_name', params.projectName.trim());
+    }
+    fd.append('unit_divisor', String(params.unitDivisor));
+    return fd;
+  };
 
   const headers: Record<string, string> = {};
   if (params.apiSecret.trim()) {
     headers['X-API-Secret'] = params.apiSecret.trim();
   }
 
-  const targetUrl = `${baseUrl}/api/parse-for-viewer`;
-  const timeoutMs = 120000;
+  // 1. Try async job starter first (/api/parse-for-viewer/start)
+  const startUrl = `${baseUrl}/api/parse-for-viewer/start`;
+  const uploadTimeoutMs = 90000;
   const startedAt = performance.now();
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const uploadController = new AbortController();
+  const uploadTimer = window.setTimeout(() => uploadController.abort(), uploadTimeoutMs);
+  const onExternalAbort = () => uploadController.abort();
+  params.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-  let res: Response;
+  let startRes: Response;
   try {
-    res = await fetch(targetUrl, {
+    startRes = await fetch(startUrl, {
       method: 'POST',
       mode: 'cors',
       cache: 'no-store',
       headers,
-      body: fd,
-      signal: controller.signal,
+      body: buildFormData(),
+      signal: uploadController.signal,
     });
   } catch (err) {
+    if (params.signal?.aborted) {
+      throw new Error('已取消 DWG 解析等待');
+    }
     throw formatEngineNetworkError(
-      'DWG 上傳解析',
-      targetUrl,
+      'DWG 上傳啟動',
+      startUrl,
       err,
-      timeoutMs / 1000,
+      uploadTimeoutMs / 1000,
       performance.now() - startedAt
     );
   } finally {
-    window.clearTimeout(timer);
+    window.clearTimeout(uploadTimer);
+    params.signal?.removeEventListener('abort', onExternalAbort);
   }
 
-  if (res.status === 401) {
+  if (startRes.status === 401) {
     throw new Error(
-      `API Secret 驗證失敗 (HTTP 401)｜網址：${maskUrlForDiagnostic(targetUrl)}`
+      `API Secret 驗證失敗 (HTTP 401)｜網址：${maskUrlForDiagnostic(startUrl)}`
     );
   }
 
-  const text = await res.text();
-  let json: Record<string, unknown> | null = null;
-  try {
-    json = JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    // non-json response
-  }
-
-  if (!res.ok) {
-    const detail =
-      (json && (json.detail || json.error || json.message)) ||
-      `轉檔引擎解析失敗 (HTTP ${res.status})`;
-    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
-    throw new Error(
-      `${String(detail)} (HTTP ${res.status}，耗時 ${elapsed}s)｜網址：${maskUrlForDiagnostic(targetUrl)}`
+  // Backward-compatible fallback if talking to an older backend without /start
+  if (startRes.status === 404) {
+    const syncUrl = `${baseUrl}/api/parse-for-viewer`;
+    const syncTimeoutMs = 120000;
+    const syncController = new AbortController();
+    const syncTimer = window.setTimeout(() => syncController.abort(), syncTimeoutMs);
+    const onSyncAbort = () => syncController.abort();
+    params.signal?.addEventListener('abort', onSyncAbort, { once: true });
+    let res: Response;
+    try {
+      res = await fetch(syncUrl, {
+        method: 'POST',
+        mode: 'cors',
+        cache: 'no-store',
+        headers,
+        body: buildFormData(),
+        signal: syncController.signal,
+      });
+    } catch (err) {
+      if (params.signal?.aborted) {
+        throw new Error('已取消 DWG 解析等待');
+      }
+      throw formatEngineNetworkError(
+        'DWG 上傳解析',
+        syncUrl,
+        err,
+        syncTimeoutMs / 1000,
+        performance.now() - startedAt
+      );
+    } finally {
+      window.clearTimeout(syncTimer);
+      params.signal?.removeEventListener('abort', onSyncAbort);
+    }
+    return handleEngineJsonResponse<{ ok: true; payload: Record<string, unknown> }>(
+      res,
+      '轉檔引擎解析失敗',
+      syncUrl
     );
   }
 
-  if (!json || json.ok !== true || !json.payload || typeof json.payload !== 'object') {
-    throw new Error('電腦轉檔引擎回傳格式異常，缺少 payload 欄位');
+  const startData = await handleEngineJsonResponse<ParseForViewerJobStatus>(
+    startRes,
+    '啟動 DWG 轉檔失敗',
+    startUrl
+  );
+  params.onProgress?.(startData);
+  if (startData.status === 'completed' && startData.result) {
+    return startData.result;
+  }
+  if (startData.status === 'failed') {
+    throw new Error(startData.error || '電腦 ODA 轉檔失敗');
   }
 
-  return {
-    ok: true,
-    payload: json.payload as Record<string, unknown>,
-  };
+  // 2. Poll job status every 1.5s until completed/failed (no 120s ceiling)
+  const pollUrl = `${baseUrl}/api/parse-for-viewer/jobs/${encodeURIComponent(startData.job_id)}`;
+  while (true) {
+    if (params.signal?.aborted) {
+      throw new Error('已取消 DWG 解析等待');
+    }
+    await new Promise<void>((resolve, reject) => {
+      const t = window.setTimeout(() => {
+        params.signal?.removeEventListener('abort', onAbortWait);
+        resolve();
+      }, 1500);
+      const onAbortWait = () => {
+        window.clearTimeout(t);
+        reject(new Error('已取消 DWG 解析等待'));
+      };
+      params.signal?.addEventListener('abort', onAbortWait, { once: true });
+    });
+
+    const pollController = new AbortController();
+    const pollTimer = window.setTimeout(() => pollController.abort(), 15000);
+    let pollRes: Response;
+    try {
+      pollRes = await fetch(pollUrl, {
+        method: 'GET',
+        mode: 'cors',
+        cache: 'no-store',
+        headers,
+        signal: pollController.signal,
+      });
+    } catch {
+      if (params.signal?.aborted) {
+        throw new Error('已取消 DWG 解析等待');
+      }
+      continue;
+    } finally {
+      window.clearTimeout(pollTimer);
+    }
+
+    const job = await handleEngineJsonResponse<ParseForViewerJobStatus>(
+      pollRes,
+      '查詢 DWG 轉檔進度失敗',
+      pollUrl
+    );
+    params.onProgress?.(job);
+    if (job.status === 'completed' && job.result) {
+      return job.result;
+    }
+    if (job.status === 'failed') {
+      throw new Error(job.error || '電腦 ODA 轉檔失敗，請確認檔案未損毀');
+    }
+  }
 }
 
 export interface EngineQuotePdfResponse {

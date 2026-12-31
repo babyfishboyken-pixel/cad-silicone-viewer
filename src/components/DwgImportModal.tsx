@@ -114,6 +114,13 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
 
   const scheduleInputRef = useRef<HTMLInputElement | null>(null);
   const queueInputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -222,12 +229,15 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
     }
 
     setParsing(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
     const snapshot = [...queue];
     const updatedMap = new Map<string, QueueItem & { payload?: Record<string, unknown> }>();
     for (const q of snapshot) updatedMap.set(q.key, q);
 
     // STRICTLY SEQUENTIAL parsing to avoid overloading the ODA engine memory/CPU
     for (let i = 0; i < snapshot.length; i += 1) {
+      if (controller.signal.aborted) break;
       const item = snapshot[i];
       if (retryKey && item.key !== retryKey) continue;
       if (!retryKey && item.status === 'done' && item.payload) continue;
@@ -243,6 +253,13 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
           planFiles: [item.file],
           projectName: role === 'main' ? fallbackName : stripExt(item.file.name),
           unitDivisor,
+          signal: controller.signal,
+          onProgress: (st) => {
+            const elapsedStr = st.elapsed_s > 0 ? ` · 已耗時 ${st.elapsed_s.toFixed(0)}s` : '';
+            setProgressText(
+              `正在解析第 ${i + 1} / ${snapshot.length} 份：${item.file.name}（${st.current_stage}${elapsedStr}）`
+            );
+          },
         });
         const doneItem = { ...item, status: 'done' as const, error: undefined, payload: res.payload };
         updatedMap.set(item.key, doneItem);
@@ -253,9 +270,11 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
         const failItem = { ...item, status: 'failed' as const, error: msg };
         updatedMap.set(item.key, failItem);
         setQueue((prev) => prev.map((q) => (q.key === item.key ? failItem : q)));
+        if (controller.signal.aborted) break;
       }
     }
 
+    abortRef.current = null;
     setProgressText('');
     setParsing(false);
 
@@ -748,14 +767,23 @@ export const DwgImportModal: React.FC<DwgImportModalProps> = ({
           )}
 
           {parsing && (
-            <div className="rounded-xl bg-sky-500/15 border border-sky-500/40 p-3 flex items-center gap-3">
-              <Loader2 className="w-5 h-5 text-sky-400 animate-spin shrink-0" />
-              <div className="text-xs text-sky-100 leading-relaxed min-w-0">
-                <div className="font-bold break-words">{progressText || '正在解析...'}</div>
-                <div className="text-[11px] text-sky-200/80 mt-0.5">
-                  逐份依序送交電腦 ODA 引擎，每份約 5～25 秒
+            <div className="rounded-xl bg-sky-500/15 border border-sky-500/40 p-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <Loader2 className="w-5 h-5 text-sky-400 animate-spin shrink-0" />
+                <div className="text-xs text-sky-100 leading-relaxed min-w-0">
+                  <div className="font-bold break-words">{progressText || '正在解析...'}</div>
+                  <div className="text-[11px] text-sky-200/80 mt-0.5">
+                    背景非同步轉檔中（無 120 秒超時限制），請稍候
+                  </div>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => abortRef.current?.abort()}
+                className="shrink-0 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold"
+              >
+                取消等待
+              </button>
             </div>
           )}
 
