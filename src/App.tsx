@@ -3713,18 +3713,78 @@ export function App() {
     setPreReviewApplying(true);
     try {
       const beforeWs = workspaceRef.current;
-      const payload = buildGasSavePayload(beforeWs, computed);
+      const beforeGeomByFloorId = new Map<
+        string,
+        Pick<FloorPlanData, 'walls' | 'cadLayers' | 'hiddenLayers' | 'pdf_underlay' | 'bounds'>
+      >();
+      for (const fl of getAllWorkspaceFloors(beforeWs)) {
+        beforeGeomByFloorId.set(fl.id, {
+          walls: fl.walls,
+          cadLayers: fl.cadLayers,
+          hiddenLayers: fl.hiddenLayers,
+          pdf_underlay: fl.pdf_underlay,
+          bounds: fl.bounds,
+        });
+      }
+      const rawPayload = buildGasSavePayload(beforeWs, computed);
+      const rawWsState =
+        rawPayload.workspace_state &&
+        typeof rawPayload.workspace_state === 'object' &&
+        !Array.isArray(rawPayload.workspace_state)
+          ? (rawPayload.workspace_state as Record<string, unknown>)
+          : undefined;
+      const lightWsState = rawWsState
+        ? (() => {
+            const copy = { ...rawWsState };
+            delete copy.ai_pre_review_report;
+            if (Array.isArray(copy.floors)) {
+              copy.floors = copy.floors.map((fl) => {
+                if (!fl || typeof fl !== 'object' || Array.isArray(fl)) return fl;
+                const flCopy = { ...(fl as Record<string, unknown>) };
+                delete flCopy.cadLayers;
+                delete flCopy.cad_layers;
+                flCopy.walls = [];
+                return flCopy;
+              });
+            }
+            return copy;
+          })()
+        : undefined;
+      const lightPayload: Record<string, unknown> = {
+        ...rawPayload,
+        matrix_rows: [],
+        ...(lightWsState ? { workspace_state: lightWsState } : {}),
+      };
+      delete lightPayload.ai_pre_review_report;
+
       const res = await applyPreReviewViaEngine(
         baseUrl,
         gasConfig.secret || '',
         beforeWs.project_id || beforeWs.project_name,
-        payload
+        lightPayload
       );
       const rawAdapted = adaptCloudPayloadToWorkspace(
         res.workspace_data,
         beforeWs.project_name
       );
-      const adapted = resyncPreReviewAllocations(rawAdapted, beforeWs);
+      const restoreGeom = (fl: FloorPlanData): FloorPlanData => {
+        const geom = beforeGeomByFloorId.get(fl.id);
+        if (!geom) return fl;
+        return {
+          ...fl,
+          walls: geom.walls,
+          cadLayers: geom.cadLayers,
+          hiddenLayers: geom.hiddenLayers,
+          pdf_underlay: geom.pdf_underlay,
+          bounds: geom.bounds,
+        };
+      };
+      const restored = withSyncedFloors(
+        rawAdapted,
+        getStandardFloors(rawAdapted).map(restoreGeom),
+        rawAdapted.non_standard_floors.map(restoreGeom)
+      );
+      const adapted = resyncPreReviewAllocations(restored, beforeWs);
       mutateWorkspace(() => adapted);
       const appliedCnt = adapted.ai_pre_review_report?.applied_changes.filter((c) => !c.reverted).length ?? 0;
       const pendCnt = adapted.ai_pre_review_report?.pending_items.filter((p) => p.status === 'pending').length ?? 0;

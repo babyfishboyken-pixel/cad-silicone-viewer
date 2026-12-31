@@ -1082,7 +1082,7 @@ export async function generatePreReviewBundleViaEngine(
 
   const targetUrl = `${baseUrl}/api/pre-review/generate`;
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 90000);
+  const timer = window.setTimeout(() => controller.abort(), 120000);
   let res: Response;
   try {
     res = await fetch(targetUrl, {
@@ -1098,7 +1098,7 @@ export async function generatePreReviewBundleViaEngine(
       signal: controller.signal,
     });
   } catch (err) {
-    throw formatEngineNetworkError('產生 AI 預審包', targetUrl, err, 90);
+    throw formatEngineNetworkError('產生 AI 預審包', targetUrl, err, 120);
   } finally {
     window.clearTimeout(timer);
   }
@@ -1152,7 +1152,7 @@ export async function applyPreReviewViaEngine(
 
   const targetUrl = `${baseUrl}/api/pre-review/${encodeURIComponent(projectId)}/apply`;
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 45000);
+  const timer = window.setTimeout(() => controller.abort(), 120000);
   let res: Response;
   try {
     res = await fetch(targetUrl, {
@@ -1164,7 +1164,7 @@ export async function applyPreReviewViaEngine(
       signal: controller.signal,
     });
   } catch (err) {
-    throw formatEngineNetworkError('套用 AI 預審結果', targetUrl, err, 45);
+    throw formatEngineNetworkError('套用 AI 預審結果', targetUrl, err, 120);
   } finally {
     window.clearTimeout(timer);
   }
