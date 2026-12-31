@@ -1018,3 +1018,121 @@ export async function getDimensionAuditJobStatusViaEngine(
 
   return handleEngineJsonResponse<DimensionAuditJobStatus>(res, '查詢門窗尺寸核對進度失敗', targetUrl);
 }
+
+export interface PreReviewBundleMeta {
+  project_id: string;
+  project_name: string;
+  project_key: string;
+  generated_at: string;
+  bundle_dir: string;
+  summary_path: string;
+  contact_sheets: string[];
+  floor_images: Array<{ floor_id: string; floor_name: string; path: string }>;
+  floor_count: number;
+  has_adjustments: boolean;
+}
+
+export async function generatePreReviewBundleViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  projectId: string,
+  workspaceData: unknown,
+  floorIds?: string[]
+): Promise<{ ok: boolean; bundle: PreReviewBundleMeta }> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址，請先於右上角「⚙️ 設定」確認連線。');
+  }
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  const targetUrl = `${baseUrl}/api/pre-review/generate`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 60000);
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      body: JSON.stringify({
+        project_id: projectId,
+        workspace_data: workspaceData,
+        ...(floorIds && floorIds.length > 0 ? { floor_ids: floorIds } : {}),
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError('產生 AI 預審包', targetUrl, err, 60);
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return handleEngineJsonResponse(res, '產生 AI 預審包失敗', targetUrl);
+}
+
+export async function getPreReviewStatusViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  projectId: string
+): Promise<{ ok: boolean; bundle: PreReviewBundleMeta; adjustments: unknown | null }> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址，請先於右上角「⚙️ 設定」確認連線。');
+  }
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  const targetUrl = `${baseUrl}/api/pre-review/${encodeURIComponent(projectId)}`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 20000);
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError('查詢 AI 預審狀態', targetUrl, err, 20);
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return handleEngineJsonResponse(res, '查詢 AI 預審狀態失敗', targetUrl);
+}
+
+export async function applyPreReviewViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  projectId: string,
+  workspaceData: unknown
+): Promise<{ ok: boolean; workspace_data: unknown; report: unknown }> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址，請先於右上角「⚙️ 設定」確認連線。');
+  }
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  const targetUrl = `${baseUrl}/api/pre-review/${encodeURIComponent(projectId)}/apply`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 45000);
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      body: JSON.stringify({ workspace_data: workspaceData }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError('套用 AI 預審結果', targetUrl, err, 45);
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return handleEngineJsonResponse(res, '套用 AI 預審結果失敗', targetUrl);
+}

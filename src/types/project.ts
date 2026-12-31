@@ -310,6 +310,44 @@ export const DEFAULT_WORKFLOW_PROGRESS: WorkflowProgress = {
   step6_billing: false,
 };
 
+export interface AiPreReviewAppliedChange {
+  id: string;
+  scope: 'floor' | 'marker' | 'schedule' | 'general' | string;
+  floor_id?: string;
+  target_id?: string;
+  target_label: string;
+  field: string;
+  previous_value: unknown;
+  new_value: unknown;
+  reason: string;
+  confidence: string;
+  reverted?: boolean;
+}
+
+export interface AiPreReviewPendingItem {
+  id: string;
+  scope: 'floor' | 'marker' | 'schedule' | 'general' | string;
+  floor_id?: string;
+  target_id?: string;
+  target_label: string;
+  field: string;
+  current_value: unknown;
+  suggested_value: unknown;
+  reason: string;
+  confidence: string;
+  conflict_with_human?: boolean;
+  status: 'pending' | 'applied' | 'dismissed';
+}
+
+export interface AiPreReviewReport {
+  status: 'ready' | 'reviewed';
+  generated_at: string;
+  applied_at?: string;
+  summary_note: string;
+  applied_changes: AiPreReviewAppliedChange[];
+  pending_items: AiPreReviewPendingItem[];
+}
+
 export interface WorkspaceState {
   project_id: string;
   project_name: string;
@@ -320,6 +358,7 @@ export interface WorkspaceState {
   active_quote_template_id?: string | null;
   deletedUnits?: string[];
   ai_audit_decisions?: Record<string, AiAuditDecision>;
+  ai_pre_review_report?: AiPreReviewReport;
   hidden_schedule_codes?: string[];
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;

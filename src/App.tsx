@@ -9,11 +9,13 @@ import {
   Save,
   Settings,
   ShieldCheck,
+  Sparkles,
   Star,
   Undo2,
   X,
 } from 'lucide-react';
 import { AiAuditCenterDrawer } from './components/AiAuditCenterDrawer';
+import { AiPreReviewPage } from './components/AiPreReviewPage';
 import { BillingTab, type AllocationRuleUpdateParams } from './components/BillingTab';
 import type { HotspotAllocationToggleParams } from './components/BillingHotspotDrawer';
 import { DwgImportModal, type DwgBatchImportResult } from './components/DwgImportModal';
@@ -59,11 +61,14 @@ import {
   saveProjectToCloud,
 } from './services/gasApi';
 import {
+  applyPreReviewViaEngine,
   detectMobileOrTablet,
+  generatePreReviewBundleViaEngine,
   LOCAL_ENGINE_BASE_URL,
   normalizeBaseUrl,
   probeEngineOnce,
   type EngineConnectionInfo,
+  type PreReviewBundleMeta,
 } from './services/localEngineApi';
 import type { DimensionCheckResponse } from './types/audit';
 import type {
@@ -214,6 +219,10 @@ export function App() {
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => createDemoWorkspace());
   const [lastSyncedUpdatedAt, setLastSyncedUpdatedAt] = useState<string>('');
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [showPreReviewPage, setShowPreReviewPage] = useState(false);
+  const [preReviewBundleMeta, setPreReviewBundleMeta] = useState<PreReviewBundleMeta | null>(null);
+  const [preReviewGenerating, setPreReviewGenerating] = useState(false);
+  const [preReviewApplying, setPreReviewApplying] = useState(false);
 
   const appViewRef = useRef<AppView>(appView);
   appViewRef.current = appView;
@@ -1221,6 +1230,7 @@ export function App() {
         setActiveLoadedProjectKey(nextWs.project_name);
         setActiveStandardFloorId(null);
         setInspectFloorId(null);
+        setShowPreReviewPage(true);
         setAppView('workspace');
         markWorkspaceDirty();
         setActiveTab('floor_setup');
@@ -1497,6 +1507,7 @@ export function App() {
         const stdFls = getStandardFloors(workspaceRef.current).filter((f) => f.enabled);
         const targetStdId = stdFls[0]?.id ?? null;
         setActiveStandardFloorId(targetStdId);
+        setShowPreReviewPage(workspaceRef.current.ai_pre_review_report?.status === 'ready');
         setAppView('workspace');
         pushNavState({
           kind: 'workspace',
@@ -3470,6 +3481,178 @@ export function App() {
     );
   };
 
+  const handleGeneratePreReviewBundle = async (floorIds?: string[]) => {
+    const baseUrl = normalizeBaseUrl(gasConfig.engineUrl || LOCAL_ENGINE_BASE_URL);
+    if (!baseUrl) {
+      showToast('error', '尚未設定電腦轉檔引擎網址，請先於「⚙️ 設定」確認連線。');
+      return;
+    }
+    setPreReviewGenerating(true);
+    try {
+      const payload = buildGasSavePayload(workspaceRef.current, computed);
+      const res = await generatePreReviewBundleViaEngine(
+        baseUrl,
+        gasConfig.secret || '',
+        workspaceRef.current.project_id || workspaceRef.current.project_name,
+        payload,
+        floorIds
+      );
+      setPreReviewBundleMeta(res.bundle);
+      showToast(
+        'success',
+        `✓ 已產出 AI 預審包（${res.bundle.floor_images.length} 張代表圖），請在 Antigravity 輸入「幫我 AI 預審這個案場」`
+      );
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : '產生 AI 預審包失敗');
+    } finally {
+      setPreReviewGenerating(false);
+    }
+  };
+
+  const handleApplyPreReview = async () => {
+    const baseUrl = normalizeBaseUrl(gasConfig.engineUrl || LOCAL_ENGINE_BASE_URL);
+    if (!baseUrl) {
+      showToast('error', '尚未設定電腦轉檔引擎網址。');
+      return;
+    }
+    setPreReviewApplying(true);
+    try {
+      const payload = buildGasSavePayload(workspaceRef.current, computed);
+      const res = await applyPreReviewViaEngine(
+        baseUrl,
+        gasConfig.secret || '',
+        workspaceRef.current.project_id || workspaceRef.current.project_name,
+        payload
+      );
+      const adapted = adaptCloudPayloadToWorkspace(
+        res.workspace_data,
+        workspaceRef.current.project_name
+      );
+      mutateWorkspace(() => adapted);
+      const appliedCnt = adapted.ai_pre_review_report?.applied_changes.filter((c) => !c.reverted).length ?? 0;
+      const pendCnt = adapted.ai_pre_review_report?.pending_items.filter((p) => p.status === 'pending').length ?? 0;
+      showToast(
+        'success',
+        `✓ 已套用 AI 預審結果：自動調整 ${appliedCnt} 項，待確認 ${pendCnt} 項`
+      );
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : '載入 AI 預審結果失敗');
+    } finally {
+      setPreReviewApplying(false);
+    }
+  };
+
+  const applyFieldChangeToWorkspace = (
+    prev: WorkspaceState,
+    scope: string,
+    floorId: string | undefined,
+    targetId: string | undefined,
+    field: string,
+    value: unknown
+  ): WorkspaceState => {
+    const patchFloor = (fl: FloorPlanData): FloorPlanData => {
+      if (fl.id !== floorId) return fl;
+      if (scope === 'floor') {
+        return { ...fl, [field]: value };
+      }
+      if (scope === 'marker' && targetId) {
+        return {
+          ...fl,
+          markers: fl.markers.map((m) => (m.id === targetId ? { ...m, [field]: value } : m)),
+        };
+      }
+      return fl;
+    };
+    const nextStd = getStandardFloors(prev).map(patchFloor);
+    const nextNonStd = prev.non_standard_floors.map(patchFloor);
+    return withSyncedFloors(prev, nextStd, nextNonStd);
+  };
+
+  const handleRevertAppliedChange = (changeId: string) => {
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      const target = report.applied_changes.find((c) => c.id === changeId && !c.reverted);
+      if (!target) return prev;
+      const patched = applyFieldChangeToWorkspace(
+        prev,
+        target.scope,
+        target.floor_id,
+        target.target_id,
+        target.field,
+        target.previous_value
+      );
+      return {
+        ...patched,
+        ai_pre_review_report: {
+          ...report,
+          applied_changes: report.applied_changes.map((c) =>
+            c.id === changeId ? { ...c, reverted: true } : c
+          ),
+        },
+      };
+    });
+    showToast('info', '已還原該筆 AI 自動調整');
+  };
+
+  const handleRevertAllAppliedChanges = () => {
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      let acc = prev;
+      for (const chg of report.applied_changes) {
+        if (!chg.reverted) {
+          acc = applyFieldChangeToWorkspace(
+            acc,
+            chg.scope,
+            chg.floor_id,
+            chg.target_id,
+            chg.field,
+            chg.previous_value
+          );
+        }
+      }
+      return {
+        ...acc,
+        ai_pre_review_report: {
+          ...report,
+          applied_changes: report.applied_changes.map((c) => ({ ...c, reverted: true })),
+        },
+      };
+    });
+    showToast('info', '已還原所有 AI 自動調整項目');
+  };
+
+  const handleResolvePendingItem = (itemId: string, action: 'apply' | 'dismiss') => {
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      const item = report.pending_items.find((p) => p.id === itemId && p.status === 'pending');
+      if (!item) return prev;
+      let acc = prev;
+      if (action === 'apply') {
+        acc = applyFieldChangeToWorkspace(
+          acc,
+          item.scope,
+          item.floor_id,
+          item.target_id,
+          item.field,
+          item.suggested_value
+        );
+      }
+      return {
+        ...acc,
+        ai_pre_review_report: {
+          ...report,
+          pending_items: report.pending_items.map((p) =>
+            p.id === itemId ? { ...p, status: action === 'apply' ? 'applied' : 'dismissed' } : p
+          ),
+        },
+      };
+    });
+    showToast('info', action === 'apply' ? '✓ 已套用 AI 建議' : '已保留原狀');
+  };
+
   const handleReorderAllFloors = (orderedIds: string[]) => {
     if (orderedIds.length === 0) return;
     mutateWorkspace((prev) => {
@@ -4241,6 +4424,20 @@ export function App() {
             </button>
             <button
               type="button"
+              onClick={() => setShowPreReviewPage((v) => !v)}
+              aria-label="AI 預審確認頁"
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap ${
+                showPreReviewPage
+                  ? 'border-cyan-400 bg-cyan-500 text-slate-950 shadow'
+                  : 'border-indigo-500/45 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200'
+              }`}
+              title="開啟 AI 全域預審確認頁（重跑預審包／檢視異動與待確認項目）"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span className="hidden sm:inline">AI 預審</span>
+            </button>
+            <button
+              type="button"
               onClick={() => openModalWithHistory('audit_center')}
               aria-label="AI 核對中心"
               className="px-2.5 sm:px-3 py-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap"
@@ -4473,6 +4670,46 @@ export function App() {
       {/* MAIN CONTENT VIEWPORT                                             */}
       {/* ================================================================= */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-4 pt-3.5 pb-6 sm:pb-8">
+        {showPreReviewPage ? (
+          <AiPreReviewPage
+            projectName={workspace.project_name}
+            floors={allWorkspaceFloors}
+            report={workspace.ai_pre_review_report}
+            bundleMeta={preReviewBundleMeta}
+            busyGenerating={preReviewGenerating}
+            busyApplying={preReviewApplying}
+            isEngineOnline={isEngineOnline}
+            onGenerateBundle={handleGeneratePreReviewBundle}
+            onApplyPreReview={handleApplyPreReview}
+            onRevertAppliedChange={handleRevertAppliedChange}
+            onRevertAllAppliedChanges={handleRevertAllAppliedChanges}
+            onResolvePendingItem={handleResolvePendingItem}
+            onJumpToFloor={(floorId) => {
+              setShowPreReviewPage(false);
+              const isStd = standardFloors.some((f) => f.id === floorId);
+              if (isStd) {
+                setActiveStandardFloorId(floorId);
+                setActiveTab('map');
+              } else {
+                handleOpenInspectFloor(floorId);
+              }
+            }}
+            onEnterWorkspace={() => {
+              if (workspace.ai_pre_review_report?.status === 'ready') {
+                mutateWorkspace((prev) =>
+                  prev.ai_pre_review_report
+                    ? {
+                        ...prev,
+                        ai_pre_review_report: { ...prev.ai_pre_review_report, status: 'reviewed' },
+                      }
+                    : prev
+                );
+              }
+              setShowPreReviewPage(false);
+            }}
+          />
+        ) : (
+        <>
         {activeTab === 'floor_setup' && (
           <FloorSetupTab
             floors={allWorkspaceFloors}
@@ -4690,6 +4927,8 @@ export function App() {
             onUpdateFloor={(floorId, updater) => handleUpdateFloorById(floorId, updater)}
             onToggleHotspotAllocation={handleToggleHotspotAllocation}
           />
+        )}
+        </>
         )}
       </main>
 

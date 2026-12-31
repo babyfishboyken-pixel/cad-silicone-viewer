@@ -1539,6 +1539,22 @@ export function adaptCloudPayloadToWorkspace(
     ? ws.floor_order.map((x) => String(x || '').trim()).filter(Boolean)
     : undefined;
 
+  const rawPreReview = asObj(ws.ai_pre_review_report ?? payload.ai_pre_review_report);
+  const ai_pre_review_report = rawPreReview
+    ? ({
+        status: rawPreReview.status === 'reviewed' ? 'reviewed' : 'ready',
+        generated_at: String(rawPreReview.generated_at ?? ''),
+        ...(rawPreReview.applied_at ? { applied_at: String(rawPreReview.applied_at) } : {}),
+        summary_note: String(rawPreReview.summary_note ?? ''),
+        applied_changes: Array.isArray(rawPreReview.applied_changes)
+          ? rawPreReview.applied_changes
+          : [],
+        pending_items: Array.isArray(rawPreReview.pending_items)
+          ? rawPreReview.pending_items
+          : [],
+      } as WorkspaceState['ai_pre_review_report'])
+    : undefined;
+
   const synced = syncCustomCategoriesAndBilling({
     project_id: String(ws.project_id ?? payload.project_id ?? projectName),
     project_name: projectName,
@@ -1552,6 +1568,7 @@ export function adaptCloudPayloadToWorkspace(
         : null,
     deletedUnits,
     ...(ai_audit_decisions ? { ai_audit_decisions } : {}),
+    ...(ai_pre_review_report ? { ai_pre_review_report } : {}),
     ...(rawHiddenCodes && rawHiddenCodes.length > 0
       ? { hidden_schedule_codes: rawHiddenCodes }
       : {}),
@@ -1958,6 +1975,7 @@ export function buildGasSavePayload(
     ...(state.ai_audit_decisions && Object.keys(state.ai_audit_decisions).length > 0
       ? { ai_audit_decisions: state.ai_audit_decisions }
       : {}),
+    ...(state.ai_pre_review_report ? { ai_pre_review_report: state.ai_pre_review_report } : {}),
     ...(state.hidden_schedule_codes && state.hidden_schedule_codes.length > 0
       ? { hidden_schedule_codes: state.hidden_schedule_codes }
       : {}),
