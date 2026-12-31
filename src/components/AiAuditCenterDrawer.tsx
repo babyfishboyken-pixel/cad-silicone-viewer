@@ -64,6 +64,7 @@ interface AiAuditCenterDrawerProps {
   scheduleDict: Record<string, ScheduleEntry>;
   onClose: () => void;
   onOpenProjectAssets: () => void;
+  onOpenPreReview?: () => void;
   onJumpCategoryAudit: () => void;
   onApplyDimension: (code: string, widthM: number, heightM: number) => void;
   aiAuditDecisions?: Record<string, AiAuditDecision>;
@@ -85,6 +86,7 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
   scheduleDict,
   onClose,
   onOpenProjectAssets,
+  onOpenPreReview,
   onJumpCategoryAudit,
   onApplyDimension,
   aiAuditDecisions,
@@ -487,6 +489,21 @@ export const AiAuditCenterDrawer: React.FC<AiAuditCenterDrawerProps> = ({
                 <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />
               )}
             </div>
+
+            {onOpenPreReview && (
+              <div className="rounded-xl bg-indigo-950/45 border border-indigo-500/40 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="text-[11px] text-indigo-100 leading-relaxed">
+                  電腦端大案建議：改由 <span className="font-extrabold text-cyan-300">Antigravity 本機精審</span>（$0 API 費用・共用步驟 4 紅黃綠燈狀態）
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenPreReview}
+                  className="shrink-0 px-2.5 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-[11px] font-extrabold transition cursor-pointer whitespace-nowrap"
+                >
+                  前往 AI 預審確認頁
+                </button>
+              </div>
+            )}
 
             {!isEngineOnline ? (
               <div className="rounded-xl bg-amber-950/40 border border-amber-500/40 px-3 py-2 text-[11px] text-amber-200">

@@ -312,7 +312,18 @@ export const DEFAULT_WORKFLOW_PROGRESS: WorkflowProgress = {
 
 export interface AiPreReviewAppliedChange {
   id: string;
-  scope: 'floor' | 'marker' | 'schedule' | 'general' | string;
+  scope:
+    | 'floor'
+    | 'project'
+    | 'marker'
+    | 'marker_addition'
+    | 'schedule'
+    | 'unit_zones'
+    | 'bathrooms'
+    | 'equipment'
+    | 'billing'
+    | 'general'
+    | string;
   floor_id?: string;
   target_id?: string;
   target_label: string;
@@ -322,11 +333,27 @@ export interface AiPreReviewAppliedChange {
   reason: string;
   confidence: string;
   reverted?: boolean;
+  group_key?: string;
+  group_label?: string;
+  needs_allocation_resync?: boolean;
+  previous_quote_allocations?: QuoteAllocation[];
+  extra_meta?: Record<string, unknown>;
 }
 
 export interface AiPreReviewPendingItem {
   id: string;
-  scope: 'floor' | 'marker' | 'schedule' | 'general' | string;
+  scope:
+    | 'floor'
+    | 'project'
+    | 'marker'
+    | 'marker_addition'
+    | 'schedule'
+    | 'unit_zones'
+    | 'bathrooms'
+    | 'equipment'
+    | 'billing'
+    | 'general'
+    | string;
   floor_id?: string;
   target_id?: string;
   target_label: string;
@@ -337,6 +364,11 @@ export interface AiPreReviewPendingItem {
   confidence: string;
   conflict_with_human?: boolean;
   status: 'pending' | 'applied' | 'dismissed';
+  group_key?: string;
+  group_label?: string;
+  needs_allocation_resync?: boolean;
+  previous_quote_allocations?: QuoteAllocation[];
+  extra_meta?: Record<string, unknown>;
 }
 
 export interface AiPreReviewReport {

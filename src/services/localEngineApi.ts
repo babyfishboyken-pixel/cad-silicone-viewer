@@ -1027,9 +1027,43 @@ export interface PreReviewBundleMeta {
   bundle_dir: string;
   summary_path: string;
   contact_sheets: string[];
-  floor_images: Array<{ floor_id: string; floor_name: string; path: string }>;
+  floor_images: Array<{
+    floor_id: string;
+    floor_name: string;
+    path: string;
+    zoom_path?: string | null;
+  }>;
   floor_count: number;
+  pdf_schedule?: {
+    has_pdf: boolean;
+    total_pages: number;
+    page_image_count: number;
+    has_cached_dimensions?: boolean;
+    cached_code_count?: number;
+  };
+  has_cad_text_hints?: boolean;
   has_adjustments: boolean;
+}
+
+export interface ReviewMemoryRule {
+  id: string;
+  scope: 'global' | 'template';
+  template_id?: string | null;
+  action: string;
+  item_scope: string;
+  code?: string | null;
+  field: string;
+  ai_value?: unknown;
+  user_value?: unknown;
+  note?: string;
+  project_name?: string;
+  created_at: string;
+}
+
+export interface ReviewMemoryResponse {
+  ok: boolean;
+  global_rules: ReviewMemoryRule[];
+  template_rules: Record<string, ReviewMemoryRule[]>;
 }
 
 export async function generatePreReviewBundleViaEngine(
@@ -1048,7 +1082,7 @@ export async function generatePreReviewBundleViaEngine(
 
   const targetUrl = `${baseUrl}/api/pre-review/generate`;
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 60000);
+  const timer = window.setTimeout(() => controller.abort(), 90000);
   let res: Response;
   try {
     res = await fetch(targetUrl, {
@@ -1064,7 +1098,7 @@ export async function generatePreReviewBundleViaEngine(
       signal: controller.signal,
     });
   } catch (err) {
-    throw formatEngineNetworkError('產生 AI 預審包', targetUrl, err, 60);
+    throw formatEngineNetworkError('產生 AI 預審包', targetUrl, err, 90);
   } finally {
     window.clearTimeout(timer);
   }
@@ -1135,4 +1169,113 @@ export async function applyPreReviewViaEngine(
     window.clearTimeout(timer);
   }
   return handleEngineJsonResponse(res, '套用 AI 預審結果失敗', targetUrl);
+}
+
+export async function getPreReviewMemoryViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  templateId?: string | null
+): Promise<ReviewMemoryResponse> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址。');
+  }
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  const qs = templateId && templateId.trim() ? `?template_id=${encodeURIComponent(templateId.trim())}` : '';
+  const targetUrl = `${baseUrl}/api/pre-review/memory${qs}`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15000);
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'GET',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError('讀取 AI 習慣記憶庫', targetUrl, err, 15);
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return handleEngineJsonResponse<ReviewMemoryResponse>(res, '讀取 AI 習慣記憶庫失敗', targetUrl);
+}
+
+export async function recordPreReviewFeedbackViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  payload: {
+    scope: 'global' | 'template';
+    template_id?: string | null;
+    action: string;
+    item_scope: string;
+    code?: string | null;
+    field: string;
+    ai_value?: unknown;
+    user_value?: unknown;
+    note?: string;
+    project_name?: string;
+  }
+): Promise<{ ok: boolean; rule: ReviewMemoryRule }> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址。');
+  }
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  const targetUrl = `${baseUrl}/api/pre-review/feedback`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15000);
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'POST',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError('寫入 AI 習慣記憶', targetUrl, err, 15);
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return handleEngineJsonResponse(res, '寫入 AI 習慣記憶失敗', targetUrl);
+}
+
+export async function deletePreReviewMemoryViaEngine(
+  engineBaseUrl: string,
+  apiSecret: string,
+  ruleId: string
+): Promise<{ ok: boolean; deleted_id: string }> {
+  const baseUrl = normalizeBaseUrl(engineBaseUrl);
+  if (!baseUrl) {
+    throw new Error('尚未設定電腦轉檔引擎網址。');
+  }
+  const headers: Record<string, string> = {};
+  if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
+
+  const targetUrl = `${baseUrl}/api/pre-review/memory/${encodeURIComponent(ruleId)}`;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15000);
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      method: 'DELETE',
+      mode: 'cors',
+      cache: 'no-store',
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    throw formatEngineNetworkError('刪除 AI 習慣記憶', targetUrl, err, 15);
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return handleEngineJsonResponse(res, '刪除 AI 習慣記憶失敗', targetUrl);
 }

@@ -62,30 +62,39 @@ import {
 } from './services/gasApi';
 import {
   applyPreReviewViaEngine,
+  deletePreReviewMemoryViaEngine,
   detectMobileOrTablet,
   generatePreReviewBundleViaEngine,
+  getPreReviewMemoryViaEngine,
+  getPreReviewStatusViaEngine,
   LOCAL_ENGINE_BASE_URL,
   normalizeBaseUrl,
   probeEngineOnce,
+  recordPreReviewFeedbackViaEngine,
   type EngineConnectionInfo,
   type PreReviewBundleMeta,
+  type ReviewMemoryRule,
 } from './services/localEngineApi';
 import type { DimensionCheckResponse } from './types/audit';
 import type {
   AiAuditDecision,
+  BathroomMarker,
   BillingItemConfig,
   BlockDefinition,
   BuilderTemplate,
   CadLayer,
   DoorCategory,
+  FloorMarker,
   FloorPlanData,
   GasConfig,
   ProjectListItem,
+  QuoteAllocation,
   QuoteTemplate,
   ScheduleEntry,
   SpaceBaseOverrides,
   WorkflowStepKey,
   WorkspaceState,
+  ZoneShape,
 } from './types/project';
 import { calculateProject } from './utils/calcEngine';
 import {
@@ -169,6 +178,7 @@ import {
   applyDefaultAllocationsToWorkspace,
   buildDefaultAllocationsForCategory,
   getEffectiveMarkerAllocations,
+  isMarkerInWetSpace,
   isScheduleEntryWetZone,
 } from './utils/quoteAllocations';
 import { isPublicUnit } from './utils/geometry';
@@ -223,6 +233,9 @@ export function App() {
   const [preReviewBundleMeta, setPreReviewBundleMeta] = useState<PreReviewBundleMeta | null>(null);
   const [preReviewGenerating, setPreReviewGenerating] = useState(false);
   const [preReviewApplying, setPreReviewApplying] = useState(false);
+  const [preReviewMemoryRules, setPreReviewMemoryRules] = useState<ReviewMemoryRule[]>([]);
+  const [preReviewMemoryBusy, setPreReviewMemoryBusy] = useState(false);
+  const lastPreReviewPollAtRef = useRef<number>(0);
 
   const appViewRef = useRef<AppView>(appView);
   appViewRef.current = appView;
@@ -3509,6 +3522,188 @@ export function App() {
     }
   };
 
+  const refreshPreReviewMemory = async () => {
+    const baseUrl = normalizeBaseUrl(gasConfig.engineUrl || LOCAL_ENGINE_BASE_URL);
+    if (!baseUrl || !isEngineOnline) return;
+    setPreReviewMemoryBusy(true);
+    try {
+      const tplId = workspaceRef.current.active_quote_template_id ?? null;
+      const res = await getPreReviewMemoryViaEngine(baseUrl, gasConfig.secret || '', tplId);
+      const merged: ReviewMemoryRule[] = [...(res.global_rules || [])];
+      if (tplId && res.template_rules?.[tplId]) {
+        merged.push(...res.template_rules[tplId]);
+      } else if (!tplId && res.template_rules) {
+        Object.values(res.template_rules).forEach((arr) => merged.push(...arr));
+      }
+      setPreReviewMemoryRules(merged);
+    } catch {
+      // silent fallback
+    } finally {
+      setPreReviewMemoryBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!showPreReviewPage || !isEngineOnline) return;
+    void refreshPreReviewMemory();
+    const checkBundleStatus = async () => {
+      const now = Date.now();
+      if (now - lastPreReviewPollAtRef.current < 5000) return;
+      lastPreReviewPollAtRef.current = now;
+      const baseUrl = normalizeBaseUrl(gasConfig.engineUrl || LOCAL_ENGINE_BASE_URL);
+      const pid = workspaceRef.current.project_id || workspaceRef.current.project_name;
+      if (!baseUrl || !pid) return;
+      try {
+        const res = await getPreReviewStatusViaEngine(baseUrl, gasConfig.secret || '', pid);
+        setPreReviewBundleMeta((prev) => {
+          if (!prev?.has_adjustments && res.bundle.has_adjustments) {
+            showToast('info', '✨ 已偵測到新的 ai_adjustments.json，可點擊「2. 載入並套用新預審結果」');
+          }
+          return res.bundle;
+        });
+      } catch {
+        // bundle may not exist yet
+      }
+    };
+    const onFocus = () => void checkBundleStatus();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void checkBundleStatus();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showPreReviewPage, isEngineOnline, workspace.active_quote_template_id]);
+
+  const sendPreReviewFeedbackBestEffort = (params: {
+    action: 'revert' | 'dismiss';
+    item_scope: string;
+    code?: string | null;
+    field: string;
+    ai_value?: unknown;
+    user_value?: unknown;
+    note?: string;
+  }) => {
+    const baseUrl = normalizeBaseUrl(gasConfig.engineUrl || LOCAL_ENGINE_BASE_URL);
+    if (!baseUrl || !isEngineOnline) return;
+    const tplId = workspaceRef.current.active_quote_template_id ?? null;
+    void recordPreReviewFeedbackViaEngine(baseUrl, gasConfig.secret || '', {
+      scope: tplId ? 'template' : 'global',
+      template_id: tplId,
+      action: params.action,
+      item_scope: params.item_scope,
+      code: params.code ?? null,
+      field: params.field,
+      ai_value: params.ai_value,
+      user_value: params.user_value,
+      note: params.note || '',
+      project_name: workspaceRef.current.project_name,
+    })
+      .then((res) => {
+        if (res?.rule) {
+          setPreReviewMemoryRules((prev) => [...prev, res.rule]);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleDeletePreReviewMemoryRule = async (ruleId: string) => {
+    const baseUrl = normalizeBaseUrl(gasConfig.engineUrl || LOCAL_ENGINE_BASE_URL);
+    if (!baseUrl || !isEngineOnline) return;
+    try {
+      await deletePreReviewMemoryViaEngine(baseUrl, gasConfig.secret || '', ruleId);
+      setPreReviewMemoryRules((prev) => prev.filter((r) => r.id !== ruleId));
+      showToast('info', '已刪除該條習慣記憶規則');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : '刪除記憶規則失敗');
+    }
+  };
+
+  const resyncPreReviewAllocations = (
+    adapted: WorkspaceState,
+    beforeWs: WorkspaceState
+  ): WorkspaceState => {
+    const report = adapted.ai_pre_review_report;
+    if (!report || !report.applied_changes.length) return adapted;
+    let nextSchedule = { ...adapted.schedule_dict };
+    const prevStdMap = new Map(getStandardFloors(beforeWs).map((f) => [f.id, f]));
+    const prevNonStdMap = new Map(beforeWs.non_standard_floors.map((f) => [f.id, f]));
+    const nextStd = getStandardFloors(adapted).map((f) => ({ ...f, markers: [...f.markers] }));
+    const nextNonStd = adapted.non_standard_floors.map((f) => ({ ...f, markers: [...f.markers] }));
+
+    const nextApplied = report.applied_changes.map((chg) => {
+      if (chg.reverted) return chg;
+      if (chg.scope === 'schedule' && chg.field === 'category' && chg.target_id) {
+        const foundNext = findScheduleEntry(nextSchedule, chg.target_id);
+        if (!foundNext) return chg;
+        const foundPrev = findScheduleEntry(beforeWs.schedule_dict, chg.target_id);
+        const prevAllocs = foundPrev?.entry.quoteAllocations
+          ? [...foundPrev.entry.quoteAllocations]
+          : undefined;
+        const rebuilt = buildDefaultAllocationsForCategory(
+          foundNext.entry.category,
+          adapted.billing_items,
+          {
+            isWetZone: isScheduleEntryWetZone(foundNext.entry),
+            codePrefix: `alloc_${foundNext.key}`,
+          }
+        );
+        nextSchedule = {
+          ...nextSchedule,
+          [foundNext.key]: { ...foundNext.entry, quoteAllocations: rebuilt },
+        };
+        return {
+          ...chg,
+          needs_allocation_resync: true,
+          ...(prevAllocs ? { previous_quote_allocations: prevAllocs } : {}),
+        };
+      }
+      if (chg.scope === 'marker' && chg.field === 'override_category' && chg.floor_id && chg.target_id) {
+        const targetFl =
+          nextStd.find((f) => f.id === chg.floor_id) ??
+          nextNonStd.find((f) => f.id === chg.floor_id);
+        if (!targetFl) return chg;
+        const mIdx = targetFl.markers.findIndex((m) => m.id === chg.target_id);
+        if (mIdx < 0) return chg;
+        const prevFl = prevStdMap.get(chg.floor_id) ?? prevNonStdMap.get(chg.floor_id);
+        const prevMarker = prevFl?.markers.find((m) => m.id === chg.target_id);
+        const prevAllocs = prevMarker?.override_quote_allocations
+          ? [...prevMarker.override_quote_allocations]
+          : undefined;
+        const curMarker = targetFl.markers[mIdx];
+        const entry = findScheduleEntry(nextSchedule, curMarker.code)?.entry;
+        const effCat = curMarker.override_category ?? entry?.category ?? '落地窗、房間窗';
+        const rebuilt = buildDefaultAllocationsForCategory(effCat, adapted.billing_items, {
+          isWetZone: isMarkerInWetSpace(curMarker, targetFl),
+          codePrefix: `m_${curMarker.id}`,
+        });
+        targetFl.markers[mIdx] = { ...curMarker, override_quote_allocations: rebuilt };
+        return {
+          ...chg,
+          needs_allocation_resync: true,
+          ...(prevAllocs ? { previous_quote_allocations: prevAllocs } : {}),
+        };
+      }
+      return chg;
+    });
+
+    return withSyncedFloors(
+      {
+        ...adapted,
+        schedule_dict: nextSchedule,
+        ai_pre_review_report: {
+          ...report,
+          applied_changes: nextApplied,
+        },
+      },
+      nextStd,
+      nextNonStd
+    );
+  };
+
   const handleApplyPreReview = async () => {
     const baseUrl = normalizeBaseUrl(gasConfig.engineUrl || LOCAL_ENGINE_BASE_URL);
     if (!baseUrl) {
@@ -3517,23 +3712,25 @@ export function App() {
     }
     setPreReviewApplying(true);
     try {
-      const payload = buildGasSavePayload(workspaceRef.current, computed);
+      const beforeWs = workspaceRef.current;
+      const payload = buildGasSavePayload(beforeWs, computed);
       const res = await applyPreReviewViaEngine(
         baseUrl,
         gasConfig.secret || '',
-        workspaceRef.current.project_id || workspaceRef.current.project_name,
+        beforeWs.project_id || beforeWs.project_name,
         payload
       );
-      const adapted = adaptCloudPayloadToWorkspace(
+      const rawAdapted = adaptCloudPayloadToWorkspace(
         res.workspace_data,
-        workspaceRef.current.project_name
+        beforeWs.project_name
       );
+      const adapted = resyncPreReviewAllocations(rawAdapted, beforeWs);
       mutateWorkspace(() => adapted);
       const appliedCnt = adapted.ai_pre_review_report?.applied_changes.filter((c) => !c.reverted).length ?? 0;
       const pendCnt = adapted.ai_pre_review_report?.pending_items.filter((p) => p.status === 'pending').length ?? 0;
       showToast(
         'success',
-        `✓ 已套用 AI 預審結果：自動調整 ${appliedCnt} 項，待確認 ${pendCnt} 項`
+        `✓ 已套用 AI 預審結果：自動調整 ${appliedCnt} 項（含分派重算），待確認 ${pendCnt} 項`
       );
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : '載入 AI 預審結果失敗');
@@ -3548,27 +3745,215 @@ export function App() {
     floorId: string | undefined,
     targetId: string | undefined,
     field: string,
-    value: unknown
+    value: unknown,
+    options?: {
+      restoreAllocations?: QuoteAllocation[];
+      isRevert?: boolean;
+      extraMeta?: Record<string, unknown>;
+    }
   ): WorkspaceState => {
+    // Hard guard: never mutate contract unit_price via AI pre-review
+    if ((scope === 'equipment' || scope === 'billing') && field === 'unit_price') {
+      return prev;
+    }
+
+    if (scope === 'project' && field === 'floor_order' && Array.isArray(value)) {
+      return { ...prev, floor_order: value.map((x) => String(x)) };
+    }
+
+    if (scope === 'schedule') {
+      const codeKeyRaw = targetId || '';
+      const norm = normalizeCode(codeKeyRaw);
+      if (!norm) return prev;
+      if (field === 'hidden') {
+        const curHidden = prev.hidden_schedule_codes || [];
+        const wantHide = Boolean(value);
+        const nextHidden = wantHide
+          ? Array.from(new Set([...curHidden, norm]))
+          : curHidden.filter((c) => normalizeCode(c) !== norm);
+        return { ...prev, hidden_schedule_codes: nextHidden };
+      }
+      const found = findScheduleEntry(prev.schedule_dict, codeKeyRaw);
+      if (!found) return prev;
+      const entry = found.entry;
+      let nextEntry: ScheduleEntry = { ...entry };
+      let nextDecisions = prev.ai_audit_decisions;
+      if (field === 'category') {
+        const nextCat = String(value) as DoorCategory;
+        nextEntry.category = nextCat;
+        if (options?.isRevert) {
+          if (options.restoreAllocations) {
+            nextEntry.quoteAllocations = options.restoreAllocations;
+          } else {
+            nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
+              nextCat,
+              prev.billing_items,
+              { isWetZone: isScheduleEntryWetZone(nextEntry), codePrefix: `alloc_${found.key}` }
+            );
+          }
+        } else {
+          nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
+            nextCat,
+            prev.billing_items,
+            { isWetZone: isScheduleEntryWetZone(nextEntry), codePrefix: `alloc_${found.key}` }
+          );
+        }
+      } else if (field === 'dimensions' && value && typeof value === 'object') {
+        const dv = value as Record<string, unknown>;
+        const nw = Number(dv.width ?? dv.width_m ?? entry.width);
+        const nh = Number(dv.height ?? dv.height_m ?? entry.height);
+        nextEntry.width = nw;
+        nextEntry.height = nh;
+        nextDecisions = {
+          ...(prev.ai_audit_decisions || {}),
+          [norm]: {
+            status: options?.isRevert ? 'pending' : 'applied',
+            aiWidthM: Number(options?.extraMeta?.ai_width_m ?? nw),
+            aiHeightM: Number(options?.extraMeta?.ai_height_m ?? nh),
+            appliedWidthM: options?.isRevert ? null : nw,
+            appliedHeightM: options?.isRevert ? null : nh,
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      } else if (field === 'width' || field === 'height') {
+        nextEntry = { ...nextEntry, [field]: Number(value) };
+      } else {
+        nextEntry = { ...nextEntry, [field]: value };
+      }
+      return {
+        ...prev,
+        schedule_dict: { ...prev.schedule_dict, [found.key]: nextEntry },
+        ...(nextDecisions !== prev.ai_audit_decisions ? { ai_audit_decisions: nextDecisions } : {}),
+      };
+    }
+
+    if (scope === 'equipment') {
+      if (options?.extraMeta?.target === 'space_base_overrides' || targetId === 'space_base_overrides') {
+        return {
+          ...prev,
+          space_base_overrides: {
+            ...prev.space_base_overrides,
+            [field]: value,
+          },
+        };
+      }
+      if (!targetId) return prev;
+      return {
+        ...prev,
+        billing_items: prev.billing_items.map((bi) =>
+          bi.id === targetId ? { ...bi, [field]: value } : bi
+        ),
+      };
+    }
+
+    if (scope === 'billing' && targetId) {
+      return {
+        ...prev,
+        billing_items: prev.billing_items.map((bi) =>
+          bi.id === targetId ? { ...bi, [field]: value } : bi
+        ),
+      };
+    }
+
+    if (scope === 'floor' && field === 'is_standard' && floorId) {
+      const stdFls = getStandardFloors(prev);
+      const nonStdFls = prev.non_standard_floors;
+      const target =
+        stdFls.find((f) => f.id === floorId) ?? nonStdFls.find((f) => f.id === floorId);
+      if (!target) return prev;
+      const wantStd = Boolean(value);
+      const updated: FloorPlanData = { ...target, is_standard: wantStd };
+      if (wantStd) {
+        const nextStd = stdFls.some((f) => f.id === floorId)
+          ? stdFls.map((f) => (f.id === floorId ? updated : f))
+          : [...stdFls, updated];
+        const nextNonStd = nonStdFls.filter((f) => f.id !== floorId);
+        return withSyncedFloors(prev, nextStd, nextNonStd);
+      }
+      const nextStd = stdFls.filter((f) => f.id !== floorId);
+      const nextNonStd = nonStdFls.some((f) => f.id === floorId)
+        ? nonStdFls.map((f) => (f.id === floorId ? updated : f))
+        : [updated, ...nonStdFls];
+      return withSyncedFloors(prev, nextStd, nextNonStd);
+    }
+
+    let nextUnitsList = prev.units_list;
     const patchFloor = (fl: FloorPlanData): FloorPlanData => {
       if (fl.id !== floorId) return fl;
       if (scope === 'floor') {
         return { ...fl, [field]: value };
       }
+      if (scope === 'unit_zones' && Array.isArray(value)) {
+        const nextZones = value as ZoneShape[];
+        const mergedUnits = [...nextUnitsList];
+        for (const z of nextZones) {
+          const u = (z.unit || '').trim();
+          if (u && !isPublicUnit(u) && !mergedUnits.includes(u)) {
+            const pubIdx = mergedUnits.findIndex((x) => isPublicUnit(x));
+            if (pubIdx >= 0) mergedUnits.splice(pubIdx, 0, u);
+            else mergedUnits.push(u);
+          }
+        }
+        nextUnitsList = mergedUnits;
+        return { ...fl, zones: nextZones };
+      }
+      if (scope === 'bathrooms' && Array.isArray(value)) {
+        return { ...fl, bathrooms: value as BathroomMarker[] };
+      }
+      if (scope === 'marker_addition') {
+        if (options?.isRevert && targetId) {
+          return { ...fl, markers: fl.markers.filter((m) => m.id !== targetId) };
+        }
+        if (value && typeof value === 'object') {
+          const nm = value as FloorMarker;
+          if (fl.markers.some((m) => m.id === nm.id)) return fl;
+          return { ...fl, markers: [...fl.markers, nm] };
+        }
+        return fl;
+      }
       if (scope === 'marker' && targetId) {
         return {
           ...fl,
-          markers: fl.markers.map((m) => (m.id === targetId ? { ...m, [field]: value } : m)),
+          markers: fl.markers.map((m) => {
+            if (m.id !== targetId) return m;
+            if (field === 'override_category') {
+              const updatedM: FloorMarker = { ...m, override_category: value as DoorCategory | undefined };
+              if (options?.isRevert) {
+                if (options.restoreAllocations) {
+                  updatedM.override_quote_allocations = options.restoreAllocations;
+                } else {
+                  delete updatedM.override_quote_allocations;
+                }
+              } else {
+                const entry = findScheduleEntry(prev.schedule_dict, m.code)?.entry;
+                const effCat = (value as DoorCategory | undefined) ?? entry?.category ?? '落地窗、房間窗';
+                updatedM.override_quote_allocations = buildDefaultAllocationsForCategory(
+                  effCat,
+                  prev.billing_items,
+                  { isWetZone: isMarkerInWetSpace(m, fl), codePrefix: `m_${m.id}` }
+                );
+              }
+              return updatedM;
+            }
+            return { ...m, [field]: value };
+          }),
         };
       }
       return fl;
     };
     const nextStd = getStandardFloors(prev).map(patchFloor);
     const nextNonStd = prev.non_standard_floors.map(patchFloor);
-    return withSyncedFloors(prev, nextStd, nextNonStd);
+    return withSyncedFloors(
+      nextUnitsList !== prev.units_list ? { ...prev, units_list: nextUnitsList } : prev,
+      nextStd,
+      nextNonStd
+    );
   };
 
   const handleRevertAppliedChange = (changeId: string) => {
+    const curTarget = workspaceRef.current.ai_pre_review_report?.applied_changes.find(
+      (c) => c.id === changeId && !c.reverted
+    );
     mutateWorkspace((prev) => {
       const report = prev.ai_pre_review_report;
       if (!report) return prev;
@@ -3580,7 +3965,12 @@ export function App() {
         target.floor_id,
         target.target_id,
         target.field,
-        target.previous_value
+        target.previous_value,
+        {
+          isRevert: true,
+          restoreAllocations: target.previous_quote_allocations,
+          extraMeta: target.extra_meta,
+        }
       );
       return {
         ...patched,
@@ -3592,7 +3982,69 @@ export function App() {
         },
       };
     });
-    showToast('info', '已還原該筆 AI 自動調整');
+    if (curTarget) {
+      sendPreReviewFeedbackBestEffort({
+        action: 'revert',
+        item_scope: curTarget.scope,
+        code: curTarget.scope === 'schedule' ? curTarget.target_id : null,
+        field: curTarget.field,
+        ai_value: curTarget.new_value,
+        user_value: curTarget.previous_value,
+        note: curTarget.target_label,
+      });
+    }
+    showToast('info', '已還原該筆 AI 自動調整（並記錄習慣偏好）');
+  };
+
+  const handleRevertAppliedGroup = (changeIds: string[]) => {
+    const idSet = new Set(changeIds);
+    if (idSet.size === 0) return;
+    const firstTarget = workspaceRef.current.ai_pre_review_report?.applied_changes.find(
+      (c) => idSet.has(c.id) && !c.reverted
+    );
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      let acc = prev;
+      for (const chg of report.applied_changes) {
+        if (idSet.has(chg.id) && !chg.reverted) {
+          acc = applyFieldChangeToWorkspace(
+            acc,
+            chg.scope,
+            chg.floor_id,
+            chg.target_id,
+            chg.field,
+            chg.previous_value,
+            {
+              isRevert: true,
+              restoreAllocations: chg.previous_quote_allocations,
+              extraMeta: chg.extra_meta,
+            }
+          );
+        }
+      }
+      return {
+        ...acc,
+        ai_pre_review_report: {
+          ...report,
+          applied_changes: report.applied_changes.map((c) =>
+            idSet.has(c.id) ? { ...c, reverted: true } : c
+          ),
+        },
+      };
+    });
+    if (firstTarget) {
+      sendPreReviewFeedbackBestEffort({
+        action: 'revert',
+        item_scope: firstTarget.scope,
+        code: firstTarget.scope === 'schedule' ? firstTarget.target_id : null,
+        field: firstTarget.field,
+        ai_value: firstTarget.new_value,
+        user_value: firstTarget.previous_value,
+        note: `${firstTarget.group_label || firstTarget.target_label}（整組 ${idSet.size} 筆）`,
+      });
+    }
+    showToast('info', `已整組還原 ${idSet.size} 筆 AI 自動調整`);
   };
 
   const handleRevertAllAppliedChanges = () => {
@@ -3608,7 +4060,12 @@ export function App() {
             chg.floor_id,
             chg.target_id,
             chg.field,
-            chg.previous_value
+            chg.previous_value,
+            {
+              isRevert: true,
+              restoreAllocations: chg.previous_quote_allocations,
+              extraMeta: chg.extra_meta,
+            }
           );
         }
       }
@@ -3624,6 +4081,9 @@ export function App() {
   };
 
   const handleResolvePendingItem = (itemId: string, action: 'apply' | 'dismiss') => {
+    const curItem = workspaceRef.current.ai_pre_review_report?.pending_items.find(
+      (p) => p.id === itemId && p.status === 'pending'
+    );
     mutateWorkspace((prev) => {
       const report = prev.ai_pre_review_report;
       if (!report) return prev;
@@ -3637,7 +4097,8 @@ export function App() {
           item.floor_id,
           item.target_id,
           item.field,
-          item.suggested_value
+          item.suggested_value,
+          { extraMeta: item.extra_meta }
         );
       }
       return {
@@ -3650,7 +4111,74 @@ export function App() {
         },
       };
     });
-    showToast('info', action === 'apply' ? '✓ 已套用 AI 建議' : '已保留原狀');
+    if (action === 'dismiss' && curItem) {
+      sendPreReviewFeedbackBestEffort({
+        action: 'dismiss',
+        item_scope: curItem.scope,
+        code: curItem.scope === 'schedule' ? curItem.target_id : null,
+        field: curItem.field,
+        ai_value: curItem.suggested_value,
+        user_value: curItem.current_value,
+        note: curItem.target_label,
+      });
+    }
+    showToast('info', action === 'apply' ? '✓ 已套用 AI 建議' : '已保留原狀（並記錄習慣偏好）');
+  };
+
+  const handleResolvePendingGroup = (itemIds: string[], action: 'apply' | 'dismiss') => {
+    const idSet = new Set(itemIds);
+    if (idSet.size === 0) return;
+    const firstItem = workspaceRef.current.ai_pre_review_report?.pending_items.find(
+      (p) => idSet.has(p.id) && p.status === 'pending'
+    );
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      let acc = prev;
+      if (action === 'apply') {
+        for (const item of report.pending_items) {
+          if (idSet.has(item.id) && item.status === 'pending') {
+            acc = applyFieldChangeToWorkspace(
+              acc,
+              item.scope,
+              item.floor_id,
+              item.target_id,
+              item.field,
+              item.suggested_value,
+              { extraMeta: item.extra_meta }
+            );
+          }
+        }
+      }
+      return {
+        ...acc,
+        ai_pre_review_report: {
+          ...report,
+          pending_items: report.pending_items.map((p) =>
+            idSet.has(p.id) && p.status === 'pending'
+              ? { ...p, status: action === 'apply' ? 'applied' : 'dismissed' }
+              : p
+          ),
+        },
+      };
+    });
+    if (action === 'dismiss' && firstItem) {
+      sendPreReviewFeedbackBestEffort({
+        action: 'dismiss',
+        item_scope: firstItem.scope,
+        code: firstItem.scope === 'schedule' ? firstItem.target_id : null,
+        field: firstItem.field,
+        ai_value: firstItem.suggested_value,
+        user_value: firstItem.current_value,
+        note: `${firstItem.group_label || firstItem.target_label}（整組 ${idSet.size} 筆）`,
+      });
+    }
+    showToast(
+      'info',
+      action === 'apply'
+        ? `✓ 已整組套用 ${idSet.size} 筆 AI 建議`
+        : `已整組保留 ${idSet.size} 筆原狀`
+    );
   };
 
   const handleReorderAllFloors = (orderedIds: string[]) => {
@@ -4673,17 +5201,24 @@ export function App() {
         {showPreReviewPage ? (
           <AiPreReviewPage
             projectName={workspace.project_name}
+            activeQuoteTemplateId={workspace.active_quote_template_id ?? null}
             floors={allWorkspaceFloors}
             report={workspace.ai_pre_review_report}
             bundleMeta={preReviewBundleMeta}
+            memoryRules={preReviewMemoryRules}
             busyGenerating={preReviewGenerating}
             busyApplying={preReviewApplying}
+            busyMemory={preReviewMemoryBusy}
             isEngineOnline={isEngineOnline}
             onGenerateBundle={handleGeneratePreReviewBundle}
             onApplyPreReview={handleApplyPreReview}
             onRevertAppliedChange={handleRevertAppliedChange}
+            onRevertAppliedGroup={handleRevertAppliedGroup}
             onRevertAllAppliedChanges={handleRevertAllAppliedChanges}
             onResolvePendingItem={handleResolvePendingItem}
+            onResolvePendingGroup={handleResolvePendingGroup}
+            onRefreshMemory={() => void refreshPreReviewMemory()}
+            onDeleteMemoryRule={(id) => void handleDeletePreReviewMemoryRule(id)}
             onJumpToFloor={(floorId) => {
               setShowPreReviewPage(false);
               const isStd = standardFloors.some((f) => f.id === floorId);
@@ -5042,6 +5577,10 @@ export function App() {
         scheduleDict={workspace.schedule_dict}
         onClose={() => closeModalWithHistory('audit_center')}
         onOpenProjectAssets={() => openModalWithHistory('project_assets')}
+        onOpenPreReview={() => {
+          closeModalWithHistory('audit_center');
+          setShowPreReviewPage(true);
+        }}
         onJumpCategoryAudit={() => {
           setAuditCenterOpen(false);
           setAppView('workspace');
