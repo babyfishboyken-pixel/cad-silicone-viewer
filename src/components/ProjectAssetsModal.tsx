@@ -143,6 +143,13 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
   const planInputRef = useRef<HTMLInputElement | null>(null);
   const scheduleDwgInputRef = useRef<HTMLInputElement | null>(null);
   const schedulePdfInputRef = useRef<HTMLInputElement | null>(null);
+  const dwgAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dwgAbortRef.current?.abort();
+    };
+  }, []);
 
   const effectiveProjectName =
     flowStep === 'new' ? newProjectName.trim() : projectName.trim();
@@ -304,6 +311,8 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
     }
 
     setDwgParsing(true);
+    const controller = new AbortController();
+    dwgAbortRef.current = controller;
     const snapshot = [...planQueue];
     const updatedMap = new Map<string, DwgQueueItem>();
     for (const item of snapshot) {
@@ -312,6 +321,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
 
     try {
       for (let i = 0; i < snapshot.length; i++) {
+        if (controller.signal.aborted) break;
         const item = snapshot[i];
         if (retryOnlyKey && item.key !== retryOnlyKey) continue;
         if (!retryOnlyKey && item.status === 'done' && item.payload) continue;
@@ -330,6 +340,13 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
             planFiles: [item.file],
             projectName: targetName,
             unitDivisor,
+            signal: controller.signal,
+            onProgress: (st) => {
+              const elapsedStr = st.elapsed_s > 0 ? ` · 已耗時 ${st.elapsed_s.toFixed(0)}s` : '';
+              setDwgProgress(
+                `正在解析 (${i + 1}/${snapshot.length})：${item.file.name}（${st.current_stage}${elapsedStr}）`
+              );
+            },
           });
           const doneItem: DwgQueueItem = {
             ...item,
@@ -352,6 +369,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
           setPlanQueue((prev) =>
             prev.map((q) => (q.key === item.key ? failItem : q))
           );
+          if (controller.signal.aborted) break;
         }
       }
 
@@ -385,6 +403,7 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
         setSlotError('DWG 解析失敗，請檢視各檔錯誤訊息並重試。');
       }
     } finally {
+      dwgAbortRef.current = null;
       setDwgParsing(false);
       setDwgProgress('');
     }
@@ -806,6 +825,15 @@ export const ProjectAssetsModal: React.FC<ProjectAssetsModalProps> = ({
               </>
             )}
           </button>
+          {dwgParsing && (
+            <button
+              type="button"
+              onClick={() => dwgAbortRef.current?.abort()}
+              className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-bold text-xs shrink-0"
+            >
+              取消等待
+            </button>
+          )}
           {planQueue.some((q) => q.status === 'done' && q.payload) &&
             planQueue.some((q) => q.status === 'failed') && (
               <button
