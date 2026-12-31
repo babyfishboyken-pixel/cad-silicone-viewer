@@ -467,6 +467,7 @@ function parseFloor(
         unit,
         x: num(o.x),
         y: num(o.y),
+        ...(o.manual ? { manual: true } : {}),
       };
     })
     .filter((u): u is UnitMarkerLabel => u !== null);
@@ -1796,6 +1797,7 @@ export function buildGasSavePayload(
             unit: u.unit,
             x: roundTo(u.x, 1),
             y: roundTo(u.y, 1),
+            ...(u.manual ? { manual: true } : {}),
           })),
         }
       : {}),

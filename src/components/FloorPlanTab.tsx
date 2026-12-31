@@ -45,6 +45,7 @@ import {
   type Point2D,
   type QuoteAllocation,
   type ScheduleEntry,
+  type UnitMarkerLabel,
   type WallSegment,
   type ZoneShape,
 } from '../types/project';
@@ -1257,6 +1258,31 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
   // Strict single-finger tap tracker for polygon & add_marker modes (prevents pinch-zoom accidental vertices)
   const modalShieldUntilRef = useRef<number>(0);
+  const [draggingUnitBadge, setDraggingUnitBadge] = useState<{
+    unit: string;
+    x: number;
+    y: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+  const unitBadgeDragRef = useRef<{
+    unit: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    timerId: number | null;
+    active: boolean;
+  } | null>(null);
+  const cancelUnitBadgeDrag = useCallback(() => {
+    const cur = unitBadgeDragRef.current;
+    if (cur && cur.timerId !== null) {
+      window.clearTimeout(cur.timerId);
+    }
+    unitBadgeDragRef.current = null;
+    setDraggingUnitBadge(null);
+  }, []);
   const tapGuardRef = useRef<{
     activePointerId: number | null;
     startX: number;
@@ -1534,6 +1560,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     };
     resetTapGuard();
     resetLayoffTap();
+    cancelUnitBadgeDrag();
     stampTapRef.current = null;
     setRectDraft(null);
     commitLiveTransform();
@@ -1785,6 +1812,22 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     if (!pointersRef.current.has(e.pointerId)) return;
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
+    // Unit badge long-press drag handling
+    const ubd = unitBadgeDragRef.current;
+    if (ubd && ubd.pointerId === e.pointerId) {
+      if (pointersRef.current.size >= 2) {
+        cancelUnitBadgeDrag();
+      } else if (!ubd.active) {
+        if (Math.hypot(e.clientX - ubd.startX, e.clientY - ubd.startY) >= 10) {
+          cancelUnitBadgeDrag();
+        }
+      } else {
+        const wPt = clientToWorld(e.clientX, e.clientY);
+        setDraggingUnitBadge((prev) => (prev ? { ...prev, x: wPt.x, y: wPt.y } : null));
+        return;
+      }
+    }
+
     const cont = canvasContainerRef.current;
     const rect = cont?.getBoundingClientRect();
     if (!cont || !rect || rect.width <= 0 || rect.height <= 0) return;
@@ -1890,6 +1933,43 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    const ubd = unitBadgeDragRef.current;
+    if (ubd && ubd.pointerId === e.pointerId) {
+      if (ubd.timerId !== null) window.clearTimeout(ubd.timerId);
+      const wasActive = ubd.active;
+      const targetUnitName = ubd.unit;
+      unitBadgeDragRef.current = null;
+      setDraggingUnitBadge(null);
+      if (wasActive) {
+        pointersRef.current.delete(e.pointerId);
+        gestureRef.current.type = 'none';
+        gestureRef.current.moved = false;
+        resetTapGuard();
+        const wPt = clientToWorld(e.clientX, e.clientY);
+        const finalX = roundTo(wPt.x, 1);
+        const finalY = roundTo(wPt.y, 1);
+        commitFloorChange((prev) => {
+          const existing = Array.isArray(prev.unit_markers) ? [...prev.unit_markers] : [];
+          const matchIdx = existing.findIndex(
+            (u) => (isPublicUnit(u.unit) ? '公設' : u.unit) === targetUnitName
+          );
+          const updatedEntry: UnitMarkerLabel = {
+            unit: targetUnitName,
+            x: finalX,
+            y: finalY,
+            manual: true,
+          };
+          if (matchIdx >= 0) {
+            existing[matchIdx] = updatedEntry;
+          } else {
+            existing.push(updatedEntry);
+          }
+          return { ...prev, unit_markers: existing };
+        });
+        onNotify?.('success', `✓ 已更新「${targetUnitName}」戶別標籤位置`);
+        return;
+      }
+    }
     pointersRef.current.delete(e.pointerId);
     if (gestureRef.current.type === 'pinch' && pointersRef.current.size < 2) {
       gestureRef.current.type = 'none';
@@ -2646,72 +2726,127 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     canvasTick,
   ]);
 
-  // Compute enlarged triangle unit code badges (supports floor.unit_markers AND legacy cloud saves via zones/marker centroids)
+  // Compute enlarged triangle unit code badges
+  // Priority: 1) Manual user-dragged unit_marker -> 2) Drawn zone centroid ->
+  // 3) Auto unit_marker if inside unit's marker/bath region, else marker/bath centroid (prevents side key-plan legends!) ->
+  // 4) Auto unit_marker fallback
   const computedUnitBadges = useMemo(() => {
-    const badges: Array<{ unit: string; x: number; y: number; isPublic: boolean }> = [];
-    const seen = new Set<string>();
-
+    const manualMap = new Map<string, { x: number; y: number }>();
+    const autoMap = new Map<string, { x: number; y: number }>();
     if (floor.unit_markers && floor.unit_markers.length > 0) {
       for (const um of floor.unit_markers) {
         const isPub = isPublicUnit(um.unit);
         const normUnit = isPub ? '公設' : um.unit;
-        const key = `${normUnit}_${Math.round(um.x)}_${Math.round(um.y)}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        badges.push({ unit: normUnit, x: um.x, y: um.y, isPublic: isPub });
+        if (um.manual) {
+          manualMap.set(normUnit, { x: um.x, y: um.y });
+        } else if (!autoMap.has(normUnit)) {
+          autoMap.set(normUnit, { x: um.x, y: um.y });
+        }
       }
-      return badges;
     }
 
-    // 1. Derive from drawn zone centroids first
+    const zoneCentroidMap = new Map<string, { x: number; y: number }>();
     for (const z of floor.zones) {
       const isPub = isPublicUnit(z.unit);
       const normUnit = isPub ? '公設' : z.unit;
-      if (seen.has(normUnit)) continue;
-      const c = getPolygonCentroid(z.points);
-      seen.add(normUnit);
-      badges.push({ unit: normUnit, x: c.x, y: c.y, isPublic: isPub });
+      if (zoneCentroidMap.has(normUnit)) continue;
+      zoneCentroidMap.set(normUnit, getPolygonCentroid(z.points));
     }
 
-    // 2. Fallback: derive centroids from markers & bathrooms for any unit without a zone (including 公設)
-    const accum = new Map<string, { sumX: number; sumY: number; count: number; isPub: boolean }>();
+    const memberStatsMap = new Map<
+      string,
+      {
+        sumX: number;
+        sumY: number;
+        count: number;
+        minX: number;
+        maxX: number;
+        minY: number;
+        maxY: number;
+      }
+    >();
+    const pushMember = (rawUnit: string, x: number, y: number) => {
+      const normUnit = isPublicUnit(rawUnit) ? '公設' : rawUnit;
+      const prev = memberStatsMap.get(normUnit);
+      if (!prev) {
+        memberStatsMap.set(normUnit, {
+          sumX: x,
+          sumY: y,
+          count: 1,
+          minX: x,
+          maxX: x,
+          minY: y,
+          maxY: y,
+        });
+      } else {
+        prev.sumX += x;
+        prev.sumY += y;
+        prev.count += 1;
+        if (x < prev.minX) prev.minX = x;
+        if (x > prev.maxX) prev.maxX = x;
+        if (y < prev.minY) prev.minY = y;
+        if (y > prev.maxY) prev.maxY = y;
+      }
+    };
     for (const m of floor.markers) {
       if (m.ignored) continue;
-      const eff = getEffectiveMarkerUnit(m, floor.zones);
-      const isPub = isPublicUnit(eff);
-      const normUnit = isPub ? '公設' : eff;
-      if (seen.has(normUnit)) continue;
-      const prev = accum.get(normUnit) || { sumX: 0, sumY: 0, count: 0, isPub };
-      prev.sumX += m.x;
-      prev.sumY += m.y;
-      prev.count += 1;
-      accum.set(normUnit, prev);
+      pushMember(getEffectiveMarkerUnit(m, floor.zones), m.x, m.y);
     }
     for (const b of floor.bathrooms) {
       if (b.deleted) continue;
-      const eff = getEffectiveBathroomUnit(b, floor.zones);
-      const isPub = isPublicUnit(eff);
-      const normUnit = isPub ? '公設' : eff;
-      if (seen.has(normUnit)) continue;
-      const prev = accum.get(normUnit) || { sumX: 0, sumY: 0, count: 0, isPub };
-      prev.sumX += b.x;
-      prev.sumY += b.y;
-      prev.count += 1;
-      accum.set(normUnit, prev);
+      pushMember(getEffectiveBathroomUnit(b, floor.zones), b.x, b.y);
     }
-    for (const [unit, info] of accum.entries()) {
-      if (info.count > 0) {
-        badges.push({
-          unit,
-          x: info.sumX / info.count,
-          y: info.sumY / info.count,
-          isPublic: info.isPub,
-        });
+
+    const allUnits: string[] = [];
+    const unitSeen = new Set<string>();
+    const addUnitName = (u: string) => {
+      if (!unitSeen.has(u)) {
+        unitSeen.add(u);
+        allUnits.push(u);
+      }
+    };
+    for (const u of manualMap.keys()) addUnitName(u);
+    for (const u of zoneCentroidMap.keys()) addUnitName(u);
+    for (const u of memberStatsMap.keys()) addUnitName(u);
+    for (const u of autoMap.keys()) addUnitName(u);
+
+    const badges: Array<{ unit: string; x: number; y: number; isPublic: boolean }> = [];
+    for (const normUnit of allUnits) {
+      const isPub = isPublicUnit(normUnit);
+      const manualPos = manualMap.get(normUnit);
+      if (manualPos) {
+        badges.push({ unit: normUnit, x: manualPos.x, y: manualPos.y, isPublic: isPub });
+        continue;
+      }
+      const zonePos = zoneCentroidMap.get(normUnit);
+      if (zonePos) {
+        badges.push({ unit: normUnit, x: zonePos.x, y: zonePos.y, isPublic: isPub });
+        continue;
+      }
+      const stats = memberStatsMap.get(normUnit);
+      const autoPos = autoMap.get(normUnit);
+      if (stats && stats.count > 0) {
+        const padX = Math.max((stats.maxX - stats.minX) * 0.35, 60 * unitScale);
+        const padY = Math.max((stats.maxY - stats.minY) * 0.35, 60 * unitScale);
+        const autoInsideRegion =
+          autoPos != null &&
+          autoPos.x >= stats.minX - padX &&
+          autoPos.x <= stats.maxX + padX &&
+          autoPos.y >= stats.minY - padY &&
+          autoPos.y <= stats.maxY + padY;
+        const chosen = autoInsideRegion && autoPos
+          ? autoPos
+          : { x: stats.sumX / stats.count, y: stats.sumY / stats.count };
+        badges.push({ unit: normUnit, x: chosen.x, y: chosen.y, isPublic: isPub });
+        continue;
+      }
+      if (autoPos) {
+        badges.push({ unit: normUnit, x: autoPos.x, y: autoPos.y, isPublic: isPub });
       }
     }
 
     return badges;
-  }, [floor.unit_markers, floor.zones, floor.markers, floor.bathrooms]);
+  }, [floor.unit_markers, floor.zones, floor.markers, floor.bathrooms, unitScale]);
 
   const activeLabelVisCount = Object.values(labelVis).filter(Boolean).length;
   const totalLabelVisCount = Object.keys(labelVis).length;
@@ -4434,47 +4569,127 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                   })}
               </g>
 
-              {/* LAYER 5: Triangle Unit Code Badges — 100% PINNED TO EXACT CAD COORDINATES (ZERO DRIFT) */}
+              {/* LAYER 5: Triangle Unit Code Badges — Long-press 320ms to drag & reposition */}
               {showUnitBadges && (
-                <g data-svg-layer="unit-badges" className="pointer-events-none select-none">
+                <g data-svg-layer="unit-badges" className="select-none">
                   {computedUnitBadges.map((ub, idx) => {
                     if (hiddenUnits.has(ub.unit)) return null;
-                    const exactX = ub.x;
-                    const exactY = toSvgY(ub.y);
+                    const isBeingDragged = draggingUnitBadge?.unit === ub.unit;
+                    const renderX = isBeingDragged ? draggingUnitBadge.x : ub.x;
+                    const renderY = isBeingDragged ? draggingUnitBadge.y : ub.y;
+                    const exactX = renderX;
+                    const exactY = toSvgY(renderY);
                     const triH = 30 * labelScale;
                     const halfBase = 20 * labelScale;
                     const triPts = `0,${-triH * 0.6} ${-halfBase},${triH * 0.4} ${halfBase},${triH * 0.4}`;
                     const fillCol = ub.isPublic ? '#7c3aed' : '#ea580c';
-                    const strokeCol = ub.isPublic ? '#ddd6fe' : '#fde68a';
+                    const strokeCol = isBeingDragged ? '#fef08a' : ub.isPublic ? '#ddd6fe' : '#fde68a';
                     const labelLen = Array.from(ub.unit).length;
+                    const canDragBadge =
+                      toolMode === 'browse' && !stampCategory && !layoffMode && !isHotspotMode;
                     return (
-                      <g
-                        key={`ub_${ub.unit}_${idx}`}
-                        data-unit-badge={ub.unit}
-                        data-cad-x={ub.x}
-                        data-cad-y={ub.y}
-                        transform={`translate(${exactX}, ${exactY})`}
-                      >
-                        <polygon
-                          points={triPts}
-                          fill={fillCol}
-                          fillOpacity={0.86}
-                          stroke={strokeCol}
-                          strokeOpacity={0.9}
-                          strokeWidth={1.5 * labelScale}
-                          strokeLinejoin="round"
-                        />
-                        <text
-                          y={triH * 0.1}
-                          textAnchor="middle"
-                          dominantBaseline="central"
-                          fill="#ffffff"
-                          fontSize={(labelLen >= 3 ? 8.2 : 9.8) * labelScale}
-                          fontWeight="900"
+                      <React.Fragment key={`ub_${ub.unit}_${idx}`}>
+                        {isBeingDragged && (
+                          <line
+                            x1={draggingUnitBadge.origX}
+                            y1={toSvgY(draggingUnitBadge.origY)}
+                            x2={exactX}
+                            y2={exactY}
+                            stroke="#fef08a"
+                            strokeOpacity={0.75}
+                            strokeWidth={1.6 * labelScale}
+                            strokeDasharray={`${4 * labelScale} ${3 * labelScale}`}
+                            className="pointer-events-none"
+                          />
+                        )}
+                        <g
+                          data-unit-badge={ub.unit}
+                          data-cad-x={renderX}
+                          data-cad-y={renderY}
+                          transform={`translate(${exactX}, ${exactY})${isBeingDragged ? ' scale(1.18)' : ''}`}
+                          onContextMenu={(e) => e.preventDefault()}
+                          onPointerDown={
+                            canDragBadge
+                              ? (e) => {
+                                  if (e.pointerType === 'mouse' && e.button !== 0) return;
+                                  if (pointersRef.current.size >= 1) return;
+                                  cancelUnitBadgeDrag();
+                                  const pid = e.pointerId;
+                                  const sx = e.clientX;
+                                  const sy = e.clientY;
+                                  const timerId = window.setTimeout(() => {
+                                    const cur = unitBadgeDragRef.current;
+                                    if (!cur || cur.pointerId !== pid || pointersRef.current.size > 1) {
+                                      return;
+                                    }
+                                    cur.active = true;
+                                    cur.timerId = null;
+                                    gestureRef.current.type = 'none';
+                                    gestureRef.current.moved = false;
+                                    try {
+                                      navigator.vibrate?.(15);
+                                    } catch {
+                                      // ignore
+                                    }
+                                    setDraggingUnitBadge({
+                                      unit: ub.unit,
+                                      x: ub.x,
+                                      y: ub.y,
+                                      origX: ub.x,
+                                      origY: ub.y,
+                                    });
+                                  }, 320);
+                                  unitBadgeDragRef.current = {
+                                    unit: ub.unit,
+                                    pointerId: pid,
+                                    startX: sx,
+                                    startY: sy,
+                                    origX: ub.x,
+                                    origY: ub.y,
+                                    timerId,
+                                    active: false,
+                                  };
+                                }
+                              : undefined
+                          }
+                          className={
+                            canDragBadge
+                              ? isBeingDragged
+                                ? 'pointer-events-auto cursor-grabbing no-select-touch'
+                                : 'pointer-events-auto cursor-grab no-select-touch'
+                              : 'pointer-events-none'
+                          }
                         >
-                          {ub.unit}
-                        </text>
-                      </g>
+                          {isBeingDragged && (
+                            <circle
+                              r={triH * 0.85}
+                              fill="#facc15"
+                              fillOpacity={0.22}
+                              stroke="#fef08a"
+                              strokeWidth={1.5 * labelScale}
+                            />
+                          )}
+                          <polygon
+                            points={triPts}
+                            fill={fillCol}
+                            fillOpacity={isBeingDragged ? 0.96 : 0.86}
+                            stroke={strokeCol}
+                            strokeOpacity={isBeingDragged ? 1 : 0.9}
+                            strokeWidth={(isBeingDragged ? 2.4 : 1.5) * labelScale}
+                            strokeLinejoin="round"
+                          />
+                          <text
+                            y={triH * 0.1}
+                            textAnchor="middle"
+                            dominantBaseline="central"
+                            fill="#ffffff"
+                            fontSize={(labelLen >= 3 ? 8.2 : 9.8) * labelScale}
+                            fontWeight="900"
+                          >
+                            {ub.unit}
+                          </text>
+                        </g>
+                      </React.Fragment>
                     );
                   })}
                 </g>

@@ -83,6 +83,7 @@ export interface UnitMarkerLabel {
   unit: string;
   x: number;
   y: number;
+  manual?: boolean;
 }
 
 export interface FloorMarker {
