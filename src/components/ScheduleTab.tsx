@@ -1626,7 +1626,11 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                                       title={`點擊編輯${label}`}
                                       aria-label={`${entry.code} ${label} ${val.toFixed(2)} 公尺`}
                                       {...tapProps(() => openDimEdit(entry.code, field, val))}
-                                      className="inline-flex items-center justify-center w-[52px] sm:w-[58px] h-6 px-1 rounded-lg border bg-slate-900/90 border-slate-700/80 text-slate-100 hover:border-cyan-400/60 font-mono text-xs font-bold tabular-nums select-none transition cursor-text"
+                                      className={`inline-flex items-center justify-center w-[52px] sm:w-[58px] h-6 px-1 rounded-lg border font-mono text-xs font-bold tabular-nums select-none transition cursor-text ${
+                                        field === 'height' && val <= 0
+                                          ? 'bg-rose-950/60 border-rose-500/80 text-rose-200 hover:border-rose-400'
+                                          : 'bg-slate-900/90 border-slate-700/80 text-slate-100 hover:border-cyan-400/60'
+                                      }`}
                                     >
                                       {val.toFixed(2)}
                                     </span>
@@ -1635,6 +1639,22 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                               );
                             })}
                           </div>
+                          {entry.height <= 0 && (
+                            <div className="mt-1 text-[10px] font-medium text-rose-300 leading-tight whitespace-normal max-w-[160px]">
+                              ⚠ 待補高度（請點擊輸入）
+                            </div>
+                          )}
+                          {(() => {
+                            const mismatchMsg =
+                              entry.review_reasons?.find((r) => r.includes('不符')) ||
+                              (entry.note && entry.note.includes('不符') ? entry.note.split('｜').find((s) => s.includes('不符')) : '');
+                            if (!mismatchMsg) return null;
+                            return (
+                              <div className="mt-1 text-[10px] font-medium text-amber-300 leading-tight whitespace-normal max-w-[180px]">
+                                ⚠ {mismatchMsg}
+                              </div>
+                            );
+                          })()}
                         </td>
                       )}
 

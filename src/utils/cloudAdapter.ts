@@ -731,15 +731,18 @@ function parseScheduleDict(
         customCategories,
         o.note ?? o.source_note
       );
+      const rawH = o.height ?? o.height_m;
       dict[code] = {
         code,
         label: String(o.label ?? o.description ?? o.category_label ?? ''),
         width: Math.max(0.05, num(o.width ?? o.width_m, 1.0)),
-        height: Math.max(0.05, num(o.height ?? o.height_m, 2.1)),
+        height: rawH === 0 ? 0 : Math.max(0, num(rawH, 0)),
         category: cat,
         need_interior_caulk: Boolean(o.need_interior_caulk),
         quoteAllocations: parseQuoteAllocations(o.quoteAllocations),
         note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
+        needs_review: Boolean(o.needs_review),
+        review_reasons: Array.isArray(o.review_reasons) ? o.review_reasons.map(String) : undefined,
         raw_category:
           isDefaultCategory(cat) && typeof o.category === 'string' ? o.category : undefined,
       };
@@ -758,15 +761,18 @@ function parseScheduleDict(
         customCategories,
         o.note ?? o.source_note
       );
+        const rawH = o.height ?? o.height_m;
         dict[code] = {
           code,
           label: String(o.label ?? o.description ?? o.category_label ?? ''),
           width: Math.max(0.05, num(o.width ?? o.width_m, 1.0)),
-          height: Math.max(0.05, num(o.height ?? o.height_m, 2.1)),
+          height: rawH === 0 ? 0 : Math.max(0, num(rawH, 0)),
           category: cat,
           need_interior_caulk: Boolean(o.need_interior_caulk),
           quoteAllocations: parseQuoteAllocations(o.quoteAllocations),
           note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
+          needs_review: Boolean(o.needs_review),
+          review_reasons: Array.isArray(o.review_reasons) ? o.review_reasons.map(String) : undefined,
           raw_category:
             isDefaultCategory(cat) && typeof o.category === 'string' ? o.category : undefined,
         };

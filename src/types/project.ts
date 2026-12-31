@@ -37,6 +37,8 @@ export interface ScheduleEntry {
   need_interior_caulk: boolean;
   quoteAllocations?: QuoteAllocation[];
   note?: string;
+  needs_review?: boolean;
+  review_reasons?: string[];
   raw_category?: string; // preserve desktop category code e.g. 'aluminum_window'
 }
 
