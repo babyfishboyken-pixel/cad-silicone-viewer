@@ -385,6 +385,7 @@ export interface AiPreReviewReport {
   status: 'ready' | 'reviewed';
   generated_at: string;
   applied_at?: string;
+  adjustments_hash?: string;
   summary_note: string;
   applied_changes: AiPreReviewAppliedChange[];
   pending_items: AiPreReviewPendingItem[];

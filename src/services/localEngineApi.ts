@@ -1043,6 +1043,9 @@ export interface PreReviewBundleMeta {
   };
   has_cad_text_hints?: boolean;
   has_adjustments: boolean;
+  adjustments_hash?: string | null;
+  adjustments_generated_at?: string | null;
+  adjustments_mtime?: string | null;
 }
 
 export interface ReviewMemoryRule {

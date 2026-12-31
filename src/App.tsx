@@ -3732,10 +3732,24 @@ export function App() {
       try {
         const res = await getPreReviewStatusViaEngine(baseUrl, gasConfig.secret || '', pid);
         setPreReviewBundleMeta((prev) => {
-          if (!prev?.has_adjustments && res.bundle.has_adjustments) {
-            showToast('info', '✨ 已偵測到新的 ai_adjustments.json，可點擊「2. 載入並套用新預審結果」');
+          const report = workspaceRef.current.ai_pre_review_report;
+          const next = res.bundle;
+          const isDifferentFromReport = next.has_adjustments
+            ? !report
+              ? true
+              : next.adjustments_hash && report.adjustments_hash
+                ? next.adjustments_hash !== report.adjustments_hash
+                : next.adjustments_generated_at && report.generated_at
+                  ? next.adjustments_generated_at !== report.generated_at
+                  : false
+            : false;
+          const isNewSincePrev =
+            !prev?.has_adjustments ||
+            (Boolean(next.adjustments_hash) && next.adjustments_hash !== prev.adjustments_hash);
+          if (isDifferentFromReport && isNewSincePrev) {
+            showToast('info', '✨ 已偵測到新的 ai_adjustments.json，可點擊「載入並套用新預審結果 ★」');
           }
-          return res.bundle;
+          return next;
         });
       } catch {
         // bundle may not exist yet

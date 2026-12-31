@@ -161,7 +161,8 @@ export function extractCandidateOptions(
 
     const suggestedText = typeof item.suggested_value === 'string' ? item.suggested_value : '';
     const currentText = typeof item.current_value === 'string' ? item.current_value : '';
-    const reasonText = `${item.target_label || ''} ${item.reason || ''}`;
+    const reasonOnlyText = item.reason || '';
+    const reasonText = `${item.target_label || ''} ${reasonOnlyText}`;
 
     const looksLikeCategoryConflict =
       item.field === 'category' ||
@@ -169,32 +170,29 @@ export function extractCandidateOptions(
 
     if (!looksLikeCategoryConflict) return [];
 
-    const orderedMatches: Array<{ cat: string; pos: number; fromSuggested: boolean }> = [];
+    const orderedMatches: Array<{ cat: string; pos: number; priority: number }> = [];
     const seen = new Set<string>();
 
-    const scanText = (text: string, fromSuggested: boolean) => {
+    const scanText = (text: string, priority: number) => {
+      const localMatches: Array<{ cat: string; pos: number; priority: number }> = [];
       for (const cat of catalog) {
         if (seen.has(cat)) continue;
         const idx = text.indexOf(cat);
         if (idx >= 0) {
           seen.add(cat);
-          orderedMatches.push({ cat, pos: idx, fromSuggested });
+          localMatches.push({ cat, pos: idx, priority });
         }
       }
+      localMatches.sort((a, b) => a.pos - b.pos);
+      orderedMatches.push(...localMatches);
     };
 
-    scanText(suggestedText, true);
-    const suggestedMatches = orderedMatches
-      .filter((m) => m.fromSuggested)
-      .sort((a, b) => a.pos - b.pos);
+    // Priority: 1. suggested_value, 2. reason (e.g. D15/D15A "請確認歸類「鐵製門窗」或「廁所木門」"), 3. current_value
+    scanText(suggestedText, 0);
+    scanText(reasonOnlyText, 1);
+    scanText(currentText, 2);
 
-    const beforeCurrent = orderedMatches.length;
-    scanText(currentText, false);
-    const currentOnlyMatches = orderedMatches
-      .slice(beforeCurrent)
-      .sort((a, b) => a.pos - b.pos);
-
-    const finalCats = [...suggestedMatches, ...currentOnlyMatches].map((m) => m.cat);
+    const finalCats = orderedMatches.map((m) => m.cat);
     if (finalCats.length >= 2) {
       return finalCats.map((cat) => ({
         label: cat,

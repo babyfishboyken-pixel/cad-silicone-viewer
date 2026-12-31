@@ -1545,6 +1545,9 @@ export function adaptCloudPayloadToWorkspace(
         status: rawPreReview.status === 'reviewed' ? 'reviewed' : 'ready',
         generated_at: String(rawPreReview.generated_at ?? ''),
         ...(rawPreReview.applied_at ? { applied_at: String(rawPreReview.applied_at) } : {}),
+        ...(rawPreReview.adjustments_hash
+          ? { adjustments_hash: String(rawPreReview.adjustments_hash) }
+          : {}),
         summary_note: String(rawPreReview.summary_note ?? ''),
         applied_changes: Array.isArray(rawPreReview.applied_changes)
           ? rawPreReview.applied_changes

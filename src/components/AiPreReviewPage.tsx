@@ -315,6 +315,18 @@ export const AiPreReviewPage: React.FC<AiPreReviewPageProps> = ({
     },
   ];
 
+  const hasUnappliedAdjustments = useMemo(() => {
+    if (!bundleMeta?.has_adjustments) return false;
+    if (!report) return true;
+    if (bundleMeta.adjustments_hash && report.adjustments_hash) {
+      return bundleMeta.adjustments_hash !== report.adjustments_hash;
+    }
+    if (bundleMeta.adjustments_generated_at && report.generated_at) {
+      return bundleMeta.adjustments_generated_at !== report.generated_at;
+    }
+    return false;
+  }, [bundleMeta, report]);
+
   const getFloorName = (floorId?: string) => {
     if (!floorId) return null;
     return floors.find((f) => f.id === floorId)?.name || null;
@@ -358,7 +370,7 @@ export const AiPreReviewPage: React.FC<AiPreReviewPageProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {bundleMeta?.has_adjustments && (
+            {hasUnappliedAdjustments && (
               <button
                 type="button"
                 disabled={!isEngineOnline || busyApplying}
@@ -457,19 +469,23 @@ export const AiPreReviewPage: React.FC<AiPreReviewPageProps> = ({
                   type="button"
                   disabled={!isEngineOnline || busyApplying}
                   onClick={onApplyPreReview}
-                  className={`px-3 py-1.5 rounded-xl disabled:opacity-45 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer ${
-                    bundleMeta?.has_adjustments
-                      ? 'bg-emerald-400 hover:bg-emerald-300 ring-2 ring-emerald-300/60'
-                      : 'bg-cyan-500 hover:bg-cyan-400'
+                  className={`px-3 py-1.5 rounded-xl disabled:opacity-45 text-xs font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer ${
+                    hasUnappliedAdjustments
+                      ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 ring-2 ring-emerald-300/60'
+                      : bundleMeta?.has_adjustments && report
+                        ? 'bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200'
+                        : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
                   }`}
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>
                     {busyApplying
                       ? '載入套用中...'
-                      : bundleMeta?.has_adjustments
+                      : hasUnappliedAdjustments
                         ? '2. 載入並套用新預審結果 ★'
-                        : '2. 載入並套用 AI 預審結果'}
+                        : bundleMeta?.has_adjustments && report
+                          ? '2. 重新套用預審（保留已處理狀態）'
+                          : '2. 載入並套用 AI 預審結果'}
                   </span>
                 </button>
               </div>
@@ -483,7 +499,11 @@ export const AiPreReviewPage: React.FC<AiPreReviewPageProps> = ({
                         ? ` ＋ ${bundleMeta.pdf_schedule.page_image_count} 頁 PDF`
                         : ''}
                       {bundleMeta.has_cad_text_hints ? ' ＋ CAD 文字快取' : ''}
-                      {bundleMeta.has_adjustments ? '（已偵測到 ai_adjustments.json）' : ''}
+                      {hasUnappliedAdjustments
+                        ? '（偵測到新 ai_adjustments.json！）'
+                        : bundleMeta.has_adjustments
+                          ? '（已套用此份預審結果；重跑會保留已處理狀態）'
+                          : ''}
                     </div>
                     <div className="font-mono text-[10px] text-slate-500 truncate max-w-md">
                       {bundleMeta.bundle_dir}
