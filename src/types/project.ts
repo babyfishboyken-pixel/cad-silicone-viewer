@@ -448,6 +448,18 @@ export interface ComputedCadMetrics {
   alum_total_m: number;
   alum_area_m2: number;
   alum_cai: number;
+  // Granular per-category metrics for multi-builder dry/wet quote routing
+  room_win_ext_m: number;
+  room_win_int_m: number;
+  balcony_win_ext_m: number;
+  balcony_win_int_m: number;
+  smoke_win_ext_m: number;
+  smoke_win_int_m: number;
+  toilet_win_ext_m: number;
+  toilet_win_int_m: number;
+  balcony_door_ext_m: number;
+  elevator_door_m: number;
+  elevator_door_cnt: number;
   bath_kitchen_m: number;
   toilet_door_m: number;
   balcony_door_int_m: number;

@@ -78,7 +78,31 @@ export function autoMatchQuoteItemSource(itemName: string, unit = ''): AutoMatch
     }),
   });
 
-  // 1. Compound parenthetical items (e.g., 興富發 【一般型】(...)/(【防霉型】(...)))
+  // 1. Compound parenthetical items & dry/wet type matching (e.g. 興富發 【一般型】 vs 【防霉型】)
+  const isAntiMoldName = normalized.includes('防霉') || normalized.includes('防黴');
+  const isGeneralName = normalized.includes('一般型') && !isAntiMoldName;
+  if (isGeneralName) {
+    return makeCad([
+      'room_win_ext_m',
+      'balcony_win_ext_m',
+      'smoke_win_ext_m',
+      'balcony_door_ext_m',
+      'room_door_m',
+      'entry_door_m',
+      'fire_door_m',
+      'metal_frame_m',
+      'elevator_door_m',
+    ]);
+  }
+  if (isAntiMoldName) {
+    return makeCad([
+      'toilet_win_ext_m',
+      'toilet_win_int_m',
+      'toilet_door_m',
+      'kitchen_door_m',
+    ]);
+  }
+
   const parenMatch = normalized.match(/\(([^()]+)\)/);
   if (parenMatch) {
     const inside = parenMatch[1];
@@ -259,7 +283,7 @@ export const BUILTIN_QUOTE_TEMPLATES: QuoteTemplate[] = [
         unit_price: 50,
         loss_factor: 1.0,
         source_mode: 'cad_sources',
-        source_keys: ['toilet_door_m', 'kitchen_door_m', 'alum_interior_m'],
+        source_keys: ['toilet_door_m', 'room_door_m', 'kitchen_door_m', 'alum_interior_m'],
       },
       {
         id: 'bj_orig_03',
@@ -509,7 +533,7 @@ export const BUILTIN_QUOTE_TEMPLATES: QuoteTemplate[] = [
         unit_price: 45,
         loss_factor: 1.0,
         source_mode: 'cad_sources',
-        source_keys: ['toilet_door_m', 'kitchen_door_m', 'alum_interior_m'],
+        source_keys: ['toilet_door_m', 'room_door_m', 'kitchen_door_m', 'alum_interior_m'],
       },
       {
         id: 'bj_tc_10',
@@ -610,7 +634,17 @@ export const BUILTIN_QUOTE_TEMPLATES: QuoteTemplate[] = [
         unit_price: 50,
         loss_factor: 1.0,
         source_mode: 'cad_sources',
-        source_keys: ['entry_door_m', 'metal_frame_m'],
+        source_keys: [
+          'room_win_ext_m',
+          'balcony_win_ext_m',
+          'smoke_win_ext_m',
+          'balcony_door_ext_m',
+          'room_door_m',
+          'entry_door_m',
+          'fire_door_m',
+          'metal_frame_m',
+          'elevator_door_m',
+        ],
       },
       {
         id: 'hff_02',
@@ -619,7 +653,12 @@ export const BUILTIN_QUOTE_TEMPLATES: QuoteTemplate[] = [
         unit_price: 50,
         loss_factor: 1.0,
         source_mode: 'cad_sources',
-        source_keys: ['alum_exterior_m', 'alum_interior_m', 'toilet_door_m', 'kitchen_door_m'],
+        source_keys: [
+          'toilet_win_ext_m',
+          'toilet_win_int_m',
+          'toilet_door_m',
+          'kitchen_door_m',
+        ],
       },
       {
         id: 'hff_03',
@@ -656,7 +695,51 @@ export function mergeWithBuiltinQuoteTemplates(
   const result: QuoteTemplate[] = [];
   const added = new Set<string>();
   for (const builtin of BUILTIN_QUOTE_TEMPLATES) {
-    const existing = map.get(builtin.id);
+    let existing = map.get(builtin.id);
+    if (existing && builtin.id === 'qt_hsingfufa_central') {
+      // Smoothly upgrade untouched legacy Hsingfufa source_keys to granular dry/wet defaults
+      const h1 = existing.items.find((i) => i.id === 'hff_01');
+      const h2 = existing.items.find((i) => i.id === 'hff_02');
+      const isLegacyH1 =
+        h1 &&
+        JSON.stringify([...(h1.source_keys || [])].sort()) ===
+          JSON.stringify(['entry_door_m', 'metal_frame_m']);
+      const isLegacyH2 =
+        h2 &&
+        JSON.stringify([...(h2.source_keys || [])].sort()) ===
+          JSON.stringify(['alum_exterior_m', 'alum_interior_m', 'kitchen_door_m', 'toilet_door_m']);
+      if (isLegacyH1 && isLegacyH2) {
+        const b1 = builtin.items.find((i) => i.id === 'hff_01')!;
+        const b2 = builtin.items.find((i) => i.id === 'hff_02')!;
+        existing = {
+          ...existing,
+          items: existing.items.map((it) =>
+            it.id === 'hff_01'
+              ? { ...it, source_keys: [...b1.source_keys] }
+              : it.id === 'hff_02'
+                ? { ...it, source_keys: [...b2.source_keys] }
+                : it
+          ),
+        };
+      }
+    }
+    if (existing && (builtin.id === 'qt_baojia_original' || builtin.id === 'qt_baojia_taichung')) {
+      const targetId = builtin.id === 'qt_baojia_original' ? 'bj_orig_02' : 'bj_tc_09';
+      const oldBk = existing.items.find((i) => i.id === targetId);
+      if (
+        oldBk &&
+        JSON.stringify([...(oldBk.source_keys || [])].sort()) ===
+          JSON.stringify(['alum_interior_m', 'kitchen_door_m', 'toilet_door_m'])
+      ) {
+        const newBk = builtin.items.find((i) => i.id === targetId)!;
+        existing = {
+          ...existing,
+          items: existing.items.map((it) =>
+            it.id === targetId ? { ...it, source_keys: [...newBk.source_keys] } : it
+          ),
+        };
+      }
+    }
     result.push(existing || structuredClone(builtin));
     added.add(builtin.id);
   }

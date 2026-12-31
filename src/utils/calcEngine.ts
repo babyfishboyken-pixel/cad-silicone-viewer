@@ -283,6 +283,17 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     alum_total_m: 0,
     alum_area_m2: 0,
     alum_cai: 0,
+    room_win_ext_m: 0,
+    room_win_int_m: 0,
+    balcony_win_ext_m: 0,
+    balcony_win_int_m: 0,
+    smoke_win_ext_m: 0,
+    smoke_win_int_m: 0,
+    toilet_win_ext_m: 0,
+    toilet_win_int_m: 0,
+    balcony_door_ext_m: 0,
+    elevator_door_m: 0,
+    elevator_door_cnt: 0,
     bath_kitchen_m: 0,
     toilet_door_m: 0,
     balcony_door_int_m: 0,
@@ -350,18 +361,32 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         metrics.alum_interior_m += intEach * floorMult;
         metrics.alum_area_m2 += areaM2 * floorMult;
         metrics.alum_cai += caiEach * floorMult;
+        if (spec.category === '落地窗、房間窗') {
+          metrics.room_win_ext_m += perim4 * floorMult;
+          metrics.room_win_int_m += perim4 * floorMult;
+        } else if (spec.category === '工作陽台二次窗') {
+          metrics.balcony_win_ext_m += perim4 * floorMult;
+          metrics.balcony_win_int_m += perim4 * floorMult;
+        } else if (spec.category === '梯廳排煙窗') {
+          metrics.smoke_win_ext_m += perim4 * floorMult;
+          metrics.smoke_win_int_m += perim4 * floorMult;
+        } else if (spec.category === '廁所窗') {
+          metrics.toilet_win_ext_m += perim4 * floorMult;
+          metrics.toilet_win_int_m += perim4 * floorMult;
+        }
       } else if (spec.category === '工作陽台三合一門') {
         extEach = perim3;
-        intEach = spec.need_interior_caulk ? perim3 : 0;
+        intEach = perim3;
         metrics.balcony_door_cnt += floorMult;
         metrics.alum_exterior_m += extEach * floorMult;
-        metrics.balcony_door_int_m += intEach * floorMult;
-        metrics.bath_kitchen_m += intEach * floorMult;
+        metrics.balcony_door_ext_m += perim3 * floorMult;
+        metrics.balcony_door_int_m += perim3 * floorMult;
+        metrics.bath_kitchen_m += perim3 * floorMult;
         metrics.alum_area_m2 += areaM2 * floorMult;
         metrics.alum_cai += caiEach * floorMult;
       } else if (spec.category === '廁所木門') {
         extEach = 0;
-        intEach = spec.need_interior_caulk ? perim3 : 0;
+        intEach = 2 * perim3;
         metrics.toilet_door_cnt += floorMult;
         metrics.wood_door_cnt += floorMult;
         metrics.toilet_door_m += intEach * floorMult;
@@ -369,7 +394,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         metrics.wood_door_base_m += spec.width * floorMult;
       } else if (spec.category === '房間木門') {
         extEach = 0;
-        intEach = spec.need_interior_caulk ? perim3 : 0;
+        intEach = 2 * perim3;
         metrics.room_door_cnt += floorMult;
         metrics.wood_door_cnt += floorMult;
         metrics.room_door_m += intEach * floorMult;
@@ -384,18 +409,23 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.fire_door_cnt += floorMult;
         metrics.fire_door_m += (extEach + intEach) * floorMult;
-      } else if (spec.category === '鐵製門窗' || spec.category === '電梯門') {
+      } else if (spec.category === '鐵製門窗') {
         extEach = perim3;
         intEach = spec.need_interior_caulk ? perim3 : 0;
         metrics.metal_frame_cnt += floorMult;
         metrics.metal_frame_m += (extEach + intEach) * floorMult;
-      } else if (spec.category === '廚房木門') {
+      } else if (spec.category === '電梯門') {
         extEach = perim3;
         intEach = spec.need_interior_caulk ? perim3 : 0;
+        metrics.elevator_door_cnt += floorMult;
+        metrics.elevator_door_m += (extEach + intEach) * floorMult;
+      } else if (spec.category === '廚房木門') {
+        extEach = 0;
+        intEach = 2 * perim3;
         metrics.kitchen_door_cnt += floorMult;
         metrics.wood_door_cnt += floorMult;
-        metrics.kitchen_door_m += (extEach + intEach) * floorMult;
-        metrics.bath_kitchen_m += (extEach + intEach) * floorMult;
+        metrics.kitchen_door_m += intEach * floorMult;
+        metrics.bath_kitchen_m += intEach * floorMult;
         metrics.wood_door_base_m += spec.width * floorMult;
       } else {
         const isWindowLike = spec.category.includes('窗');
@@ -467,6 +497,16 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   metrics.alum_total_m = roundTo(metrics.alum_exterior_m + metrics.alum_interior_m, 2);
   metrics.alum_area_m2 = roundTo(metrics.alum_area_m2, 2);
   metrics.alum_cai = roundTo(metrics.alum_cai, 1);
+  metrics.room_win_ext_m = roundTo(metrics.room_win_ext_m, 2);
+  metrics.room_win_int_m = roundTo(metrics.room_win_int_m, 2);
+  metrics.balcony_win_ext_m = roundTo(metrics.balcony_win_ext_m, 2);
+  metrics.balcony_win_int_m = roundTo(metrics.balcony_win_int_m, 2);
+  metrics.smoke_win_ext_m = roundTo(metrics.smoke_win_ext_m, 2);
+  metrics.smoke_win_int_m = roundTo(metrics.smoke_win_int_m, 2);
+  metrics.toilet_win_ext_m = roundTo(metrics.toilet_win_ext_m, 2);
+  metrics.toilet_win_int_m = roundTo(metrics.toilet_win_int_m, 2);
+  metrics.balcony_door_ext_m = roundTo(metrics.balcony_door_ext_m, 2);
+  metrics.elevator_door_m = roundTo(metrics.elevator_door_m, 2);
   metrics.toilet_door_m = roundTo(metrics.toilet_door_m, 2);
   metrics.balcony_door_int_m = roundTo(metrics.balcony_door_int_m, 2);
   metrics.room_door_m = roundTo(metrics.room_door_m, 2);
@@ -501,6 +541,17 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     alum_total_m: metrics.alum_total_m,
     alum_area_m2: metrics.alum_area_m2,
     alum_cai: metrics.alum_cai,
+    room_win_ext_m: metrics.room_win_ext_m,
+    room_win_int_m: metrics.room_win_int_m,
+    balcony_win_ext_m: metrics.balcony_win_ext_m,
+    balcony_win_int_m: metrics.balcony_win_int_m,
+    smoke_win_ext_m: metrics.smoke_win_ext_m,
+    smoke_win_int_m: metrics.smoke_win_int_m,
+    toilet_win_ext_m: metrics.toilet_win_ext_m,
+    toilet_win_int_m: metrics.toilet_win_int_m,
+    balcony_door_ext_m: metrics.balcony_door_ext_m,
+    elevator_door_m: metrics.elevator_door_m,
+    elevator_door_cnt: metrics.elevator_door_cnt,
     bath_kitchen_m: metrics.bath_kitchen_m,
     toilet_door_m: metrics.toilet_door_m,
     balcony_door_int_m: metrics.balcony_door_int_m,

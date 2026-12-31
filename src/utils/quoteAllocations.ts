@@ -273,13 +273,107 @@ export function isMarkerInWetSpace(marker: FloorMarker, floor: FloorPlanData): b
   return false;
 }
 
+interface SourceKeyAllocationRule {
+  categories: DoorCategory[];
+  perimeterMode: PerimeterMode;
+  multiplier: number;
+  wetOnly?: boolean;
+}
+
+const SOURCE_KEY_ALLOCATION_RULES: Record<string, SourceKeyAllocationRule[]> = {
+  // Granular aluminum windows & balcony doors (dry vs wet separated)
+  room_win_ext_m: [{ categories: ['落地窗、房間窗'], perimeterMode: 'four_sides', multiplier: 1 }],
+  room_win_int_m: [{ categories: ['落地窗、房間窗'], perimeterMode: 'four_sides', multiplier: 1 }],
+  balcony_win_ext_m: [{ categories: ['工作陽台二次窗'], perimeterMode: 'four_sides', multiplier: 1 }],
+  balcony_win_int_m: [{ categories: ['工作陽台二次窗'], perimeterMode: 'four_sides', multiplier: 1 }],
+  smoke_win_ext_m: [{ categories: ['梯廳排煙窗'], perimeterMode: 'four_sides', multiplier: 1 }],
+  smoke_win_int_m: [{ categories: ['梯廳排煙窗'], perimeterMode: 'four_sides', multiplier: 1 }],
+  toilet_win_ext_m: [{ categories: ['廁所窗'], perimeterMode: 'four_sides', multiplier: 1 }],
+  toilet_win_int_m: [{ categories: ['廁所窗'], perimeterMode: 'four_sides', multiplier: 1 }],
+  balcony_door_ext_m: [{ categories: ['工作陽台三合一門'], perimeterMode: 'three_sides', multiplier: 1 }],
+  balcony_door_int_m: [{ categories: ['工作陽台三合一門'], perimeterMode: 'three_sides', multiplier: 1 }],
+
+  // Wood / entrance / fire / metal / elevator doors
+  room_door_m: [{ categories: ['房間木門'], perimeterMode: 'three_sides', multiplier: 2 }],
+  toilet_door_m: [{ categories: ['廁所木門'], perimeterMode: 'three_sides', multiplier: 2 }],
+  kitchen_door_m: [{ categories: ['廚房木門'], perimeterMode: 'three_sides', multiplier: 2 }],
+  entry_door_m: [{ categories: ['玄關門'], perimeterMode: 'three_sides', multiplier: 1 }],
+  fire_door_m: [{ categories: ['梯廳防火門'], perimeterMode: 'three_sides', multiplier: 1 }],
+  metal_frame_m: [{ categories: ['鐵製門窗'], perimeterMode: 'three_sides', multiplier: 1 }],
+  elevator_door_m: [{ categories: ['電梯門'], perimeterMode: 'three_sides', multiplier: 1 }],
+
+  // Counts
+  room_door_cnt: [{ categories: ['房間木門'], perimeterMode: 'count', multiplier: 1 }],
+  toilet_door_cnt: [{ categories: ['廁所木門'], perimeterMode: 'count', multiplier: 1 }],
+  kitchen_door_cnt: [{ categories: ['廚房木門'], perimeterMode: 'count', multiplier: 1 }],
+  wood_door_cnt: [{ categories: ['廁所木門', '房間木門', '廚房木門'], perimeterMode: 'count', multiplier: 1 }],
+  entry_door_cnt: [{ categories: ['玄關門'], perimeterMode: 'count', multiplier: 1 }],
+  fire_door_cnt: [{ categories: ['梯廳防火門'], perimeterMode: 'count', multiplier: 1 }],
+  metal_frame_cnt: [{ categories: ['鐵製門窗'], perimeterMode: 'count', multiplier: 1 }],
+  elevator_door_cnt: [{ categories: ['電梯門'], perimeterMode: 'count', multiplier: 1 }],
+  balcony_door_cnt: [{ categories: ['工作陽台三合一門'], perimeterMode: 'count', multiplier: 1 }],
+
+  // Legacy Baojia combined keys (100% backward compatible)
+  alum_exterior_m: [
+    {
+      categories: ['落地窗、房間窗', '工作陽台二次窗', '廁所窗', '梯廳排煙窗'],
+      perimeterMode: 'four_sides',
+      multiplier: 1,
+    },
+    { categories: ['工作陽台三合一門'], perimeterMode: 'three_sides', multiplier: 1 },
+  ],
+  alum_interior_m: [
+    { categories: ['廁所窗'], perimeterMode: 'four_sides', multiplier: 1 },
+    {
+      categories: ['落地窗、房間窗', '工作陽台二次窗', '梯廳排煙窗'],
+      perimeterMode: 'four_sides',
+      multiplier: 1,
+      wetOnly: true,
+    },
+    { categories: ['工作陽台三合一門'], perimeterMode: 'three_sides', multiplier: 1 },
+  ],
+  alum_cai: [
+    {
+      categories: ['落地窗、房間窗', '工作陽台二次窗', '廁所窗', '梯廳排煙窗', '工作陽台三合一門'],
+      perimeterMode: 'area_cai',
+      multiplier: 1,
+    },
+  ],
+  bath_kitchen_m: [
+    { categories: ['廁所木門', '房間木門', '廚房木門'], perimeterMode: 'three_sides', multiplier: 2 },
+    { categories: ['廁所窗'], perimeterMode: 'four_sides', multiplier: 1 },
+    { categories: ['工作陽台三合一門'], perimeterMode: 'three_sides', multiplier: 1 },
+    {
+      categories: ['落地窗、房間窗', '工作陽台二次窗'],
+      perimeterMode: 'four_sides',
+      multiplier: 1,
+      wetOnly: true,
+    },
+  ],
+};
+
+function hasSeparateDryWetWindowItems(billingItems: BillingItemConfig[]): boolean {
+  const dryItem = billingItems.find(
+    (b) =>
+      b.enabled &&
+      b.kind.startsWith('cad_') &&
+      Array.isArray(b.source_keys) &&
+      (b.source_keys.includes('room_win_ext_m') || b.source_keys.includes('room_win_int_m'))
+  );
+  const wetItem = billingItems.find(
+    (b) =>
+      b.enabled &&
+      b.kind.startsWith('cad_') &&
+      Array.isArray(b.source_keys) &&
+      (b.source_keys.includes('toilet_win_ext_m') || b.source_keys.includes('toilet_win_int_m'))
+  );
+  return Boolean(dryItem && wetItem && dryItem.id !== wetItem.id);
+}
+
 /**
- * Builds the automatic default `quoteAllocations[]` for a door/window entry against the active quote billing items:
- * 1. 一般鋁門窗：鋁門窗矽膠 (四邊 × 1) + 鋁窗拆紙工程 (才數 × 1)
- * 2. 浴廁/廚房鋁門窗：鋁門窗矽膠 (四邊 × 1) + 浴廚室內門窗矽膠 (四邊 × 1) + 鋁窗拆紙工程 (才數 × 1)
- * 3. 房間木門 / 廁所木門 / 廚房門：浴廚室內門窗矽膠 (三邊 × 2 雙面) + 木門框底座矽膠 (按樘 × 1)
- * 4. 玄關大門 / 防火門 / 金屬門框：各自對應品項 (三邊 × 1)
- * 5. 工作陽台三合一門：鋁門窗矽膠 (三邊 × 1) + 浴廚室內門窗矽膠 (三邊 × 1) + 鋁窗拆紙工程 (才數 × 1)
+ * Builds `quoteAllocations[]` driven directly by each enabled CAD billing item's `source_keys`
+ * (Single Source of Truth across Baojia, Hsingfufa dry/wet split, and custom PDF templates).
+ * Falls back to legacy Baojia role matching ONLY when no billing item defines `source_keys`.
  */
 export function buildDefaultAllocationsForCategory(
   category: DoorCategory,
@@ -298,7 +392,6 @@ export function buildDefaultAllocationsForCategory(
     multiplier: number
   ) => {
     if (!item) return;
-    // If the same quoteItemId + same perimeterMode already exists (e.g., Hsingfufa merges ext+int into 【防霉型】), sum multipliers!
     const existing = result.find(
       (a) => a.quoteItemId === item.id && a.perimeterMode === perimeterMode
     );
@@ -315,6 +408,51 @@ export function buildDefaultAllocationsForCategory(
     });
   };
 
+  const enabledCadWithKeys = billingItems.filter(
+    (b) => b.enabled && b.kind.startsWith('cad_') && Array.isArray(b.source_keys)
+  );
+
+  if (enabledCadWithKeys.length > 0) {
+    // Respect explicit door/window category (落地窗、房間窗 vs 廁所窗) for dry/wet separated templates.
+    // Legacy Baojia templates still get wetOnly interior caulk via `alum_interior_m`.
+    const effectiveRuleCategory: DoorCategory = category;
+
+    for (const bi of enabledCadWithKeys) {
+      const keys = bi.source_keys || [];
+      for (const sk of keys) {
+        if (sk === `custom_m::${effectiveRuleCategory}`) {
+          const mode: PerimeterMode = effectiveRuleCategory.includes('窗')
+            ? 'four_sides'
+            : 'three_sides';
+          pushOrMerge(bi, mode, 1);
+          continue;
+        }
+        if (sk === `custom_ext_m::${effectiveRuleCategory}`) {
+          const mode: PerimeterMode = effectiveRuleCategory.includes('窗')
+            ? 'four_sides'
+            : 'three_sides';
+          pushOrMerge(bi, mode, 1);
+          continue;
+        }
+        if (sk === `custom_cnt::${effectiveRuleCategory}`) {
+          pushOrMerge(bi, 'count', 1);
+          continue;
+        }
+
+        const rules = SOURCE_KEY_ALLOCATION_RULES[sk];
+        if (!rules) continue;
+        for (const r of rules) {
+          if (!r.categories.includes(effectiveRuleCategory)) continue;
+          if (r.wetOnly && !options?.isWetZone) continue;
+          pushOrMerge(bi, r.perimeterMode, r.multiplier);
+        }
+      }
+    }
+
+    return result;
+  }
+
+  // Legacy fallback (ONLY when no enabled CAD billing item has source_keys)
   const alumSilicone = findBestBillingItemForRole(billingItems, 'alum_silicone');
   const bathKitchen = findBestBillingItemForRole(billingItems, 'bath_kitchen');
   const alumPeel = findBestBillingItemForRole(billingItems, 'alum_peel');
@@ -324,65 +462,49 @@ export function buildDefaultAllocationsForCategory(
   const elevatorDoor = findBestBillingItemForRole(billingItems, 'elevator_door');
   const metalFrame = findBestBillingItemForRole(billingItems, 'metal_frame');
 
-  // 1. 廁所窗：鋁門窗矽膠 (×1) + 浴廚室內門窗矽膠 (×1) + 鋁窗拆紙工程 (×1)
   if (category === '廁所窗') {
     pushOrMerge(alumSilicone, 'four_sides', 1);
     pushOrMerge(bathKitchen, 'four_sides', 1);
     pushOrMerge(alumPeel, 'area_cai', 1);
     return result;
   }
-
-  // 2. 一般鋁窗類：落地窗、房間窗 / 工作陽台二次窗 / 梯廳排煙窗
   if (
     category === '落地窗、房間窗' ||
     category === '工作陽台二次窗' ||
     category === '梯廳排煙窗'
   ) {
     pushOrMerge(alumSilicone, 'four_sides', 1);
-    if (options?.isWetZone) {
-      pushOrMerge(bathKitchen, 'four_sides', 1);
-    }
+    if (options?.isWetZone) pushOrMerge(bathKitchen, 'four_sides', 1);
     pushOrMerge(alumPeel, 'area_cai', 1);
     return result;
   }
-
-  // 3. 工作陽台三合一門：鋁門窗矽膠 (×1) + 浴廚室內門窗矽膠 (×1) + 鋁窗拆紙工程 (×1)
   if (category === '工作陽台三合一門') {
     pushOrMerge(alumSilicone, 'three_sides', 1);
     pushOrMerge(bathKitchen, 'three_sides', 1);
     pushOrMerge(alumPeel, 'area_cai', 1);
     return result;
   }
-
-  // 4. 木門類（廁所木門 / 房間木門 / 廚房木門）：浴廚室內門窗矽膠 (三邊 × 2次) + 木門框底座矽膠 (×1)
   if (category === '廁所木門' || category === '房間木門' || category === '廚房木門') {
     pushOrMerge(bathKitchen, 'three_sides', 2);
     pushOrMerge(woodBase, 'count', 1);
     return result;
   }
-
-  // 5. 玄關門 / 梯廳防火門 / 電梯門 / 鐵製門窗
   if (category === '玄關門') {
     pushOrMerge(entryDoor, 'three_sides', 1);
     return result;
   }
-
   if (category === '梯廳防火門') {
     pushOrMerge(fireDoor, 'three_sides', 1);
     return result;
   }
-
   if (category === '電梯門') {
     pushOrMerge(elevatorDoor, 'three_sides', 1);
     return result;
   }
-
   if (category === '鐵製門窗') {
     pushOrMerge(metalFrame, 'three_sides', 1);
     return result;
   }
-
-  // Custom categories: check if a custom category billing item exists; otherwise match closest
   const customMatch = billingItems.find(
     (b) =>
       b.enabled &&
@@ -398,7 +520,9 @@ export function buildDefaultAllocationsForCategory(
 
 /**
  * Generates and populates automatic default `quoteAllocations` across all `schedule_dict` entries
- * (and wet-space per-marker overrides for general aluminum windows located inside bath/kitchen spaces).
+ * (and wet-space / category-overridden per-marker overrides).
+ * STRICTLY ONLY modifies `quoteAllocations` / `override_quote_allocations` — NEVER touches
+ * `zones`, `unit`, `override_unit`, `category`, `override_category`, dimensions, bathrooms, or ignored!
  */
 export function applyDefaultAllocationsToWorkspace(
   state: WorkspaceState,
@@ -423,8 +547,6 @@ export function applyDefaultAllocationsToWorkspace(
     };
   }
 
-  // For individual general aluminum window markers sitting right inside a wet space (bath/kitchen),
-  // automatically grant them a per-marker wet-zone allocation override if their schedule code isn't already wet!
   const updateFloorMarkers = (fl: FloorPlanData): FloorPlanData => ({
     ...fl,
     markers: fl.markers.map((m) => {
@@ -447,6 +569,7 @@ export function applyDefaultAllocationsToWorkspace(
         };
       }
       if (
+        !hasSeparateDryWetWindowItems(state.billing_items) &&
         (effCat === '落地窗、房間窗' || effCat === '工作陽台二次窗') &&
         entry &&
         !isScheduleEntryWetZone(entry) &&
@@ -464,7 +587,6 @@ export function applyDefaultAllocationsToWorkspace(
           ),
         };
       }
-      // Clear stale override when switching templates cleanly
       if (overwrite && m.override_quote_allocations) {
         const copy = { ...m };
         delete copy.override_quote_allocations;
@@ -485,6 +607,15 @@ export function applyDefaultAllocationsToWorkspace(
     nextStdFloors,
     nextNonStdFloors
   );
+}
+
+/**
+ * Re-syncs ONLY quote allocations (`quoteAllocations` & `override_quote_allocations`) after a
+ * billing item's `source_keys` or `enabled` flag is edited, leaving units, categories, zones,
+ * dimensions, bathrooms, and ignored flags 100% untouched.
+ */
+export function syncAllocationsAfterBillingItemsUpdate(state: WorkspaceState): WorkspaceState {
+  return applyDefaultAllocationsToWorkspace(state, { overwriteExisting: true });
 }
 
 /**

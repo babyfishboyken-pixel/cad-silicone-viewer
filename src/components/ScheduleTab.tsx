@@ -23,8 +23,10 @@ import {
 import type { DimensionCheckResponse } from '../types/audit';
 import { AuditCropPreview, resolveCropImageSrc } from './AuditCropPreview';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
+import { QuoteAllocationsEditor } from './QuoteAllocationsEditor';
 import type {
   AiAuditDecision,
+  BillingItemConfig,
   ComputedSpaceBases,
   DoorCategory,
   FloorPlanData,
@@ -33,12 +35,15 @@ import type {
   MatrixRow,
   ScheduleEntry,
 } from '../types/project';
+import { formatBillingDisplayName } from '../utils/billingSources';
 import { getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
 import { findScheduleEntry, normalizeCode, splitSuffixedCode } from '../utils/codeUtils';
 import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPress';
 import {
-  PERIMETER_MODE_LABELS,
+  buildDefaultAllocationsForCategory,
   computeSingleAllocationMeasure,
+  isScheduleEntryWetZone,
+  PERIMETER_MODE_LABELS,
 } from '../utils/quoteAllocations';
 import {
   ADD_CUSTOM_CATEGORY_SENTINEL,
@@ -71,6 +76,7 @@ interface ScheduleTabProps {
   customCategories: string[];
   allCategories: DoorCategory[];
   usedCategories: Set<string>;
+  billingItems?: BillingItemConfig[];
   onUpdateEntry: (code: string, patch: Partial<ScheduleEntry>) => void;
   onAddEntry: (entry: ScheduleEntry) => void;
   onAddCustomCategory: (name: string) => DoorCategory | null;
@@ -178,6 +184,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   customCategories,
   allCategories,
   usedCategories,
+  billingItems = [],
   onUpdateEntry,
   onAddEntry,
   onAddCustomCategory,
@@ -327,6 +334,11 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     { type: 'entry'; code: string } | { type: 'newForm' } | null
   >(null);
   const [catPromptDraft, setCatPromptDraft] = useState('');
+  const [catPickerCode, setCatPickerCode] = useState<string | null>(null);
+  const [allocManagerTarget, setAllocManagerTarget] = useState<{
+    code: string;
+    draft: QuoteAllocation[];
+  } | null>(null);
 
   const [newCode, setNewCode] = useState('');
   const [newLabel, setNewLabel] = useState('');
@@ -1524,20 +1536,22 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                           }`}
                         >
                           <div className="h-6 flex items-center">
-                            <span
-                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border whitespace-nowrap ${getCategoryBadgeClass(
+                            <button
+                              type="button"
+                              {...tapProps(() => setCatPickerCode(entry.code))}
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border whitespace-nowrap cursor-pointer hover:ring-1 hover:ring-cyan-400/70 transition ${getCategoryBadgeClass(
                                 entry.category,
                                 customCategories
                               )}`}
-                              title={entry.category}
+                              title={`點擊切換「${entry.code}」門窗分類（自動同步請款品項）`}
                             >
                               {entry.category}
-                            </span>
+                            </button>
                           </div>
                         </td>
                       )}
 
-                      {/* 3. 請款品項 (dynamic sticky freeze, line-by-line aligned) */}
+                      {/* 3. 請款品項 (dynamic sticky freeze, line-by-line aligned & clickable) */}
                       {visibleCols.allocItems && (
                         <td
                           style={{
@@ -1551,23 +1565,33 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                               : 'border-r border-slate-800/70'
                           }`}
                         >
-                          {allocs.length === 0 ? (
-                            <div className="h-6 flex items-center text-[11px] text-slate-500">
-                              -
-                            </div>
-                          ) : (
-                            <div className="space-y-1">
-                              {allocs.map((a) => (
+                          <button
+                            type="button"
+                            {...tapProps(() =>
+                              setAllocManagerTarget({
+                                code: entry.code,
+                                draft: structuredClone(allocs),
+                              })
+                            )}
+                            className="w-full text-left space-y-1 rounded-md hover:bg-sky-500/10 px-1 -mx-1 py-0.5 -my-0.5 transition cursor-pointer"
+                            title={`點擊增刪或切換「${entry.code}」的請款品項與公式`}
+                          >
+                            {allocs.length === 0 ? (
+                              <div className="h-6 flex items-center text-[11px] text-slate-500 hover:text-sky-300">
+                                ＋ 掛載請款品項
+                              </div>
+                            ) : (
+                              allocs.map((a) => (
                                 <div
                                   key={a.id}
                                   className="h-6 leading-6 flex items-center text-[11px] font-semibold text-slate-200 whitespace-nowrap"
                                   title={a.quoteItemName}
                                 >
-                                  {a.quoteItemName}
+                                  {formatBillingDisplayName(a.quoteItemName)}
                                 </div>
-                              ))}
-                            </div>
-                          )}
+                              ))
+                            )}
+                          </button>
                         </td>
                       )}
 
@@ -1765,8 +1789,8 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                                   className="h-6 leading-6 px-2 rounded-md bg-slate-900/90 hover:bg-cyan-500/15 border border-slate-800 hover:border-cyan-400/50 font-mono text-[10.5px] text-cyan-200 flex items-center gap-1 transition select-none"
                                   title={`點擊調整 ${entry.code}「${a.quoteItemName}」計算公式`}
                                 >
-                                  <span className="text-slate-400 font-sans truncate max-w-[110px]">
-                                    {a.quoteItemName}：
+                                  <span className="text-slate-400 font-sans truncate max-w-[110px]" title={a.quoteItemName}>
+                                    {formatBillingDisplayName(a.quoteItemName)}：
                                   </span>
                                   <span>
                                     {FORMULA_EXPR[a.perimeterMode]}×{a.multiplier}
@@ -2358,6 +2382,174 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </div>
         );
       })()}
+
+      {/* Modal: Quick Switch Category for a Schedule Code */}
+      {catPickerCode &&
+        (() => {
+          const targetEntry = findScheduleEntry(scheduleDict, catPickerCode)?.entry;
+          if (!targetEntry) return null;
+          return (
+            <div
+              className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+              onClick={() => setCatPickerCode(null)}
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-cyan-500/45 shadow-2xl p-5 space-y-3.5 safe-bottom"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                      <Tag className="w-4 h-4 text-cyan-400 shrink-0" />
+                      切換「{targetEntry.code}」門窗分類
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      切換後將自動依目前報價單同步重算請款品項（不動歸戶與尺寸）
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCatPickerCode(null)}
+                    className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap gap-2 max-h-64 overflow-y-auto py-1">
+                  {allCategories.map((cat) => {
+                    const isCur = targetEntry.category === cat;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => {
+                          onUpdateEntry(targetEntry.code, { category: cat });
+                          setCatPickerCode(null);
+                        }}
+                        className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                          isCur
+                            ? 'bg-cyan-500 border-cyan-400 text-slate-950 shadow'
+                            : `${getCategoryBadgeClass(cat, customCategories)} hover:ring-1 hover:ring-cyan-400/70`
+                        }`}
+                      >
+                        {isCur ? `✓ ${cat}` : cat}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const code = targetEntry.code;
+                      setCatPickerCode(null);
+                      setCatPromptDraft('');
+                      setCatPromptTarget({ type: 'entry', code });
+                    }}
+                    className="px-3 py-1.5 rounded-xl border border-dashed border-orange-500/60 bg-orange-500/10 hover:bg-orange-500/20 text-orange-300 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    新增自訂分類
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* Modal: Direct Quote Allocations Editor for a Schedule Code */}
+      {allocManagerTarget &&
+        (() => {
+          const targetEntry = findScheduleEntry(scheduleDict, allocManagerTarget.code)?.entry;
+          if (!targetEntry) return null;
+          return (
+            <div
+              className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+              onClick={() => setAllocManagerTarget(null)}
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-sky-500/50 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col safe-bottom"
+              >
+                <div className="flex items-start justify-between gap-2 shrink-0">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                      <SlidersHorizontal className="w-4 h-4 text-sky-400 shrink-0" />
+                      編輯「{targetEntry.code}」請款品項
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      分類：{targetEntry.category}・尺寸 {targetEntry.width.toFixed(2)} ×{' '}
+                      {targetEntry.height.toFixed(2)} m（僅更新請款項目，不動歸戶與分類）
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAllocManagerTarget(null)}
+                    className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto pr-0.5">
+                  <QuoteAllocationsEditor
+                    allocations={allocManagerTarget.draft}
+                    width={targetEntry.width}
+                    height={targetEntry.height}
+                    category={targetEntry.category}
+                    billingItems={billingItems}
+                    mode="full"
+                    onChange={(next) =>
+                      setAllocManagerTarget((prev) => (prev ? { ...prev, draft: next } : null))
+                    }
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const defaults = buildDefaultAllocationsForCategory(
+                        targetEntry.category,
+                        billingItems,
+                        {
+                          isWetZone: isScheduleEntryWetZone(targetEntry),
+                          codePrefix: `alloc_${targetEntry.code}`,
+                        }
+                      );
+                      setAllocManagerTarget((prev) =>
+                        prev ? { ...prev, draft: defaults } : null
+                      );
+                    }}
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 text-xs font-bold cursor-pointer"
+                  >
+                    重設為報價單預設
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAllocManagerTarget(null)}
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateEntry(targetEntry.code, {
+                          quoteAllocations: allocManagerTarget.draft,
+                        });
+                        setAllocManagerTarget(null);
+                      }}
+                      className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                    >
+                      套用請款品項
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
       {/* Modal: Quick Add Custom Category from Dropdown */}
       {catPromptTarget && (

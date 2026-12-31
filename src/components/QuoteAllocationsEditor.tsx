@@ -6,6 +6,7 @@ import type {
   PerimeterMode,
   QuoteAllocation,
 } from '../types/project';
+import { formatBillingDisplayName } from '../utils/billingSources';
 import { roundTo } from '../utils/calcEngine';
 import {
   computeSingleAllocationMeasure,
@@ -106,7 +107,8 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
             const matchedItem =
               billingById.get(alloc.quoteItemId) ||
               billingItems.find((b) => b.name.trim() === alloc.quoteItemName.trim());
-            const displayName = matchedItem?.name || alloc.quoteItemName;
+            const rawDisplayName = matchedItem?.name || alloc.quoteItemName;
+            const displayName = formatBillingDisplayName(rawDisplayName);
             const unitPrice = matchedItem?.unit_price;
             const unitLabel = getAllocationMeasureUnit(
               alloc.perimeterMode,
@@ -127,7 +129,10 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
                 {/* Row 1: Item Name, Price & Remove */}
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
-                    <span className="text-xs font-bold text-white truncate max-w-[200px] sm:max-w-[260px]">
+                    <span
+                      className="text-xs font-bold text-white truncate max-w-[200px] sm:max-w-[260px]"
+                      title={rawDisplayName}
+                    >
                       {displayName}
                     </span>
                     {unitPrice != null && (
@@ -261,8 +266,8 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
           >
             <option value="">-- 請選擇報價單品項 --</option>
             {availableToAdd.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.name}（${b.unit_price}/{b.unit}）
+              <option key={b.id} value={b.id} title={b.name}>
+                {formatBillingDisplayName(b.name)}（${b.unit_price}/{b.unit}）
               </option>
             ))}
           </select>

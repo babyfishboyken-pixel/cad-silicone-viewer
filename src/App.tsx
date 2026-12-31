@@ -185,6 +185,7 @@ import {
   getEffectiveMarkerAllocations,
   isMarkerInWetSpace,
   isScheduleEntryWetZone,
+  syncAllocationsAfterBillingItemsUpdate,
 } from './utils/quoteAllocations';
 import { isPublicUnit } from './utils/geometry';
 import {
@@ -2999,6 +3000,18 @@ export function App() {
         ...(patch.category !== undefined ? { raw_category: undefined } : {}),
       };
 
+      // When category changes without explicit quoteAllocations, auto-rebuild allocations from current quote template
+      if (patch.category !== undefined && patch.quoteAllocations === undefined) {
+        nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
+          nextEntry.category,
+          prev.billing_items,
+          {
+            isWetZone: isScheduleEntryWetZone(nextEntry),
+            codePrefix: `alloc_${entryKey}`,
+          }
+        );
+      }
+
       const shouldClearCategoryOv = patch.category !== undefined;
       const shouldClearAllocsOv =
         patch.quoteAllocations !== undefined || patch.category !== undefined;
@@ -5544,13 +5557,27 @@ export function App() {
     updatedItem: BillingItemConfig,
     saveCloudImmediately = false
   ) => {
-    const nextWorkspace: WorkspaceState = {
+    const prevItem = workspace.billing_items.find((i) => i.id === updatedItem.id);
+    const sourceKeysChanged =
+      Boolean(updatedItem.kind.startsWith('cad_')) &&
+      prevItem !== undefined &&
+      (prevItem.enabled !== updatedItem.enabled ||
+        JSON.stringify([...(prevItem.source_keys || [])].sort()) !==
+          JSON.stringify([...(updatedItem.source_keys || [])].sort()));
+
+    let nextWorkspace: WorkspaceState = {
       ...workspace,
       updated_at: new Date().toISOString(),
       billing_items: workspace.billing_items.map((item) =>
         item.id === updatedItem.id ? updatedItem : item
       ),
     };
+
+    // Single source of truth: re-sync ONLY quote allocations when CAD billing source_keys or enabled changes
+    if (sourceKeysChanged) {
+      nextWorkspace = syncAllocationsAfterBillingItemsUpdate(nextWorkspace);
+    }
+
     setWorkspace(nextWorkspace);
     workspaceRef.current = nextWorkspace;
     markWorkspaceDirty();
@@ -6436,6 +6463,7 @@ export function App() {
             customCategories={customCategories}
             allCategories={allCategories}
             usedCategories={usedCategories}
+            billingItems={workspace.billing_items}
             onUpdateEntry={handleUpdateScheduleEntry}
             onAddEntry={handleAddScheduleEntry}
             onAddCustomCategory={handleAddCustomCategory}

@@ -27,6 +27,15 @@ function round2(n: number): number {
 }
 
 /**
+ * Strips parenthetical suffixes such as `(門框.玄關門...)` or `(一次)` for cleaner UI display
+ * while preserving the original raw name in data storage, template sync, and Excel exports.
+ */
+export function formatBillingDisplayName(rawName: string): string {
+  const cleaned = (rawName || '').replace(/\s*[（(][^）)]*[）)]\s*/g, '').trim();
+  return cleaned || (rawName || '').trim();
+}
+
+/**
  * Returns all selectable Chinese data sources with live computed values.
  */
 export function getAllBillingSourceOptions(
@@ -43,17 +52,136 @@ export function getAllBillingSourceOptions(
   );
 
   const options: BillingSourceOption[] = [
-    // Group 1: Door/Window meters & cai
+    // Group 1: Door/Window meters & cai (dry/wet granular first, legacy combined below)
+    {
+      key: 'room_win_ext_m',
+      label: '房間／落地鋁窗外框米數（四邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.room_win_ext_m,
+    },
+    {
+      key: 'room_win_int_m',
+      label: '房間／落地鋁窗室內側米數（四邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.room_win_int_m,
+    },
+    {
+      key: 'balcony_win_ext_m',
+      label: '工作陽台二次窗外框米數（四邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.balcony_win_ext_m,
+    },
+    {
+      key: 'balcony_win_int_m',
+      label: '工作陽台二次窗室內側米數（四邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.balcony_win_int_m,
+    },
+    {
+      key: 'smoke_win_ext_m',
+      label: '梯廳排煙窗外框米數（四邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.smoke_win_ext_m,
+    },
+    {
+      key: 'smoke_win_int_m',
+      label: '梯廳排煙窗室內側米數（四邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.smoke_win_int_m,
+    },
+    {
+      key: 'toilet_win_ext_m',
+      label: '廁所鋁窗外框米數（四邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.toilet_win_ext_m,
+    },
+    {
+      key: 'toilet_win_int_m',
+      label: '廁所鋁窗室內側米數（四邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.toilet_win_int_m,
+    },
+    {
+      key: 'balcony_door_ext_m',
+      label: '工作陽台三合一門外框米數（三邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.balcony_door_ext_m,
+    },
+    {
+      key: 'balcony_door_int_m',
+      label: '工作陽台三合一門室內側米數（三邊×1）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.balcony_door_int_m,
+    },
+    {
+      key: 'room_door_m',
+      label: '房間木門米數（三邊×2 雙面）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.room_door_m,
+    },
+    {
+      key: 'toilet_door_m',
+      label: '廁所木門米數（三邊×2 雙面）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.toilet_door_m,
+    },
+    {
+      key: 'kitchen_door_m',
+      label: '廚房木門米數（三邊×2 雙面）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.kitchen_door_m,
+    },
+    {
+      key: 'entry_door_m',
+      label: '玄關大門米數（三邊）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.entry_door_m,
+    },
+    {
+      key: 'fire_door_m',
+      label: '防火門米數（三邊）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.fire_door_m,
+    },
+    {
+      key: 'metal_frame_m',
+      label: '鐵製門窗／金屬門框米數',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.metal_frame_m,
+    },
+    {
+      key: 'elevator_door_m',
+      label: '電梯門米數（三邊）',
+      group: '門窗米數與才數',
+      unit: 'm',
+      value: cadMetrics.elevator_door_m,
+    },
     {
       key: 'alum_exterior_m',
-      label: '鋁門窗外牆米數（含三合一門外框）',
+      label: '鋁門窗外牆合併米數（全鋁窗＋三合一門）',
       group: '門窗米數與才數',
       unit: 'm',
       value: cadMetrics.alum_exterior_m,
     },
     {
       key: 'alum_interior_m',
-      label: '鋁門窗室內側米數',
+      label: '鋁門窗室內側合併米數（廁所窗／濕區）',
       group: '門窗米數與才數',
       unit: 'm',
       value: cadMetrics.alum_interior_m,
@@ -64,55 +192,6 @@ export function getAllBillingSourceOptions(
       group: '門窗米數與才數',
       unit: '才',
       value: cadMetrics.alum_cai,
-    },
-    {
-      key: 'toilet_door_m',
-      label: '廁所木門米數（室內側）',
-      group: '門窗米數與才數',
-      unit: 'm',
-      value: cadMetrics.toilet_door_m,
-    },
-    {
-      key: 'balcony_door_int_m',
-      label: '工作陽台三合一門室內側米數',
-      group: '門窗米數與才數',
-      unit: 'm',
-      value: cadMetrics.balcony_door_int_m,
-    },
-    {
-      key: 'room_door_m',
-      label: '房間木門米數（室內側）',
-      group: '門窗米數與才數',
-      unit: 'm',
-      value: cadMetrics.room_door_m,
-    },
-    {
-      key: 'entry_door_m',
-      label: '玄關大門米數',
-      group: '門窗米數與才數',
-      unit: 'm',
-      value: cadMetrics.entry_door_m,
-    },
-    {
-      key: 'fire_door_m',
-      label: '防火門米數',
-      group: '門窗米數與才數',
-      unit: 'm',
-      value: cadMetrics.fire_door_m,
-    },
-    {
-      key: 'metal_frame_m',
-      label: '金屬門框米數',
-      group: '門窗米數與才數',
-      unit: 'm',
-      value: cadMetrics.metal_frame_m,
-    },
-    {
-      key: 'kitchen_door_m',
-      label: '廚房門米數',
-      group: '門窗米數與才數',
-      unit: 'm',
-      value: cadMetrics.kitchen_door_m,
     },
     {
       key: 'wood_door_base_m',
@@ -190,10 +269,17 @@ export function getAllBillingSourceOptions(
     },
     {
       key: 'metal_frame_cnt',
-      label: '金屬門框樘數',
+      label: '鐵製門窗／金屬門框樘數',
       group: '門窗樘數',
       unit: '樘',
       value: cadMetrics.metal_frame_cnt,
+    },
+    {
+      key: 'elevator_door_cnt',
+      label: '電梯門樘數',
+      group: '門窗樘數',
+      unit: '樘',
+      value: cadMetrics.elevator_door_cnt,
     },
     {
       key: 'kitchen_door_cnt',
@@ -291,6 +377,28 @@ export function getBillingSourceValue(
       return cadMetrics?.alum_interior_m ?? 0;
     case 'alum_cai':
       return cadMetrics?.alum_cai ?? 0;
+    case 'room_win_ext_m':
+      return cadMetrics?.room_win_ext_m ?? 0;
+    case 'room_win_int_m':
+      return cadMetrics?.room_win_int_m ?? 0;
+    case 'balcony_win_ext_m':
+      return cadMetrics?.balcony_win_ext_m ?? 0;
+    case 'balcony_win_int_m':
+      return cadMetrics?.balcony_win_int_m ?? 0;
+    case 'smoke_win_ext_m':
+      return cadMetrics?.smoke_win_ext_m ?? 0;
+    case 'smoke_win_int_m':
+      return cadMetrics?.smoke_win_int_m ?? 0;
+    case 'toilet_win_ext_m':
+      return cadMetrics?.toilet_win_ext_m ?? 0;
+    case 'toilet_win_int_m':
+      return cadMetrics?.toilet_win_int_m ?? 0;
+    case 'balcony_door_ext_m':
+      return cadMetrics?.balcony_door_ext_m ?? 0;
+    case 'elevator_door_m':
+      return cadMetrics?.elevator_door_m ?? 0;
+    case 'elevator_door_cnt':
+      return cadMetrics?.elevator_door_cnt ?? 0;
     case 'toilet_door_m':
       return cadMetrics?.toilet_door_m ?? 0;
     case 'balcony_door_int_m':
@@ -345,17 +453,28 @@ export function getBillingSourceLabel(key: string): string {
   if (key.startsWith('custom_ext_m::')) return `${key.slice('custom_ext_m::'.length)}單面外框米數`;
   if (key.startsWith('custom_cnt::')) return `${key.slice('custom_cnt::'.length)}樘數`;
   const labels: Record<string, string> = {
-    alum_exterior_m: '鋁門窗外牆米數',
-    alum_interior_m: '鋁門窗室內側米數',
+    alum_exterior_m: '鋁門窗外牆合併米數',
+    alum_interior_m: '鋁門窗室內側合併米數',
     alum_cai: '鋁門窗拆紙才數',
+    room_win_ext_m: '房間／落地鋁窗外框',
+    room_win_int_m: '房間／落地鋁窗室內側',
+    balcony_win_ext_m: '工作陽台二次窗外框',
+    balcony_win_int_m: '工作陽台二次窗室內側',
+    smoke_win_ext_m: '梯廳排煙窗外框',
+    smoke_win_int_m: '梯廳排煙窗室內側',
+    toilet_win_ext_m: '廁所鋁窗外框',
+    toilet_win_int_m: '廁所鋁窗室內側',
+    balcony_door_ext_m: '工作陽台三合一門外框',
+    elevator_door_m: '電梯門米數',
+    elevator_door_cnt: '電梯門樘數',
     toilet_door_m: '廁所木門米數',
-    balcony_door_int_m: '工作陽台三合一門室內側米數',
+    balcony_door_int_m: '工作陽台三合一門室內側',
     room_door_m: '房間木門米數',
     bath_kitchen_m: '浴廚室內門米數',
     entry_door_m: '玄關大門米數',
     fire_door_m: '防火門米數',
-    metal_frame_m: '金屬門框米數',
-    kitchen_door_m: '廚房門米數',
+    metal_frame_m: '鐵製門窗／金屬門框米數',
+    kitchen_door_m: '廚房木門米數',
     wood_door_base_m: '木門框底座總寬',
     wood_door_cnt: '木門總樘數',
     toilet_door_cnt: '廁所木門樘數',
@@ -363,8 +482,8 @@ export function getBillingSourceLabel(key: string): string {
     balcony_door_cnt: '工作陽台三合一門樘數',
     entry_door_cnt: '玄關大門樘數',
     fire_door_cnt: '防火門樘數',
-    metal_frame_cnt: '金屬門框樘數',
-    kitchen_door_cnt: '廚房門樘數',
+    metal_frame_cnt: '鐵製門窗／金屬門框樘數',
+    kitchen_door_cnt: '廚房木門樘數',
     total_baths: '總浴廁數',
     total_units: '總戶數',
     total_kitchens: '總廚房數',
@@ -568,19 +687,31 @@ function buildSourceBreakdownLine(
     };
   }
   if (sourceKey === 'metal_frame_m' || sourceKey === 'metal_frame_cnt') {
-    const rows = matrix_rows.filter(
-      (r) => r.category === '鐵製門窗' || r.category === '電梯門'
-    );
+    const rows = matrix_rows.filter((r) => r.category === '鐵製門窗');
     const s = summarizeCodes(rows, (r) =>
       sourceKey === 'metal_frame_cnt' ? r.total_qty : r.total_m
     );
     return {
-      label: sourceKey === 'metal_frame_cnt' ? '鐵製門窗／電梯門（樘數）' : '鐵製門窗／電梯門',
+      label: sourceKey === 'metal_frame_cnt' ? '鐵製門窗／金屬門框（樘數）' : '鐵製門窗／金屬門框',
       detail: s.codesText,
       valueText:
         sourceKey === 'metal_frame_cnt'
           ? `${cad_metrics.metal_frame_cnt.toLocaleString()} 樘`
           : `${cad_metrics.metal_frame_m.toLocaleString()} 米`,
+    };
+  }
+  if (sourceKey === 'elevator_door_m' || sourceKey === 'elevator_door_cnt') {
+    const rows = matrix_rows.filter((r) => r.category === '電梯門');
+    const s = summarizeCodes(rows, (r) =>
+      sourceKey === 'elevator_door_cnt' ? r.total_qty : r.total_m
+    );
+    return {
+      label: sourceKey === 'elevator_door_cnt' ? '電梯門（樘數）' : '電梯門',
+      detail: s.codesText,
+      valueText:
+        sourceKey === 'elevator_door_cnt'
+          ? `${cad_metrics.elevator_door_cnt.toLocaleString()} 樘`
+          : `${cad_metrics.elevator_door_m.toLocaleString()} 米`,
     };
   }
   if (sourceKey === 'kitchen_door_m' || sourceKey === 'kitchen_door_cnt') {

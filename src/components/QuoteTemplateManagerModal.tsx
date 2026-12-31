@@ -32,6 +32,7 @@ import {
 } from '../utils/pdfQuoteParser';
 import {
   autoMatchQuoteItemSource,
+  BUILTIN_QUOTE_TEMPLATES,
   createBlankQuoteTemplateItem,
   EQUIPMENT_LINK_LABELS,
   formatQuoteItemSourceSummary,
@@ -841,6 +842,35 @@ export const QuoteTemplateManagerModal: React.FC<QuoteTemplateManagerModalProps>
                         <Copy className="w-3 h-3" />
                         複製範本
                       </button>
+                      {BUILTIN_QUOTE_TEMPLATES.some((b) => b.id === draft.id) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const builtin = BUILTIN_QUOTE_TEMPLATES.find((b) => b.id === draft.id);
+                            if (!builtin) return;
+                            updateDraft((p) => ({
+                              ...p,
+                              items: p.items.map((it) => {
+                                const bItem = builtin.items.find(
+                                  (bi) => bi.id === it.id || bi.name.trim() === it.name.trim()
+                                );
+                                if (!bItem) return it;
+                                return {
+                                  ...it,
+                                  source_mode: bItem.source_mode,
+                                  source_keys: [...bItem.source_keys],
+                                  equipment_link: bItem.equipment_link,
+                                };
+                              }),
+                            }));
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-[11px] font-semibold inline-flex items-center gap-1"
+                          title="將此內建範本各品項的資料來源還原為最新預設乾／濕配對（保留你修改過的單價與名稱）"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          還原內建預設來源
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={templates.length <= 1}

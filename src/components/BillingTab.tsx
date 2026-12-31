@@ -33,6 +33,7 @@ import type {
   ScheduleEntry,
 } from '../types/project';
 import {
+  formatBillingDisplayName,
   getAllBillingSourceOptions,
   getBillingSourceLabel,
   getBillingSourceValue,
@@ -256,39 +257,10 @@ export const BillingTab: React.FC<BillingTabProps> = ({
     return groups;
   }, [allSourceOptions]);
 
-  // Live preview for the currently edited item inside the bottom drawer
+  // Live preview for the currently edited item inside the bottom drawer.
+  // Always evaluate directly from editingItem.source_keys / manual_qty_override so preview === saved result!
   const draftPreview = useMemo(() => {
     if (!editingItem) return null;
-    const sheet = computed.item_sheets[editingItem.id];
-    if (
-      sheet &&
-      !sheet.isEquipment &&
-      editingItem.manual_qty_override == null &&
-      sheet.cadRows.length > 0
-    ) {
-      const rawQty = sheet.totalMeasure;
-      const loss =
-        Number.isFinite(editingItem.loss_factor) && editingItem.loss_factor > 0
-          ? editingItem.loss_factor
-          : 1;
-      const effectiveQty = roundTo(rawQty * loss, 2);
-      const amount = Math.round(effectiveQty * (editingItem.unit_price || 0));
-      return {
-        id: editingItem.id,
-        name: editingItem.name,
-        category_group: editingItem.category_group,
-        kind: editingItem.kind,
-        unit: editingItem.unit,
-        formula: editingItem.formula,
-        raw_qty: rawQty,
-        loss_factor: loss,
-        effective_qty: effectiveQty,
-        unit_price: editingItem.unit_price || 0,
-        amount,
-        responsibility: editingItem.responsibility,
-        note: editingItem.note || '',
-      };
-    }
     return evaluateBillingItem(
       editingItem,
       computed.space_bases,
@@ -297,7 +269,6 @@ export const BillingTab: React.FC<BillingTabProps> = ({
     );
   }, [
     editingItem,
-    computed.item_sheets,
     computed.space_bases,
     computed.formula_scope,
     computed.cad_metrics,
@@ -465,7 +436,9 @@ export const BillingTab: React.FC<BillingTabProps> = ({
               >
                 {idx + 2}.
               </span>
-              <span className="max-w-[140px] truncate">{item.name}</span>
+              <span className="max-w-[140px] truncate" title={item.name}>
+                {formatBillingDisplayName(item.name)}
+              </span>
               {row && row.effective_qty > 0 && (
                 <span
                   className={`text-[10px] font-mono px-1.5 py-0.5 rounded-full ${
@@ -533,8 +506,11 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                                 <span className="font-mono text-[10px] text-slate-500">
                                   {idx + 1}.
                                 </span>
-                                <span className="font-bold text-slate-100 text-xs sm:text-[13px] leading-snug group-hover:text-sky-200 transition">
-                                  {item.name}
+                                <span
+                                  className="font-bold text-slate-100 text-xs sm:text-[13px] leading-snug group-hover:text-sky-200 transition"
+                                  title={item.name}
+                                >
+                                  {formatBillingDisplayName(item.name)}
                                 </span>
                                 {cadRowCount > 0 && (
                                   <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30 whitespace-nowrap">
@@ -694,8 +670,11 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                     >
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-xs sm:text-[13px] font-bold text-slate-300 line-through decoration-slate-500">
-                            {item.name}
+                          <span
+                            className="text-xs sm:text-[13px] font-bold text-slate-300 line-through decoration-slate-500"
+                            title={item.name}
+                          >
+                            {formatBillingDisplayName(item.name)}
                           </span>
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
                             {item.category_group}
@@ -762,8 +741,8 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                 回總表
               </button>
               <div className="min-w-0">
-                <h3 className="text-sm font-extrabold text-white truncate">
-                  {activeDetailSheet.itemName}
+                <h3 className="text-sm font-extrabold text-white truncate" title={activeDetailSheet.itemName}>
+                  {formatBillingDisplayName(activeDetailSheet.itemName)}
                 </h3>
                 <div className="text-[11px] text-slate-400 font-mono">
                   合計 {activeDetailSheet.effectiveQty.toLocaleString()} {activeDetailSheet.unit} × $
@@ -1017,7 +996,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             ) : (
               <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-950/60 p-8 text-center space-y-2">
                 <div className="text-sm font-bold text-slate-300">
-                  目前沒有門窗掛載「{activeDetailSheet.itemName}」
+                  目前沒有門窗掛載「{formatBillingDisplayName(activeDetailSheet.itemName)}」
                 </div>
                 <p className="text-xs text-slate-500">
                   可至「標準層」點擊任一門窗標點，或至「鋁門窗細項」展開門窗編號列，點擊「＋ 掛載其他請款品項」加入此品項。
@@ -1063,8 +1042,8 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                     <tbody>
                       <tr className="whitespace-nowrap">
                         <td className="sticky left-0 z-10 bg-slate-950 py-3 pl-3 pr-2.5 border-r border-slate-800/80">
-                          <div className="font-bold text-white">
-                            {activeDetailSheet.equipmentRow.name}
+                          <div className="font-bold text-white" title={activeDetailSheet.equipmentRow.name}>
+                            {formatBillingDisplayName(activeDetailSheet.equipmentRow.name)}
                           </div>
                           <div className="text-[10.5px] text-slate-400 mt-0.5">
                             {activeDetailSheet.equipmentRow.description}
@@ -1153,10 +1132,11 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                   {editingItem.category_group} · 現場即時試算編輯
                 </div>
                 <input
-                  value={editingItem.name}
+                  value={formatBillingDisplayName(editingItem.name)}
                   onChange={(e) =>
                     setEditingItem({ ...editingItem, name: e.target.value })
                   }
+                  title={editingItem.name}
                   className="mt-0.5 w-full bg-transparent text-base font-extrabold text-white focus:outline-none focus:border-b focus:border-sky-400"
                 />
               </div>
@@ -1430,6 +1410,9 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                           );
                         })()}
                       </div>
+                      <p className="text-[10.5px] text-slate-400">
+                        套用後將同步更新門窗請款掛載（只覆蓋請款項目，不影響歸戶、分類與尺寸）
+                      </p>
                     </>
                   )}
                 </div>
@@ -2052,7 +2035,11 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             const sheet = computed.item_sheets[pendingDeleteItem.id];
             return (
               <>
-                確定要永久移除「<strong className="text-white">{pendingDeleteItem.name}</strong>」
+                確定要永久移除「
+                <strong className="text-white" title={pendingDeleteItem.name}>
+                  {formatBillingDisplayName(pendingDeleteItem.name)}
+                </strong>
+                」
                 {sheet && (
                   <>
                     （<span className="font-mono font-bold text-amber-300">
