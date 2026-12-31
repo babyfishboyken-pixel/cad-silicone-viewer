@@ -340,6 +340,13 @@ export interface AiPreReviewAppliedChange {
   extra_meta?: Record<string, unknown>;
 }
 
+export interface AiPreReviewCandidateOption {
+  label: string;
+  value: unknown;
+  field?: string;
+  description?: string;
+}
+
 export interface AiPreReviewPendingItem {
   id: string;
   scope:
@@ -363,7 +370,10 @@ export interface AiPreReviewPendingItem {
   reason: string;
   confidence: string;
   conflict_with_human?: boolean;
-  status: 'pending' | 'applied' | 'dismissed';
+  status: 'pending' | 'applied' | 'dismissed' | 'acknowledged';
+  acknowledged_note?: string;
+  resolved_value_label?: string;
+  candidate_options?: AiPreReviewCandidateOption[];
   group_key?: string;
   group_label?: string;
   needs_allocation_resync?: boolean;

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowLeft,
+  Check,
   CheckCircle2,
   CloudOff,
   LayoutGrid,
@@ -15,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { AiAuditCenterDrawer } from './components/AiAuditCenterDrawer';
-import { AiPreReviewPage } from './components/AiPreReviewPage';
+import { AiPreReviewPage, type PreReviewJumpFloorOptions } from './components/AiPreReviewPage';
 import { BillingTab, type AllocationRuleUpdateParams } from './components/BillingTab';
 import type { HotspotAllocationToggleParams } from './components/BillingHotspotDrawer';
 import { DwgImportModal, type DwgBatchImportResult } from './components/DwgImportModal';
@@ -78,6 +80,8 @@ import {
 import type { DimensionCheckResponse } from './types/audit';
 import type {
   AiAuditDecision,
+  AiPreReviewAppliedChange,
+  AiPreReviewCandidateOption,
   BathroomMarker,
   BillingItemConfig,
   BlockDefinition,
@@ -236,6 +240,16 @@ export function App() {
   const [preReviewMemoryRules, setPreReviewMemoryRules] = useState<ReviewMemoryRule[]>([]);
   const [preReviewMemoryBusy, setPreReviewMemoryBusy] = useState(false);
   const lastPreReviewPollAtRef = useRef<number>(0);
+  const [preReviewReturnContext, setPreReviewReturnContext] = useState<{
+    itemId?: string;
+    targetLabel: string;
+    floorId?: string;
+    highlightCode?: string | null;
+    duplicateMarkerIds?: string[];
+    scrollY?: number;
+  } | null>(null);
+  const preReviewReturnContextRef = useRef(preReviewReturnContext);
+  preReviewReturnContextRef.current = preReviewReturnContext;
 
   const appViewRef = useRef<AppView>(appView);
   appViewRef.current = appView;
@@ -1256,6 +1270,7 @@ export function App() {
             floorId: firstStdId,
             inspectFloorId: null,
             modal: null,
+            preReview: true,
           });
         } else {
           pushNavState({
@@ -1265,6 +1280,7 @@ export function App() {
             floorId: firstStdId,
             inspectFloorId: null,
             modal: null,
+            preReview: true,
           });
         }
       } else {
@@ -1520,7 +1536,9 @@ export function App() {
         const stdFls = getStandardFloors(workspaceRef.current).filter((f) => f.enabled);
         const targetStdId = stdFls[0]?.id ?? null;
         setActiveStandardFloorId(targetStdId);
-        setShowPreReviewPage(workspaceRef.current.ai_pre_review_report?.status === 'ready');
+        const wantPreReview = workspaceRef.current.ai_pre_review_report?.status === 'ready';
+        setShowPreReviewPage(wantPreReview);
+        setPreReviewReturnContext(null);
         setAppView('workspace');
         pushNavState({
           kind: 'workspace',
@@ -1529,6 +1547,7 @@ export function App() {
           floorId: targetStdId,
           inspectFloorId: null,
           modal: null,
+          preReview: wantPreReview,
         });
       }
     } finally {
@@ -1550,6 +1569,7 @@ export function App() {
   const handleSelectWorkspaceTab = (nextTab: ActiveTab) => {
     setActiveTab(nextTab);
     setInspectFloorId(null);
+    setShowPreReviewPage(false);
     pushNavState({
       kind: 'workspace',
       projectId: activeLoadedProjectKeyRef.current,
@@ -1557,6 +1577,7 @@ export function App() {
       floorId: activeStandardFloor?.id ?? activeStandardFloorId,
       inspectFloorId: null,
       modal: null,
+      preReview: false,
     });
   };
 
@@ -1593,6 +1614,147 @@ export function App() {
     }
   };
 
+  const openPreReviewPage = () => {
+    setInspectFloorId(null);
+    setJumpHighlightCode(null);
+    setShowPreReviewPage(true);
+    pushNavState({
+      kind: 'workspace',
+      projectId: activeLoadedProjectKeyRef.current,
+      step: activeTab,
+      floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+      inspectFloorId: null,
+      modal: null,
+      preReview: true,
+    });
+  };
+
+  const closePreReviewPage = () => {
+    setShowPreReviewPage(false);
+    setPreReviewReturnContext(null);
+    pushNavState({
+      kind: 'workspace',
+      projectId: activeLoadedProjectKeyRef.current,
+      step: activeTab,
+      floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+      inspectFloorId: null,
+      modal: null,
+      preReview: false,
+    });
+  };
+
+  const handleReturnToPreReview = () => {
+    const savedY = preReviewReturnContextRef.current?.scrollY ?? 0;
+    setInspectFloorId(null);
+    setJumpHighlightCode(null);
+    setPreReviewReturnContext(null);
+    setShowPreReviewPage(true);
+    replaceNavState({
+      kind: 'workspace',
+      projectId: activeLoadedProjectKeyRef.current,
+      step: activeTab,
+      floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+      inspectFloorId: null,
+      modal: null,
+      preReview: true,
+    });
+    if (savedY > 0) {
+      window.requestAnimationFrame(() => window.scrollTo(0, savedY));
+    }
+  };
+
+  const handleJumpFromPreReviewToFloor = (
+    floorId: string,
+    opts?: PreReviewJumpFloorOptions
+  ) => {
+    const scrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+    const flName = allWorkspaceFloors.find((f) => f.id === floorId)?.name || floorId;
+    setPreReviewReturnContext({
+      itemId: opts?.itemId,
+      targetLabel: opts?.targetLabel || flName,
+      floorId,
+      highlightCode: opts?.highlightCode ?? null,
+      duplicateMarkerIds: opts?.duplicateMarkerIds,
+      scrollY,
+    });
+    setJumpHighlightCode(opts?.highlightCode || null);
+    if (!currentHistoryStateRef.current.preReview) {
+      replaceNavState({
+        kind: 'workspace',
+        projectId: activeLoadedProjectKeyRef.current,
+        step: activeTab,
+        floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+        inspectFloorId: null,
+        modal: null,
+        preReview: true,
+      });
+    }
+    setShowPreReviewPage(false);
+    const isStd = standardFloors.some((f) => f.id === floorId);
+    if (isStd) {
+      setActiveStandardFloorId(floorId);
+      setActiveTab('map');
+      setInspectFloorId(null);
+      pushNavState({
+        kind: 'workspace',
+        projectId: activeLoadedProjectKeyRef.current,
+        step: 'map',
+        floorId,
+        inspectFloorId: null,
+        modal: null,
+        preReview: false,
+      });
+    } else {
+      setInspectFloorId(floorId);
+      pushNavState({
+        kind: 'workspace',
+        projectId: activeLoadedProjectKeyRef.current,
+        step: activeTab,
+        floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+        inspectFloorId: floorId,
+        modal: null,
+        preReview: false,
+      });
+    }
+  };
+
+  const handleJumpFromPreReviewToStep = (
+    tab: ActiveTab,
+    opts?: { itemId?: string; targetLabel?: string; highlightCode?: string | null }
+  ) => {
+    const scrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+    setPreReviewReturnContext({
+      itemId: opts?.itemId,
+      targetLabel: opts?.targetLabel || 'AI 預審核對項目',
+      highlightCode: opts?.highlightCode ?? null,
+      scrollY,
+    });
+    setJumpHighlightCode(opts?.highlightCode || null);
+    if (!currentHistoryStateRef.current.preReview) {
+      replaceNavState({
+        kind: 'workspace',
+        projectId: activeLoadedProjectKeyRef.current,
+        step: activeTab,
+        floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+        inspectFloorId: null,
+        modal: null,
+        preReview: true,
+      });
+    }
+    setShowPreReviewPage(false);
+    setInspectFloorId(null);
+    setActiveTab(tab);
+    pushNavState({
+      kind: 'workspace',
+      projectId: activeLoadedProjectKeyRef.current,
+      step: tab,
+      floorId: activeStandardFloor?.id ?? activeStandardFloorId,
+      inspectFloorId: null,
+      modal: null,
+      preReview: false,
+    });
+  };
+
   // Browser / Mobile / PWA Hardware Back Navigation (popstate)
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1618,6 +1780,8 @@ export function App() {
         closeAllModalsState();
         setInspectFloorId(null);
         setJumpHighlightCode(null);
+        setShowPreReviewPage(false);
+        setPreReviewReturnContext(null);
         setAppView('lobby');
         return;
       }
@@ -1653,6 +1817,8 @@ export function App() {
         if (raw.kind === 'lobby') {
           setInspectFloorId(null);
           setJumpHighlightCode(null);
+          setShowPreReviewPage(false);
+          setPreReviewReturnContext(null);
           setAppView('lobby');
           return;
         }
@@ -1677,6 +1843,16 @@ export function App() {
             setInspectFloorId(raw.inspectFloorId);
           } else {
             setInspectFloorId(null);
+          }
+
+          const wantPreReview = Boolean(raw.preReview);
+          setShowPreReviewPage(wantPreReview);
+          if (wantPreReview) {
+            const savedY = preReviewReturnContextRef.current?.scrollY ?? 0;
+            setPreReviewReturnContext(null);
+            if (savedY > 0) {
+              window.requestAnimationFrame(() => window.scrollTo(0, savedY));
+            }
           }
 
           setAppView('workspace');
@@ -4010,6 +4186,68 @@ export function App() {
     );
   };
 
+  const restoreExtraMetaOnRevert = (
+    ws: WorkspaceState,
+    chg: AiPreReviewAppliedChange
+  ): WorkspaceState => {
+    const rawOverrides = chg.extra_meta?.previous_marker_overrides;
+    if (!Array.isArray(rawOverrides) || rawOverrides.length === 0) return ws;
+    const byFloor = new Map<
+      string,
+      Array<{
+        marker_id: string;
+        override_category?: DoorCategory;
+        override_quote_allocations?: QuoteAllocation[];
+      }>
+    >();
+    for (const item of rawOverrides) {
+      if (!item || typeof item !== 'object') continue;
+      const o = item as {
+        floor_id?: string;
+        marker_id?: string;
+        override_category?: DoorCategory;
+        override_quote_allocations?: QuoteAllocation[];
+      };
+      if (!o.floor_id || !o.marker_id) continue;
+      const arr = byFloor.get(o.floor_id) || [];
+      arr.push({
+        marker_id: o.marker_id,
+        override_category: o.override_category,
+        override_quote_allocations: o.override_quote_allocations,
+      });
+      byFloor.set(o.floor_id, arr);
+    }
+    const patchFl = (fl: FloorPlanData): FloorPlanData => {
+      const list = byFloor.get(fl.id);
+      if (!list) return fl;
+      const ovMap = new Map(list.map((x) => [x.marker_id, x]));
+      return {
+        ...fl,
+        markers: fl.markers.map((m) => {
+          const ov = ovMap.get(m.id);
+          if (!ov) return m;
+          const nextM: FloorMarker = { ...m };
+          if (ov.override_category !== undefined) {
+            nextM.override_category = ov.override_category;
+          } else {
+            delete nextM.override_category;
+          }
+          if (ov.override_quote_allocations !== undefined) {
+            nextM.override_quote_allocations = ov.override_quote_allocations;
+          } else {
+            delete nextM.override_quote_allocations;
+          }
+          return nextM;
+        }),
+      };
+    };
+    return withSyncedFloors(
+      ws,
+      getStandardFloors(ws).map(patchFl),
+      ws.non_standard_floors.map(patchFl)
+    );
+  };
+
   const handleRevertAppliedChange = (changeId: string) => {
     const curTarget = workspaceRef.current.ai_pre_review_report?.applied_changes.find(
       (c) => c.id === changeId && !c.reverted
@@ -4019,7 +4257,7 @@ export function App() {
       if (!report) return prev;
       const target = report.applied_changes.find((c) => c.id === changeId && !c.reverted);
       if (!target) return prev;
-      const patched = applyFieldChangeToWorkspace(
+      let patched = applyFieldChangeToWorkspace(
         prev,
         target.scope,
         target.floor_id,
@@ -4032,6 +4270,11 @@ export function App() {
           extraMeta: target.extra_meta,
         }
       );
+      patched = restoreExtraMetaOnRevert(patched, target);
+      const fromPendingId =
+        typeof target.extra_meta?.from_pending_id === 'string'
+          ? target.extra_meta.from_pending_id
+          : null;
       return {
         ...patched,
         ai_pre_review_report: {
@@ -4039,6 +4282,13 @@ export function App() {
           applied_changes: report.applied_changes.map((c) =>
             c.id === changeId ? { ...c, reverted: true } : c
           ),
+          pending_items: fromPendingId
+            ? report.pending_items.map((p) =>
+                p.id === fromPendingId
+                  ? { ...p, status: 'pending', resolved_value_label: undefined }
+                  : p
+              )
+            : report.pending_items,
         },
       };
     });
@@ -4066,6 +4316,7 @@ export function App() {
       const report = prev.ai_pre_review_report;
       if (!report) return prev;
       let acc = prev;
+      const reopenedPendingIds = new Set<string>();
       for (const chg of report.applied_changes) {
         if (idSet.has(chg.id) && !chg.reverted) {
           acc = applyFieldChangeToWorkspace(
@@ -4081,6 +4332,10 @@ export function App() {
               extraMeta: chg.extra_meta,
             }
           );
+          acc = restoreExtraMetaOnRevert(acc, chg);
+          if (typeof chg.extra_meta?.from_pending_id === 'string') {
+            reopenedPendingIds.add(chg.extra_meta.from_pending_id);
+          }
         }
       }
       return {
@@ -4090,6 +4345,14 @@ export function App() {
           applied_changes: report.applied_changes.map((c) =>
             idSet.has(c.id) ? { ...c, reverted: true } : c
           ),
+          pending_items:
+            reopenedPendingIds.size > 0
+              ? report.pending_items.map((p) =>
+                  reopenedPendingIds.has(p.id)
+                    ? { ...p, status: 'pending', resolved_value_label: undefined }
+                    : p
+                )
+              : report.pending_items,
         },
       };
     });
@@ -4112,6 +4375,7 @@ export function App() {
       const report = prev.ai_pre_review_report;
       if (!report) return prev;
       let acc = prev;
+      const reopenedPendingIds = new Set<string>();
       for (const chg of report.applied_changes) {
         if (!chg.reverted) {
           acc = applyFieldChangeToWorkspace(
@@ -4127,6 +4391,10 @@ export function App() {
               extraMeta: chg.extra_meta,
             }
           );
+          acc = restoreExtraMetaOnRevert(acc, chg);
+          if (typeof chg.extra_meta?.from_pending_id === 'string') {
+            reopenedPendingIds.add(chg.extra_meta.from_pending_id);
+          }
         }
       }
       return {
@@ -4134,6 +4402,14 @@ export function App() {
         ai_pre_review_report: {
           ...report,
           applied_changes: report.applied_changes.map((c) => ({ ...c, reverted: true })),
+          pending_items:
+            reopenedPendingIds.size > 0
+              ? report.pending_items.map((p) =>
+                  reopenedPendingIds.has(p.id)
+                    ? { ...p, status: 'pending', resolved_value_label: undefined }
+                    : p
+                )
+              : report.pending_items,
         },
       };
     });
@@ -4239,6 +4515,265 @@ export function App() {
         ? `✓ 已整組套用 ${idSet.size} 筆 AI 建議`
         : `已整組保留 ${idSet.size} 筆原狀`
     );
+  };
+
+  const handleApplyPendingCandidate = (
+    itemId: string,
+    option: AiPreReviewCandidateOption
+  ) => {
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      const item = report.pending_items.find((p) => p.id === itemId && p.status === 'pending');
+      if (!item) return prev;
+
+      const targetField = option.field || (item.scope === 'schedule' ? 'category' : item.field);
+      // Hard guard: never mutate contract unit_price via AI pre-review
+      if ((item.scope === 'equipment' || item.scope === 'billing') && targetField === 'unit_price') {
+        return prev;
+      }
+
+      if (item.scope === 'schedule' && targetField === 'category' && item.target_id) {
+        const found = findScheduleEntry(prev.schedule_dict, item.target_id);
+        if (!found) return prev;
+        const normCode = normalizeCode(item.target_id);
+        const prevCat = found.entry.category;
+        const prevAllocs = found.entry.quoteAllocations
+          ? [...found.entry.quoteAllocations]
+          : undefined;
+        const nextCat = String(option.value) as DoorCategory;
+        const rebuiltAllocs = buildDefaultAllocationsForCategory(nextCat, prev.billing_items, {
+          isWetZone: isScheduleEntryWetZone(found.entry),
+          codePrefix: `alloc_${found.key}`,
+        });
+
+        const prevMarkerOverrides: Array<{
+          floor_id: string;
+          marker_id: string;
+          override_category?: DoorCategory;
+          override_quote_allocations?: QuoteAllocation[];
+        }> = [];
+        const clearMarkerOverrides = (fl: FloorPlanData): FloorPlanData => {
+          let changed = false;
+          const nextMarkers = fl.markers.map((m) => {
+            if (normalizeCode(m.code) !== normCode) return m;
+            if (m.override_category === undefined && m.override_quote_allocations === undefined) {
+              return m;
+            }
+            changed = true;
+            prevMarkerOverrides.push({
+              floor_id: fl.id,
+              marker_id: m.id,
+              override_category: m.override_category,
+              override_quote_allocations: m.override_quote_allocations
+                ? [...m.override_quote_allocations]
+                : undefined,
+            });
+            const copyM: FloorMarker = { ...m };
+            delete copyM.override_category;
+            delete copyM.override_quote_allocations;
+            return copyM;
+          });
+          return changed ? { ...fl, markers: nextMarkers } : fl;
+        };
+
+        const nextStd = getStandardFloors(prev).map(clearMarkerOverrides);
+        const nextNonStd = prev.non_standard_floors.map(clearMarkerOverrides);
+        const nextWs = withSyncedFloors(
+          {
+            ...prev,
+            schedule_dict: {
+              ...prev.schedule_dict,
+              [found.key]: {
+                ...found.entry,
+                category: nextCat,
+                quoteAllocations: rebuiltAllocs,
+              },
+            },
+          },
+          nextStd,
+          nextNonStd
+        );
+
+        const newChange: AiPreReviewAppliedChange = {
+          id: `ai_cand_${Date.now()}`,
+          scope: 'schedule',
+          target_id: item.target_id,
+          target_label: item.target_label,
+          field: 'category',
+          previous_value: prevCat,
+          new_value: option.value,
+          reason: `使用者於預審確認頁統一拍板為「${option.label}」${
+            prevMarkerOverrides.length > 0
+              ? `（同步統一 ${prevMarkerOverrides.length} 處跨層覆寫）`
+              : ''
+          }`,
+          confidence: 'user',
+          reverted: false,
+          group_key: 'user::resolved_conflicts',
+          group_label: '已人工拍板項目（支援單筆還原）',
+          needs_allocation_resync: true,
+          previous_quote_allocations: prevAllocs,
+          extra_meta: {
+            previous_marker_overrides: prevMarkerOverrides,
+            from_pending_id: item.id,
+          },
+        };
+
+        return {
+          ...nextWs,
+          ai_pre_review_report: {
+            ...report,
+            applied_changes: [newChange, ...report.applied_changes],
+            pending_items: report.pending_items.map((p) =>
+              p.id === itemId
+                ? { ...p, status: 'applied', resolved_value_label: option.label }
+                : p
+            ),
+          },
+        };
+      }
+
+      const patched = applyFieldChangeToWorkspace(
+        prev,
+        item.scope,
+        item.floor_id,
+        item.target_id,
+        targetField,
+        option.value,
+        { extraMeta: item.extra_meta }
+      );
+      const newChange: AiPreReviewAppliedChange = {
+        id: `ai_cand_${Date.now()}`,
+        scope: item.scope,
+        floor_id: item.floor_id,
+        target_id: item.target_id,
+        target_label: item.target_label,
+        field: targetField,
+        previous_value: item.current_value,
+        new_value: option.value,
+        reason: `使用者於預審確認頁統一拍板為「${option.label}」`,
+        confidence: 'user',
+        reverted: false,
+        group_key: 'user::resolved_conflicts',
+        group_label: '已人工拍板項目（支援單筆還原）',
+        extra_meta: { from_pending_id: item.id },
+      };
+      return {
+        ...patched,
+        ai_pre_review_report: {
+          ...report,
+          applied_changes: [newChange, ...report.applied_changes],
+          pending_items: report.pending_items.map((p) =>
+            p.id === itemId
+              ? { ...p, status: 'applied', resolved_value_label: option.label }
+              : p
+          ),
+        },
+      };
+    });
+    showToast('success', `✓ 已統一套用「${option.label}」（可於「AI 已自動調整」單筆還原）`);
+  };
+
+  const handleAcknowledgePendingItem = (itemId: string, note?: string) => {
+    const cleanNote = note?.trim() || undefined;
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      return {
+        ...prev,
+        ai_pre_review_report: {
+          ...report,
+          pending_items: report.pending_items.map((p) =>
+            p.id === itemId
+              ? {
+                  ...p,
+                  status: 'acknowledged',
+                  acknowledged_note: cleanNote,
+                }
+              : p
+          ),
+        },
+      };
+    });
+    showToast('success', '✓ 已標記為「已人工確認」');
+  };
+
+  const handleReopenPendingItem = (itemId: string) => {
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      return {
+        ...prev,
+        ai_pre_review_report: {
+          ...report,
+          pending_items: report.pending_items.map((p) =>
+            p.id === itemId
+              ? {
+                  ...p,
+                  status: 'pending',
+                  acknowledged_note: undefined,
+                }
+              : p
+          ),
+        },
+      };
+    });
+    showToast('info', '已將該項目改回「待確認」');
+  };
+
+  const handleIgnoreDuplicateMarkerFromPreReview = (
+    pendingItemId: string,
+    floorId: string,
+    markerId: string
+  ) => {
+    mutateWorkspace((prev) => {
+      const report = prev.ai_pre_review_report;
+      if (!report) return prev;
+      const item = report.pending_items.find((p) => p.id === pendingItemId);
+      const patched = applyFieldChangeToWorkspace(
+        prev,
+        'marker',
+        floorId,
+        markerId,
+        'ignored',
+        true
+      );
+      const newChange: AiPreReviewAppliedChange = {
+        id: `ai_dup_${Date.now()}`,
+        scope: 'marker',
+        floor_id: floorId,
+        target_id: markerId,
+        target_label: `${item?.target_label || '重複點位'}（${markerId}）`,
+        field: 'ignored',
+        previous_value: false,
+        new_value: true,
+        reason: `使用者於圖面確認後排除重複點位 ${markerId}`,
+        confidence: 'user',
+        reverted: false,
+        group_key: 'user::resolved_conflicts',
+        group_label: '已人工拍板項目（支援單筆還原）',
+        extra_meta: { from_pending_id: pendingItemId },
+      };
+      return {
+        ...patched,
+        ai_pre_review_report: {
+          ...report,
+          applied_changes: [newChange, ...report.applied_changes],
+          pending_items: report.pending_items.map((p) =>
+            p.id === pendingItemId
+              ? {
+                  ...p,
+                  status: 'applied',
+                  resolved_value_label: `已排除重複點位 ${markerId}`,
+                }
+              : p
+          ),
+        },
+      };
+    });
+    handleReturnToPreReview();
+    showToast('success', `✓ 已排除重複點位 ${markerId}（可單筆還原）`);
   };
 
   const handleReorderAllFloors = (orderedIds: string[]) => {
@@ -5012,7 +5547,7 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={() => setShowPreReviewPage((v) => !v)}
+              onClick={() => (showPreReviewPage ? closePreReviewPage() : openPreReviewPage())}
               aria-label="AI 預審確認頁"
               className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap ${
                 showPreReviewPage
@@ -5254,6 +5789,81 @@ export function App() {
         </div>
       )}
 
+      {/* Sticky Return-to-AI-Pre-Review Bar (when inspecting workspace/2D floor from Pre-Review) */}
+      {!showPreReviewPage && !inspectedFloor && preReviewReturnContext && (() => {
+        const remainingOpen =
+          workspace.ai_pre_review_report?.pending_items.filter((p) => p.status === 'pending')
+            .length ?? 0;
+        const dupFloor = preReviewReturnContext.floorId
+          ? allWorkspaceFloors.find((f) => f.id === preReviewReturnContext.floorId)
+          : undefined;
+        const activeDupIds = (preReviewReturnContext.duplicateMarkerIds || []).filter((mid) => {
+          if (!dupFloor) return false;
+          const m = dupFloor.markers.find((mk) => mk.id === mid);
+          return Boolean(m && !m.ignored);
+        });
+        return (
+          <div className="sticky top-0 z-30 bg-indigo-950/95 backdrop-blur border-b border-cyan-500/45 shadow-lg">
+            <div className="max-w-7xl mx-auto px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={handleReturnToPreReview}
+                  className="shrink-0 px-3 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>返回 AI 預審</span>
+                  {remainingOpen > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-slate-950/20 font-mono text-[10px]">
+                      {remainingOpen}
+                    </span>
+                  )}
+                </button>
+                <span className="text-xs text-cyan-100 font-semibold truncate">
+                  正在核對：{preReviewReturnContext.targetLabel}
+                </span>
+              </div>
+              {activeDupIds.length > 0 &&
+                preReviewReturnContext.itemId &&
+                preReviewReturnContext.floorId && (
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleAcknowledgePendingItem(
+                          preReviewReturnContext.itemId!,
+                          '已確認保留為雙門'
+                        );
+                        handleReturnToPreReview();
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Check className="w-3 h-3" />
+                      確認保留為雙門
+                    </button>
+                    {activeDupIds.map((mid) => (
+                      <button
+                        key={mid}
+                        type="button"
+                        onClick={() =>
+                          handleIgnoreDuplicateMarkerFromPreReview(
+                            preReviewReturnContext.itemId!,
+                            preReviewReturnContext.floorId!,
+                            mid
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-extrabold cursor-pointer"
+                      >
+                        排除重複：{mid}
+                      </button>
+                    ))}
+                  </div>
+                )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* ================================================================= */}
       {/* MAIN CONTENT VIEWPORT                                             */}
       {/* ================================================================= */}
@@ -5263,6 +5873,7 @@ export function App() {
             projectName={workspace.project_name}
             activeQuoteTemplateId={workspace.active_quote_template_id ?? null}
             floors={allWorkspaceFloors}
+            allCategories={allCategories}
             report={workspace.ai_pre_review_report}
             bundleMeta={preReviewBundleMeta}
             memoryRules={preReviewMemoryRules}
@@ -5277,18 +5888,13 @@ export function App() {
             onRevertAllAppliedChanges={handleRevertAllAppliedChanges}
             onResolvePendingItem={handleResolvePendingItem}
             onResolvePendingGroup={handleResolvePendingGroup}
+            onApplyPendingCandidate={handleApplyPendingCandidate}
+            onAcknowledgePendingItem={handleAcknowledgePendingItem}
+            onReopenPendingItem={handleReopenPendingItem}
             onRefreshMemory={() => void refreshPreReviewMemory()}
             onDeleteMemoryRule={(id) => void handleDeletePreReviewMemoryRule(id)}
-            onJumpToFloor={(floorId) => {
-              setShowPreReviewPage(false);
-              const isStd = standardFloors.some((f) => f.id === floorId);
-              if (isStd) {
-                setActiveStandardFloorId(floorId);
-                setActiveTab('map');
-              } else {
-                handleOpenInspectFloor(floorId);
-              }
-            }}
+            onJumpToFloor={handleJumpFromPreReviewToFloor}
+            onJumpToStep={handleJumpFromPreReviewToStep}
             onEnterWorkspace={() => {
               if (workspace.ai_pre_review_report?.status === 'ready') {
                 mutateWorkspace((prev) =>
@@ -5300,7 +5906,7 @@ export function App() {
                     : prev
                 );
               }
-              setShowPreReviewPage(false);
+              closePreReviewPage();
             }}
           />
         ) : (
@@ -5530,7 +6136,72 @@ export function App() {
       {/* Non-Standard Floor 2D Map Modal */}
       {inspectedFloor && (
         <div className="fixed inset-0 z-40 bg-slate-950/95 overflow-y-auto p-3 sm:p-5">
-          <div className="max-w-6xl mx-auto">
+          <div className="max-w-6xl mx-auto space-y-2.5">
+            {preReviewReturnContext && (() => {
+              const remainingOpen =
+                workspace.ai_pre_review_report?.pending_items.filter((p) => p.status === 'pending')
+                  .length ?? 0;
+              const activeDupIds = (preReviewReturnContext.duplicateMarkerIds || []).filter((mid) => {
+                const m = inspectedFloor.markers.find((mk) => mk.id === mid);
+                return Boolean(m && !m.ignored);
+              });
+              return (
+                <div className="sticky top-0 z-10 rounded-xl bg-indigo-950/95 backdrop-blur border border-cyan-500/45 px-3 py-2 flex flex-wrap items-center justify-between gap-2 shadow-lg">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={handleReturnToPreReview}
+                      className="shrink-0 px-3 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>返回 AI 預審</span>
+                      {remainingOpen > 0 && (
+                        <span className="px-1.5 py-0.2 rounded-full bg-slate-950/20 font-mono text-[10px]">
+                          {remainingOpen}
+                        </span>
+                      )}
+                    </button>
+                    <span className="text-xs text-cyan-100 font-semibold truncate">
+                      正在核對：{preReviewReturnContext.targetLabel}
+                    </span>
+                  </div>
+                  {activeDupIds.length > 0 && preReviewReturnContext.itemId && (
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleAcknowledgePendingItem(
+                            preReviewReturnContext.itemId!,
+                            '已確認保留為雙門'
+                          );
+                          handleReturnToPreReview();
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                        確認保留為雙門
+                      </button>
+                      {activeDupIds.map((mid) => (
+                        <button
+                          key={mid}
+                          type="button"
+                          onClick={() =>
+                            handleIgnoreDuplicateMarkerFromPreReview(
+                              preReviewReturnContext.itemId!,
+                              inspectedFloor.id,
+                              mid
+                            )
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-extrabold cursor-pointer"
+                        >
+                          排除重複：{mid}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
             <FloorPlanTab
               floor={inspectedFloor}
               standardFloorRef={activeStandardFloor ?? workspace.standard_floor}
@@ -5639,7 +6310,7 @@ export function App() {
         onOpenProjectAssets={() => openModalWithHistory('project_assets')}
         onOpenPreReview={() => {
           closeModalWithHistory('audit_center');
-          setShowPreReviewPage(true);
+          openPreReviewPage();
         }}
         onJumpCategoryAudit={() => {
           setAuditCenterOpen(false);

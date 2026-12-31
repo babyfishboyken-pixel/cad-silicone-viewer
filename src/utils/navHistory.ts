@@ -22,6 +22,7 @@ export interface AppHistoryState {
   floorId: string | null;
   inspectFloorId: string | null;
   modal: AppModalKey | null;
+  preReview?: boolean;
 }
 
 export const VALID_WORKSPACE_TABS: ReadonlySet<WorkspaceTabId> = new Set<WorkspaceTabId>([
@@ -62,6 +63,7 @@ export function makeExitGuardState(): AppHistoryState {
     floorId: null,
     inspectFloorId: null,
     modal: null,
+    preReview: false,
   };
 }
 
@@ -76,6 +78,7 @@ export function makeLobbyState(modal: AppModalKey | null = null, seq = 1): AppHi
     floorId: null,
     inspectFloorId: null,
     modal,
+    preReview: false,
   };
 }
 
@@ -90,7 +93,8 @@ export function areNavStatesEqual(
     a.step === b.step &&
     a.floorId === b.floorId &&
     a.inspectFloorId === b.inspectFloorId &&
-    a.modal === b.modal
+    a.modal === b.modal &&
+    Boolean(a.preReview) === Boolean(b.preReview)
   );
 }
 
@@ -122,5 +126,6 @@ export function buildNextHistoryState(
     inspectFloorId:
       patch.inspectFloorId !== undefined ? patch.inspectFloorId : current.inspectFloorId,
     modal: patch.modal !== undefined ? patch.modal : current.modal,
+    preReview: patch.preReview !== undefined ? patch.preReview : Boolean(current.preReview),
   };
 }
