@@ -30,6 +30,7 @@ import {
 import { BUILTIN_BLOCKS } from '../utils/demoData';
 import {
   getSelectableQuoteBillingItems,
+  isMergedEquipmentItem,
   isQuoteTemplateBillingItem,
 } from '../utils/quoteTemplates';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
@@ -879,7 +880,7 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                     space_bases,
                     formula_scope
                   );
-                  const isMerged = item.equipment_mode === 'merge';
+                  const isMerged = isMergedEquipmentItem(item);
                   const targetIds = item.target_billing_item_ids || [];
                   const isLastEdited = item.id === lastEditedEquipmentId;
                   const isJumpHighlight = jumpHighlightId === item.id;
@@ -1138,93 +1139,108 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateBillingItem({
-                      ...targetModalItem,
-                      equipment_mode: 'merge',
-                      target_billing_item_ids: targetModalItem.target_billing_item_ids || [],
-                    })
-                  }
-                  className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
-                    targetModalItem.equipment_mode === 'merge'
-                      ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                      : 'bg-slate-950 border-slate-800 text-slate-400'
-                  }`}
-                >
-                  併入請款品項
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateBillingItem({
-                      ...targetModalItem,
-                      equipment_mode: 'standalone',
-                    })
-                  }
-                  className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
-                    targetModalItem.equipment_mode !== 'merge'
-                      ? 'bg-violet-500/20 border-violet-400 text-violet-200'
-                      : 'bg-slate-950 border-slate-800 text-slate-400'
-                  }`}
-                >
-                  獨立請款項
-                </button>
-              </div>
+              {(() => {
+                const isQtItem = isQuoteTemplateBillingItem(targetModalItem);
+                if (isQtItem) {
+                  return (
+                    <div className="rounded-xl bg-violet-950/25 border border-violet-500/30 p-3 text-xs text-violet-200">
+                      此為建商報價單內建項目，固定獨立列於「步驟 6 請款報價台」（單價與損耗請於步驟 6 設定）。
+                    </div>
+                  );
+                }
+                const modalIsMerged = isMergedEquipmentItem(targetModalItem);
+                return (
+                  <>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateBillingItem({
+                            ...targetModalItem,
+                            equipment_mode: 'merge',
+                            target_billing_item_ids: targetModalItem.target_billing_item_ids || [],
+                          })
+                        }
+                        className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
+                          modalIsMerged
+                            ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        併入請款品項
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateBillingItem({
+                            ...targetModalItem,
+                            equipment_mode: 'standalone',
+                          })
+                        }
+                        className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
+                          !modalIsMerged
+                            ? 'bg-violet-500/20 border-violet-400 text-violet-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        獨立請款項
+                      </button>
+                    </div>
 
-              {targetModalItem.equipment_mode === 'merge' ? (
-                <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
-                  {targetBillingCandidates
-                    .filter((b) => b.id !== targetModalItem.id)
-                    .map((b) => {
-                      const checked = (targetModalItem.target_billing_item_ids || []).includes(
-                        b.id
-                      );
-                      return (
-                        <label
-                          key={b.id}
-                          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border cursor-pointer transition ${
-                            checked
-                              ? 'bg-sky-500/15 border-sky-400/70 text-sky-100'
-                              : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => {
-                                const cur = new Set(
-                                  targetModalItem.target_billing_item_ids || []
-                                );
-                                if (cur.has(b.id)) cur.delete(b.id);
-                                else cur.add(b.id);
-                                onUpdateBillingItem({
-                                  ...targetModalItem,
-                                  equipment_mode: 'merge',
-                                  target_billing_item_ids: Array.from(cur),
-                                });
-                              }}
-                              className="rounded border-slate-600 bg-slate-900 text-sky-400 cursor-pointer"
-                            />
-                            <span className="text-xs font-bold truncate">
-                              {formatBillingDisplayName(b.name)}
-                            </span>
-                          </span>
-                          <span className="text-[10.5px] font-mono text-slate-400 shrink-0">
-                            ${b.unit_price}/{b.unit}
-                          </span>
-                        </label>
-                      );
-                    })}
-                </div>
-              ) : (
-                <div className="rounded-xl bg-violet-950/25 border border-violet-500/30 p-3 text-xs text-violet-200">
-                  此項目會在「步驟 6 請款報價台」獨立顯示為一列，單價與損耗可於步驟 6 統一設定。
-                </div>
-              )}
+                    {modalIsMerged ? (
+                      <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
+                        {targetBillingCandidates
+                          .filter((b) => b.id !== targetModalItem.id)
+                          .map((b) => {
+                            const checked = (targetModalItem.target_billing_item_ids || []).includes(
+                              b.id
+                            );
+                            return (
+                              <label
+                                key={b.id}
+                                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border cursor-pointer transition ${
+                                  checked
+                                    ? 'bg-sky-500/15 border-sky-400/70 text-sky-100'
+                                    : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => {
+                                      const cur = new Set(
+                                        targetModalItem.target_billing_item_ids || []
+                                      );
+                                      if (cur.has(b.id)) cur.delete(b.id);
+                                      else cur.add(b.id);
+                                      onUpdateBillingItem({
+                                        ...targetModalItem,
+                                        equipment_mode: 'merge',
+                                        target_billing_item_ids: Array.from(cur),
+                                      });
+                                    }}
+                                    className="rounded border-slate-600 bg-slate-900 text-sky-400 cursor-pointer"
+                                  />
+                                  <span className="text-xs font-bold truncate">
+                                    {formatBillingDisplayName(b.name)}
+                                  </span>
+                                </span>
+                                <span className="text-[10.5px] font-mono text-slate-400 shrink-0">
+                                  ${b.unit_price}/{b.unit}
+                                </span>
+                              </label>
+                            );
+                          })}
+                      </div>
+                    ) : (
+                      <div className="rounded-xl bg-violet-950/25 border border-violet-500/30 p-3 text-xs text-violet-200">
+                        此項目會在「步驟 6 請款報價台」獨立顯示為一列，單價與損耗可於步驟 6 統一設定。
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               <div className="flex justify-end pt-1">
                 <button

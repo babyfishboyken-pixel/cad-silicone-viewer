@@ -30,6 +30,7 @@ import {
   findScheduleFloorGroup,
   getEffectiveMarkerAllocations,
 } from './quoteAllocations';
+import { isMergedEquipmentItem } from './quoteTemplates';
 
 const SQM_TO_CAI = 10.89; // 1 m² = 10.89 才 (台灣工程標準換算)
 
@@ -609,10 +610,10 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   const item_sheets: Record<string, BillingItemSheetData> = {};
   const billing_items: ComputedBillingRow[] = [];
 
-  // Pre-collect enabled equipment items set to 'merge' into target Step 6 billing items
+  // Pre-collect enabled equipment items in merge mode (custom Step 5 equipment defaults to merge)
   const mergedEquipmentByTarget = new Map<string, MergedEquipmentRow[]>();
   for (const item of state.billing_items) {
-    if (!item.enabled || item.kind.startsWith('cad_') || item.equipment_mode !== 'merge') {
+    if (!item.enabled || !isMergedEquipmentItem(item)) {
       continue;
     }
     const evalRow = evaluateBillingItem(item, space_bases, formula_scope, metrics);
@@ -635,7 +636,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
 
   for (const item of state.billing_items) {
     if (!item.enabled) continue;
-    if (!item.kind.startsWith('cad_') && item.equipment_mode === 'merge') continue;
+    if (isMergedEquipmentItem(item)) continue;
 
     if (item.kind.startsWith('cad_')) {
       const isMultiStd = enabledStdFloors.length > 1;

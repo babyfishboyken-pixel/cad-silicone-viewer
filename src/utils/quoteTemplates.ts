@@ -773,6 +773,21 @@ export function isQuoteTemplateBillingItem(b: BillingItemConfig): boolean {
 }
 
 /**
+ * Determines whether a billing item is a Step 5 equipment source in "merge" mode
+ * (hidden from Step 6 as a standalone row; its quantity merges into target billing items).
+ * - CAD items, active quote-template items (e.g. 「點工」 or Baojia built-in equipment),
+ *   and manually added Step 6 billing items are NEVER merged equipment rows.
+ * - Custom Step 5 equipment items default to merged mode (even legacy items with
+ *   `equipment_mode === undefined`) unless explicitly set to `'standalone'`.
+ */
+export function isMergedEquipmentItem(b: BillingItemConfig): boolean {
+  if (b.kind.startsWith('cad_')) return false;
+  if (isQuoteTemplateBillingItem(b)) return false;
+  if (b.is_manual_billing_item === true) return false;
+  return b.equipment_mode !== 'standalone';
+}
+
+/**
  * Single source of truth for Step 2 / 3 / 4 / 5 selectable quote billing items:
  * includes enabled items from the active builder quote template plus any items
  * manually added by the user in Step 6 (`is_manual_billing_item`), while
@@ -911,10 +926,11 @@ export function ensureActiveQuoteTemplateItems(
 }
 
 /**
- * Converts a QuoteTemplate into a complete BillingItemConfig[] list while preserving:
- * - existing manual quantities / review flags for matched template items
- * - user manually added Step 6 billing items (`is_manual_billing_item`)
- * - user Step 5 equipment items (remapping any merged target IDs to the new template!)
+ * Converts a QuoteTemplate into a complete BillingItemConfig[] list while:
+ * - loading all items from the new template (preserving matched template item manual qty / review flags)
+ * - preserving user manually added Step 6 billing items (`is_manual_billing_item`)
+ * - preserving Step 5 custom equipment names/quantities, BUT resetting them to
+ *   `equipment_mode: 'merge'` with `target_billing_item_ids: []` so they NEVER leak into Step 6!
  */
 export function buildBillingItemsFromQuoteTemplate(
   template: QuoteTemplate,
@@ -922,9 +938,7 @@ export function buildBillingItemsFromQuoteTemplate(
 ): BillingItemConfig[] {
   const prevByQtId = new Map<string, BillingItemConfig>();
   const prevByName = new Map<string, BillingItemConfig>();
-  const prevById = new Map<string, BillingItemConfig>();
   for (const prev of previousItems) {
-    prevById.set(prev.id, prev);
     if (prev.quote_template_item_id) prevByQtId.set(prev.quote_template_item_id, prev);
     prevByName.set(prev.name.trim(), prev);
   }
@@ -934,35 +948,9 @@ export function buildBillingItemsFromQuoteTemplate(
     return buildSingleTemplateBillingItem(template.id, qt, idx, prev);
   });
 
-  const newById = new Map(newTemplateItems.map((i) => [i.id, i]));
-  const newByName = new Map(newTemplateItems.map((i) => [i.name.trim(), i]));
-
   const preservedManualBilling = previousItems.filter(
     (b) => b.is_manual_billing_item === true
   );
-  const manualById = new Map(preservedManualBilling.map((i) => [i.id, i]));
-
-  const remapTargetId = (oldId: string): string | null => {
-    if (newById.has(oldId) || manualById.has(oldId)) return oldId;
-    const oldItem = prevById.get(oldId);
-    if (!oldItem) return null;
-    const exactByName = newByName.get(oldItem.name.trim());
-    if (exactByName) return exactByName.id;
-    const n = oldItem.name;
-    if (/防霉|防黴/.test(n)) {
-      const m = newTemplateItems.find((x) => /防霉|防黴/.test(x.name));
-      if (m) return m.id;
-    }
-    if (/一般型/.test(n)) {
-      const m = newTemplateItems.find((x) => /一般型/.test(x.name) && !/防霉|防黴/.test(x.name));
-      if (m) return m.id;
-    }
-    if (/點工/.test(n)) {
-      const m = newTemplateItems.find((x) => /點工/.test(x.name));
-      if (m) return m.id;
-    }
-    return null;
-  };
 
   const preservedEquipment = previousItems
     .filter(
@@ -971,22 +959,11 @@ export function buildBillingItemsFromQuoteTemplate(
         !isQuoteTemplateBillingItem(b) &&
         b.is_manual_billing_item !== true
     )
-    .map((eq) => {
-      if (eq.equipment_mode !== 'merge' || !Array.isArray(eq.target_billing_item_ids)) {
-        return eq;
-      }
-      const remapped = Array.from(
-        new Set(
-          eq.target_billing_item_ids
-            .map(remapTargetId)
-            .filter((x): x is string => Boolean(x))
-        )
-      );
-      return {
-        ...eq,
-        target_billing_item_ids: remapped,
-      };
-    });
+    .map((eq) => ({
+      ...eq,
+      equipment_mode: 'merge' as const,
+      target_billing_item_ids: [],
+    }));
 
   return [...newTemplateItems, ...preservedManualBilling, ...preservedEquipment];
 }

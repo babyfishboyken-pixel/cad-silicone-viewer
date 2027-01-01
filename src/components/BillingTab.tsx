@@ -49,6 +49,7 @@ import {
   PERIMETER_MODE_LABELS,
   PERIMETER_MODE_SHORT_LABELS,
 } from '../utils/quoteAllocations';
+import { isMergedEquipmentItem } from '../utils/quoteTemplates';
 import { AnchoredSpeechBubble } from './AnchoredSpeechBubble';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import {
@@ -187,18 +188,12 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   }, [computed.billing_items]);
 
   const enabledItems = useMemo(
-    () =>
-      billingItems.filter(
-        (item) => item.enabled && (item.kind.startsWith('cad_') || item.equipment_mode !== 'merge')
-      ),
+    () => billingItems.filter((item) => item.enabled && !isMergedEquipmentItem(item)),
     [billingItems]
   );
 
   const disabledItems = useMemo(
-    () =>
-      billingItems.filter(
-        (item) => !item.enabled && (item.kind.startsWith('cad_') || item.equipment_mode !== 'merge')
-      ),
+    () => billingItems.filter((item) => !item.enabled && !isMergedEquipmentItem(item)),
     [billingItems]
   );
 
