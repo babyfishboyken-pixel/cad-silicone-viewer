@@ -28,6 +28,10 @@ import {
   roundTo,
 } from '../utils/calcEngine';
 import { BUILTIN_BLOCKS } from '../utils/demoData';
+import {
+  getSelectableQuoteBillingItems,
+  isQuoteTemplateBillingItem,
+} from '../utils/quoteTemplates';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import { NumericInput } from './NumericInput';
 
@@ -156,21 +160,11 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
   );
 
   // Valid Step 6 billing items that equipment can merge into:
-  // Strictly prefer items from the active builder quote template (never other Step 5 equipment blocks)
-  const targetBillingCandidates = useMemo(() => {
-    const enabled = billingItems.filter((b) => b.enabled);
-    const quoteTemplateItems = enabled.filter(
-      (b) => Boolean(b.quote_template_item_id) || b.id.startsWith('bill_qt_')
-    );
-    const pool =
-      quoteTemplateItems.length > 0
-        ? quoteTemplateItems
-        : enabled.filter((b) => b.kind.startsWith('cad_'));
-    return [
-      ...pool.filter((b) => b.kind.startsWith('cad_')),
-      ...pool.filter((b) => !b.kind.startsWith('cad_')),
-    ];
-  }, [billingItems]);
+  // Strictly prefer items from the active builder quote template + manual Step 6 items
+  const targetBillingCandidates = useMemo(
+    () => getSelectableQuoteBillingItems(billingItems),
+    [billingItems]
+  );
 
   const billingById = useMemo(() => {
     const map = new Map<string, BillingItemConfig>();
@@ -976,6 +970,14 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                                 >
                                   {item.name}
                                 </button>
+                                {isQuoteTemplateBillingItem(item) && (
+                                  <span
+                                    className="px-1 py-0.2 rounded bg-violet-500/20 border border-violet-400/40 text-[9px] font-bold text-violet-200"
+                                    title="來自目前建商報價單範本"
+                                  >
+                                    報價單
+                                  </span>
+                                )}
                                 {!item.reviewed && item.edited_at && (
                                   <span
                                     className="px-1 py-0.2 rounded bg-sky-500/20 border border-sky-400/40 text-[9px] font-bold text-sky-300"

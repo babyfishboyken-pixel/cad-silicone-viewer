@@ -15,6 +15,7 @@ import {
   inferDefaultPerimeterModeForBillingItem,
   PERIMETER_MODE_LABELS,
 } from '../utils/quoteAllocations';
+import { getSelectableQuoteBillingItems } from '../utils/quoteTemplates';
 
 interface QuoteAllocationsEditorProps {
   allocations: QuoteAllocation[];
@@ -53,24 +54,13 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
     return map;
   }, [billingItems]);
 
-  // Strictly prefer items from the active builder quote template (never unrelated Step 5 equipment blocks)
+  // Strictly prefer items from the active builder quote template + manual Step 6 items
   const availableToAdd = useMemo(() => {
     const attachedIds = new Set(allocations.map((a) => a.quoteItemId));
     const attachedNames = new Set(allocations.map((a) => a.quoteItemName.trim()));
-    const enabled = billingItems.filter(
-      (b) => b.enabled && !attachedIds.has(b.id) && !attachedNames.has(b.name.trim())
+    return getSelectableQuoteBillingItems(billingItems).filter(
+      (b) => !attachedIds.has(b.id) && !attachedNames.has(b.name.trim())
     );
-    const quoteTemplateItems = enabled.filter(
-      (b) => Boolean(b.quote_template_item_id) || b.id.startsWith('bill_qt_')
-    );
-    const pool =
-      quoteTemplateItems.length > 0
-        ? quoteTemplateItems
-        : enabled.filter((b) => b.kind.startsWith('cad_'));
-    return [
-      ...pool.filter((b) => b.kind.startsWith('cad_')),
-      ...pool.filter((b) => !b.kind.startsWith('cad_')),
-    ];
   }, [billingItems, allocations]);
 
   const handleUpdateRow = (id: string, patch: Partial<QuoteAllocation>) => {

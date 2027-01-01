@@ -282,6 +282,8 @@ export interface BillingItemConfig {
   edited_at?: string;
   // Custom category CAD billing linkage
   custom_category_name?: string;
+  /** True when user manually added this billing item in Step 6 */
+  is_manual_billing_item?: boolean;
   // Chinese source checkboxes & optional manual override (replaces raw mathjs input)
   source_keys?: string[];
   manual_qty_override?: number | null;

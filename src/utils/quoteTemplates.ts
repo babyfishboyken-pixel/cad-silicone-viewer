@@ -768,85 +768,227 @@ function mapEquipmentLinkToBlockMode(link?: QuoteEquipmentLink): BlockLinkMode {
   }
 }
 
+export function isQuoteTemplateBillingItem(b: BillingItemConfig): boolean {
+  return Boolean(b.quote_template_item_id) || b.id.startsWith('bill_qt_');
+}
+
 /**
- * Converts a QuoteTemplate into a complete BillingItemConfig[] list (both CAD主體工程 and 設備與衛浴 items).
- * Preserves existing manual quantities if an item with the same name already existed in the workspace.
+ * Single source of truth for Step 2 / 3 / 4 / 5 selectable quote billing items:
+ * includes enabled items from the active builder quote template plus any items
+ * manually added by the user in Step 6 (`is_manual_billing_item`), while
+ * excluding unrelated Step 5 equipment blocks.
+ */
+export function getSelectableQuoteBillingItems(
+  billingItems: BillingItemConfig[]
+): BillingItemConfig[] {
+  const enabled = billingItems.filter((b) => b.enabled);
+  const primary = enabled.filter(
+    (b) => isQuoteTemplateBillingItem(b) || b.is_manual_billing_item === true
+  );
+  const pool =
+    primary.length > 0 ? primary : enabled.filter((b) => b.kind.startsWith('cad_'));
+  return [
+    ...pool.filter((b) => b.kind.startsWith('cad_')),
+    ...pool.filter((b) => !b.kind.startsWith('cad_')),
+  ];
+}
+
+export function buildSingleTemplateBillingItem(
+  templateId: string,
+  qt: QuoteTemplateItem,
+  idx: number,
+  prev?: BillingItemConfig
+): BillingItemConfig {
+  const lossFactor =
+    qt.loss_factor != null && Number.isFinite(qt.loss_factor) && qt.loss_factor > 0
+      ? qt.loss_factor
+      : 1.0;
+
+  if (qt.source_mode === 'cad_sources') {
+    const sourceKeys = Array.isArray(qt.source_keys) ? [...qt.source_keys] : [];
+    const formula = sourceKeys.length > 0 ? sourceKeys.join(' + ') : '0';
+    return {
+      id: `bill_qt_${templateId}_${qt.id || idx + 1}`,
+      quote_template_item_id: qt.id,
+      name: qt.name,
+      category_group: 'CAD主體工程',
+      kind: 'cad_quote_item',
+      unit: qt.unit || 'M',
+      formula,
+      source_keys: sourceKeys,
+      unit_price: Number(qt.unit_price) || 0,
+      loss_factor: lossFactor,
+      responsibility: 'self',
+      note: qt.note ?? '',
+      enabled: prev ? prev.enabled : true,
+      manual_qty_override: prev ? prev.manual_qty_override ?? null : null,
+    };
+  }
+
+  // Equipment / independent item -> appears in BOTH 「設備與其他」 and 「請款報價台」
+  const linkMode = mapEquipmentLinkToBlockMode(qt.equipment_link);
+  const defaultManual = qt.default_manual_qty ?? 0;
+  const preservedManual =
+    linkMode === 'manual' && prev && prev.manual_qty != null
+      ? prev.manual_qty
+      : defaultManual;
+
+  const formula =
+    linkMode === 'per_bath'
+      ? 'total_baths'
+      : linkMode === 'per_kitchen'
+        ? 'total_kitchens'
+        : linkMode === 'per_unit'
+          ? 'total_units'
+          : linkMode === 'per_floor'
+            ? 'total_floors'
+            : String(preservedManual);
+
+  return {
+    id: `bill_qt_${templateId}_${qt.id || idx + 1}`,
+    quote_template_item_id: qt.id,
+    name: qt.name,
+    category_group: linkMode === 'manual' && qt.unit === '工' ? '工項積木' : '設備與衛浴',
+    kind: 'block',
+    unit: qt.unit || '式',
+    formula,
+    unit_price: Number(qt.unit_price) || 0,
+    loss_factor: lossFactor,
+    responsibility: 'self',
+    note: qt.note ?? '',
+    enabled: prev ? prev.enabled : true,
+    link_mode: prev?.link_mode ?? linkMode,
+    base_delta: prev?.base_delta,
+    base_multiplier: prev?.base_multiplier ?? 1,
+    manual_qty: preservedManual,
+    manual_qty_override: prev ? prev.manual_qty_override ?? null : null,
+    ...(prev?.reviewed ? { reviewed: true } : {}),
+    ...(prev?.edited_at ? { edited_at: prev.edited_at } : {}),
+  };
+}
+
+/**
+ * Non-destructively ensures every item in `activeTemplate` exists in `billingItems`
+ * (e.g. restores missing template items like 「點工」 on older snapshots without touching
+ * existing items, quantities, or totals).
+ */
+export function ensureActiveQuoteTemplateItems(
+  billingItems: BillingItemConfig[],
+  activeTemplate: QuoteTemplate | null | undefined
+): { items: BillingItemConfig[]; changed: boolean } {
+  if (!activeTemplate || !Array.isArray(activeTemplate.items) || activeTemplate.items.length === 0) {
+    return { items: billingItems, changed: false };
+  }
+
+  const missing: BillingItemConfig[] = [];
+  activeTemplate.items.forEach((qt, idx) => {
+    const expectedId = `bill_qt_${activeTemplate.id}_${qt.id || idx + 1}`;
+    const exists = billingItems.some(
+      (b) => b.quote_template_item_id === qt.id || b.id === expectedId
+    );
+    if (!exists) {
+      missing.push(buildSingleTemplateBillingItem(activeTemplate.id, qt, idx));
+    }
+  });
+
+  if (missing.length === 0) {
+    return { items: billingItems, changed: false };
+  }
+
+  const next = [...billingItems];
+  let insertAfter = -1;
+  for (let i = 0; i < next.length; i++) {
+    if (isQuoteTemplateBillingItem(next[i])) {
+      insertAfter = i;
+    }
+  }
+  if (insertAfter >= 0) {
+    next.splice(insertAfter + 1, 0, ...missing);
+  } else {
+    next.unshift(...missing);
+  }
+  return { items: next, changed: true };
+}
+
+/**
+ * Converts a QuoteTemplate into a complete BillingItemConfig[] list while preserving:
+ * - existing manual quantities / review flags for matched template items
+ * - user manually added Step 6 billing items (`is_manual_billing_item`)
+ * - user Step 5 equipment items (remapping any merged target IDs to the new template!)
  */
 export function buildBillingItemsFromQuoteTemplate(
   template: QuoteTemplate,
   previousItems: BillingItemConfig[] = []
 ): BillingItemConfig[] {
+  const prevByQtId = new Map<string, BillingItemConfig>();
   const prevByName = new Map<string, BillingItemConfig>();
+  const prevById = new Map<string, BillingItemConfig>();
   for (const prev of previousItems) {
+    prevById.set(prev.id, prev);
+    if (prev.quote_template_item_id) prevByQtId.set(prev.quote_template_item_id, prev);
     prevByName.set(prev.name.trim(), prev);
   }
 
-  return template.items.map((qt, idx): BillingItemConfig => {
-    const prev = prevByName.get(qt.name.trim());
-    const lossFactor =
-      qt.loss_factor != null && Number.isFinite(qt.loss_factor) && qt.loss_factor > 0
-        ? qt.loss_factor
-        : 1.0;
-
-    if (qt.source_mode === 'cad_sources') {
-      const sourceKeys = Array.isArray(qt.source_keys) ? [...qt.source_keys] : [];
-      const formula = sourceKeys.length > 0 ? sourceKeys.join(' + ') : '0';
-      return {
-        id: `bill_qt_${template.id}_${qt.id || idx + 1}`,
-        quote_template_item_id: qt.id,
-        name: qt.name,
-        category_group: 'CAD主體工程',
-        kind: 'cad_quote_item',
-        unit: qt.unit || 'M',
-        formula,
-        source_keys: sourceKeys,
-        unit_price: Number(qt.unit_price) || 0,
-        loss_factor: lossFactor,
-        responsibility: 'self',
-        note: qt.note ?? '',
-        enabled: true,
-        manual_qty_override: null,
-      };
-    }
-
-    // Equipment / independent item -> appears in BOTH 「設備與其他」 and 「請款報價台」
-    const linkMode = mapEquipmentLinkToBlockMode(qt.equipment_link);
-    const defaultManual = qt.default_manual_qty ?? 0;
-    const preservedManual =
-      linkMode === 'manual' && prev && prev.manual_qty != null
-        ? prev.manual_qty
-        : defaultManual;
-
-    const formula =
-      linkMode === 'per_bath'
-        ? 'total_baths'
-        : linkMode === 'per_kitchen'
-          ? 'total_kitchens'
-          : linkMode === 'per_unit'
-            ? 'total_units'
-            : linkMode === 'per_floor'
-              ? 'total_floors'
-              : String(preservedManual);
-
-    return {
-      id: `bill_qt_${template.id}_${qt.id || idx + 1}`,
-      quote_template_item_id: qt.id,
-      name: qt.name,
-      category_group: linkMode === 'manual' && qt.unit === '工' ? '工項積木' : '設備與衛浴',
-      kind: 'block',
-      unit: qt.unit || '式',
-      formula,
-      unit_price: Number(qt.unit_price) || 0,
-      loss_factor: lossFactor,
-      responsibility: 'self',
-      note: qt.note ?? '',
-      enabled: true,
-      link_mode: linkMode,
-      base_multiplier: 1,
-      manual_qty: preservedManual,
-      manual_qty_override: null,
-    };
+  const newTemplateItems = template.items.map((qt, idx) => {
+    const prev = prevByQtId.get(qt.id) || prevByName.get(qt.name.trim());
+    return buildSingleTemplateBillingItem(template.id, qt, idx, prev);
   });
+
+  const newById = new Map(newTemplateItems.map((i) => [i.id, i]));
+  const newByName = new Map(newTemplateItems.map((i) => [i.name.trim(), i]));
+
+  const preservedManualBilling = previousItems.filter(
+    (b) => b.is_manual_billing_item === true
+  );
+  const manualById = new Map(preservedManualBilling.map((i) => [i.id, i]));
+
+  const remapTargetId = (oldId: string): string | null => {
+    if (newById.has(oldId) || manualById.has(oldId)) return oldId;
+    const oldItem = prevById.get(oldId);
+    if (!oldItem) return null;
+    const exactByName = newByName.get(oldItem.name.trim());
+    if (exactByName) return exactByName.id;
+    const n = oldItem.name;
+    if (/防霉|防黴/.test(n)) {
+      const m = newTemplateItems.find((x) => /防霉|防黴/.test(x.name));
+      if (m) return m.id;
+    }
+    if (/一般型/.test(n)) {
+      const m = newTemplateItems.find((x) => /一般型/.test(x.name) && !/防霉|防黴/.test(x.name));
+      if (m) return m.id;
+    }
+    if (/點工/.test(n)) {
+      const m = newTemplateItems.find((x) => /點工/.test(x.name));
+      if (m) return m.id;
+    }
+    return null;
+  };
+
+  const preservedEquipment = previousItems
+    .filter(
+      (b) =>
+        !b.kind.startsWith('cad_') &&
+        !isQuoteTemplateBillingItem(b) &&
+        b.is_manual_billing_item !== true
+    )
+    .map((eq) => {
+      if (eq.equipment_mode !== 'merge' || !Array.isArray(eq.target_billing_item_ids)) {
+        return eq;
+      }
+      const remapped = Array.from(
+        new Set(
+          eq.target_billing_item_ids
+            .map(remapTargetId)
+            .filter((x): x is string => Boolean(x))
+        )
+      );
+      return {
+        ...eq,
+        target_billing_item_ids: remapped,
+      };
+    });
+
+  return [...newTemplateItems, ...preservedManualBilling, ...preservedEquipment];
 }
 
 export function createBlankQuoteTemplateItem(index = 1): QuoteTemplateItem {

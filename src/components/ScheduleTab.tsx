@@ -50,6 +50,7 @@ import {
   computeSingleAllocationMeasure,
   isScheduleEntryWetZone,
 } from '../utils/quoteAllocations';
+import { getSelectableQuoteBillingItems } from '../utils/quoteTemplates';
 import {
   ADD_CUSTOM_CATEGORY_SENTINEL,
   DEFAULT_CATEGORY_BADGE_COLORS,
@@ -3592,8 +3593,8 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
             });
           };
 
-          const enabledSwapCandidates = billingItems.filter(
-            (b) => b.enabled && b.id !== batchAllocModal?.fromQuoteItemId
+          const enabledSwapCandidates = getSelectableQuoteBillingItems(billingItems).filter(
+            (b) => b.id !== batchAllocModal?.fromQuoteItemId
           );
 
           return (

@@ -11,6 +11,7 @@ import {
   FileSpreadsheet,
   Layers,
   Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
   Settings,
@@ -83,6 +84,7 @@ interface BillingTabProps {
   activeQuoteTemplateId: string | null;
   isSavingCloud: boolean;
   onUpdateBillingItem: (item: BillingItemConfig, saveCloudImmediately?: boolean) => void;
+  onAddBillingItem?: (item: BillingItemConfig) => void;
   onUpdateAllocationRule: (params: AllocationRuleUpdateParams) => void;
   onDeleteBillingItem: (itemId: string) => void;
   onApplyQuoteTemplate: (template: QuoteTemplate) => void;
@@ -109,6 +111,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   activeQuoteTemplateId,
   isSavingCloud,
   onUpdateBillingItem,
+  onAddBillingItem,
   onUpdateAllocationRule,
   onDeleteBillingItem,
   onApplyQuoteTemplate,
@@ -132,6 +135,11 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   const [pendingSwitchTemplate, setPendingSwitchTemplate] = useState<QuoteTemplate | null>(null);
   const [syncingPriceToTemplate, setSyncingPriceToTemplate] = useState(false);
   const [pendingDeleteItem, setPendingDeleteItem] = useState<BillingItemConfig | null>(null);
+  const [showAddBillingForm, setShowAddBillingForm] = useState(false);
+  const [newBillName, setNewBillName] = useState('');
+  const [newBillUnit, setNewBillUnit] = useState('M');
+  const [newBillPrice, setNewBillPrice] = useState(50);
+  const [newBillNote, setNewBillNote] = useState('');
 
   // Long-press Multiplier & Formula Anchored Speech-Bubble State (for CAD detail sheet rows)
   const [ruleModal, setRuleModal] = useState<{
@@ -347,15 +355,164 @@ export const BillingTab: React.FC<BillingTabProps> = ({
           </select>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenQuoteManager}
-          className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/45 text-violet-200 text-xs font-extrabold whitespace-nowrap transition"
-        >
-          <Settings className="w-3.5 h-3.5" />
-          報價單
-        </button>
+        <div className="flex items-center gap-2 w-full sm:w-auto">
+          {onAddBillingItem && (
+            <button
+              type="button"
+              onClick={() => setShowAddBillingForm((v) => !v)}
+              className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold whitespace-nowrap transition cursor-pointer ${
+                showAddBillingForm
+                  ? 'bg-slate-800 border border-slate-600 text-slate-200'
+                  : 'bg-sky-500 hover:bg-sky-400 text-slate-950 shadow'
+              }`}
+            >
+              {showAddBillingForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+              {showAddBillingForm ? '收合新增' : '新增請款項目'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenQuoteManager}
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/45 text-violet-200 text-xs font-extrabold whitespace-nowrap transition cursor-pointer"
+          >
+            <Settings className="w-3.5 h-3.5" />
+            報價單
+          </button>
+        </div>
       </div>
+
+      {/* Inline Manual "+ 新增請款項目" Form (syncs immediately to Steps 2/3/4/5) */}
+      {showAddBillingForm && onAddBillingItem && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const cleanName = newBillName.trim();
+            if (!cleanName) return;
+            const created: BillingItemConfig = {
+              id: `bill_manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              name: cleanName,
+              category_group: 'CAD主體工程',
+              kind: 'cad_quote_item',
+              is_manual_billing_item: true,
+              unit: newBillUnit.trim() || 'M',
+              formula: '0',
+              source_keys: [],
+              unit_price: Math.max(0, newBillPrice),
+              loss_factor: 1.0,
+              responsibility: 'self',
+              note: newBillNote.trim(),
+              enabled: true,
+              manual_qty_override: null,
+            };
+            onAddBillingItem(created);
+            setNewBillName('');
+            setNewBillPrice(50);
+            setNewBillNote('');
+            setShowAddBillingForm(false);
+          }}
+          className="rounded-2xl bg-slate-900/95 border border-sky-500/45 p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-extrabold text-sky-300">
+                手動新增請款項目（同步至步驟 2～5 可選清單）
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                新增後，步驟 2/3/4 的門窗掛載與步驟 5 的設備併入選單都會立即出現此項目。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAddBillingForm(false)}
+              className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+            <div className="sm:col-span-5 space-y-1">
+              <label className="text-[11px] font-semibold text-slate-400">品項名稱 *</label>
+              <input
+                type="text"
+                required
+                autoFocus
+                value={newBillName}
+                onChange={(e) => setNewBillName(e.target.value)}
+                placeholder="例：玄關二次門矽利康、零星補工"
+                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white focus:border-sky-400 focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-3 space-y-1">
+              <label className="text-[11px] font-semibold text-slate-400">單位 *</label>
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  required
+                  value={newBillUnit}
+                  onChange={(e) => setNewBillUnit(e.target.value)}
+                  className="w-14 rounded-xl bg-slate-950 border border-slate-700 px-2 py-2 text-xs font-mono font-bold text-center text-white focus:border-sky-400 focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1">
+                  {['M', '才', '座', '工', '式'].map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      onClick={() => setNewBillUnit(u)}
+                      className={`px-1.5 py-1 rounded text-[10px] font-bold border cursor-pointer ${
+                        newBillUnit === u
+                          ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {u}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="sm:col-span-2 space-y-1">
+              <label className="text-[11px] font-semibold text-slate-400">未稅單價 ($)</label>
+              <NumericInput
+                min={0}
+                value={newBillPrice}
+                onValueChange={setNewBillPrice}
+                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-2 space-y-1">
+              <label className="text-[11px] font-semibold text-slate-400">備註（選填）</label>
+              <input
+                type="text"
+                value={newBillNote}
+                onChange={(e) => setNewBillNote(e.target.value)}
+                placeholder="選填"
+                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white focus:border-sky-400 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAddBillingForm(false)}
+              className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={!newBillName.trim()}
+              className="px-4 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 text-xs font-extrabold cursor-pointer"
+            >
+              新增至請款報價台
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Clean Dual Total Board: 未稅總計 / 含稅總計 */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

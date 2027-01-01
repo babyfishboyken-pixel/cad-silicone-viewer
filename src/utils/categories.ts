@@ -384,61 +384,17 @@ export function syncCustomCategoriesAndBilling(state: WorkspaceState): Workspace
     allFloors
   );
 
-  // Determine which custom categories are actually referenced by schedule_dict or markers
-  const usedCustomSet = new Set<string>();
-  for (const entry of Object.values(state.schedule_dict)) {
-    if (!isDefaultCategory(entry.category)) {
-      usedCustomSet.add(entry.category);
-    }
-  }
-  for (const fl of allFloors) {
-    for (const m of fl.markers) {
-      if (m.override_category && !isDefaultCategory(m.override_category)) {
-        usedCustomSet.add(m.override_category);
-      }
-    }
-  }
-
-  let billingItems = state.billing_items;
-  let billingChanged = false;
-
-  for (const catName of usedCustomSet) {
-    const exists = billingItems.some(
-      (b) => b.kind === 'cad_custom_category' && b.custom_category_name === catName
-    );
-    if (!exists) {
-      if (!billingChanged) {
-        billingItems = [...billingItems];
-        billingChanged = true;
-      }
-      const newItem = createCustomCategoryBillingItem(catName);
-      // Insert right after existing CAD主體工程 items so it groups naturally
-      let lastCadIdx = -1;
-      for (let i = 0; i < billingItems.length; i++) {
-        if (billingItems[i].category_group === 'CAD主體工程') {
-          lastCadIdx = i;
-        }
-      }
-      if (lastCadIdx >= 0) {
-        billingItems.splice(lastCadIdx + 1, 0, newItem);
-      } else {
-        billingItems.unshift(newItem);
-      }
-    }
-  }
-
   const prevCustom = state.custom_categories || [];
   const customChanged =
     mergedCustom.length !== prevCustom.length ||
     mergedCustom.some((c, i) => c !== prevCustom[i]);
 
-  if (!customChanged && !billingChanged) {
+  if (!customChanged) {
     return state;
   }
 
   return {
     ...state,
     custom_categories: mergedCustom,
-    billing_items: billingItems,
   };
 }

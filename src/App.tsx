@@ -195,6 +195,7 @@ import {
 import { isPublicUnit } from './utils/geometry';
 import {
   buildBillingItemsFromQuoteTemplate,
+  ensureActiveQuoteTemplateItems,
   mergeWithBuiltinQuoteTemplates,
 } from './utils/quoteTemplates';
 import {
@@ -6258,6 +6259,25 @@ export function App() {
     showToast('success', `已新增${isNonCad ? '設備' : '工項'}：${stamped.name}`);
   };
 
+  useEffect(() => {
+    if (isDemoMode || !workspace.active_quote_template_id) return;
+    const activeTpl = quoteTemplates.find(
+      (t) => t.id === workspace.active_quote_template_id
+    );
+    if (!activeTpl) return;
+    const { items, changed } = ensureActiveQuoteTemplateItems(
+      workspace.billing_items,
+      activeTpl
+    );
+    if (!changed) return;
+    const nextWs: WorkspaceState = {
+      ...workspace,
+      billing_items: items,
+    };
+    workspaceRef.current = nextWs;
+    setWorkspace(nextWs);
+  }, [isDemoMode, workspace, quoteTemplates]);
+
   const handleDeleteBillingItem = (itemId: string) => {
     mutateWorkspace((prev) => ({
       ...prev,
@@ -6270,6 +6290,42 @@ export function App() {
     async (nextQuoteTemplates: QuoteTemplate[], toastMsg?: string) => {
       setQuoteTemplates(nextQuoteTemplates);
       saveCachedQuoteTemplates(nextQuoteTemplates);
+
+      const curWs = workspaceRef.current;
+      if (curWs.active_quote_template_id) {
+        const updatedActiveTpl = nextQuoteTemplates.find(
+          (t) => t.id === curWs.active_quote_template_id
+        );
+        if (updatedActiveTpl) {
+          const { items: ensured } = ensureActiveQuoteTemplateItems(
+            curWs.billing_items,
+            updatedActiveTpl
+          );
+          const qtById = new Map(updatedActiveTpl.items.map((q) => [q.id, q]));
+          const syncedItems = ensured.map((bi) => {
+            const qt = bi.quote_template_item_id ? qtById.get(bi.quote_template_item_id) : undefined;
+            if (!qt) return bi;
+            return {
+              ...bi,
+              name: qt.name,
+              unit: qt.unit || bi.unit,
+              unit_price: Number(qt.unit_price) || 0,
+              loss_factor:
+                qt.loss_factor != null && Number.isFinite(qt.loss_factor) && qt.loss_factor > 0
+                  ? qt.loss_factor
+                  : bi.loss_factor,
+            };
+          });
+          const nextWs: WorkspaceState = {
+            ...curWs,
+            updated_at: new Date().toISOString(),
+            billing_items: syncedItems,
+          };
+          workspaceRef.current = nextWs;
+          setWorkspace(nextWs);
+          markWorkspaceDirty();
+        }
+      }
 
       if (gasConfig.url) {
         try {
@@ -7181,6 +7237,7 @@ export function App() {
             activeQuoteTemplateId={workspace.active_quote_template_id ?? null}
             isSavingCloud={savingCloud}
             onUpdateBillingItem={handleUpdateBillingItem}
+            onAddBillingItem={handleAddBillingItem}
             onUpdateAllocationRule={handleUpdateAllocationRule}
             onDeleteBillingItem={handleDeleteBillingItem}
             onApplyQuoteTemplate={handleApplyQuoteTemplate}
