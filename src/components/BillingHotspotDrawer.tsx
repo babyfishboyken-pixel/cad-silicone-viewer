@@ -173,9 +173,9 @@ export const BillingHotspotDrawer: React.FC<BillingHotspotDrawerProps> = ({
         const normCode = normalizeCode(m.code) || m.code;
         codeMarkerCountOnFloor[normCode] = (codeMarkerCountOnFloor[normCode] || 0) + 1;
 
-        const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+        const spec = getEffectiveMarkerSchedule(m, scheduleDict, fl.id);
         const effUnit = getEffectiveMarkerUnit(m, fl.zones);
-        const effRes = getEffectiveMarkerAllocations(m, scheduleDict);
+        const effRes = getEffectiveMarkerAllocations(m, scheduleDict, fl.id);
         const matchedAlloc = effRes.allocations.find(matchesItem) ?? null;
         const isMounted = Boolean(matchedAlloc);
 

@@ -17,6 +17,7 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Split,
   Tag,
   Trash2,
   X,
@@ -37,6 +38,7 @@ import type {
   QuoteAllocation,
   MatrixRow,
   ScheduleEntry,
+  ScheduleFloorGroup,
 } from '../types/project';
 import { formatBillingDisplayName } from '../utils/billingSources';
 import { getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
@@ -107,10 +109,19 @@ interface ScheduleTabProps {
   onRestoreAllHiddenCodes?: () => void;
   onDeleteEntry?: (code: string) => void;
   onBatchUpdateEntries?: (
-    codes: string[],
+    targets: Array<{ code: string; groupId?: string }>,
     action:
       | { kind: 'append_allocs' | 'replace_allocs'; allocations: QuoteAllocation[] }
       | { kind: 'set_category'; category: DoorCategory }
+  ) => void;
+  onUpdateFloorGroup?: (
+    code: string,
+    groupId: string,
+    patch: Partial<Pick<ScheduleFloorGroup, 'label' | 'category' | 'quoteAllocations'>>
+  ) => void;
+  onSetFloorGroups?: (
+    codes: string[],
+    groups: Array<{ id?: string; label: string; floorIds: string[] }>
   ) => void;
   onBatchHideCodes?: (codes: string[], hide: boolean) => void;
   onBatchDeleteEntries?: (codes: string[]) => void;
@@ -210,6 +221,8 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onRestoreAllHiddenCodes,
   onDeleteEntry,
   onBatchUpdateEntries,
+  onUpdateFloorGroup,
+  onSetFloorGroups,
   onBatchHideCodes,
   onBatchDeleteEntries,
   onCleanupSuffixedCodes,
@@ -243,13 +256,19 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   const [zeroSectionOpen, setZeroSectionOpen] = useState(false);
   const [hiddenManagerOpen, setHiddenManagerOpen] = useState(false);
   const [batchMode, setBatchMode] = useState(false);
-  const [batchSelectedCodes, setBatchSelectedCodes] = useState<Set<string>>(() => new Set());
+  const [batchSelectedRowIds, setBatchSelectedRowIds] = useState<Set<string>>(() => new Set());
   const [batchAllocModal, setBatchAllocModal] = useState<{
     mode: 'append_allocs' | 'replace_allocs';
     draft: QuoteAllocation[];
   } | null>(null);
   const [batchCatModalOpen, setBatchCatModalOpen] = useState(false);
   const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
+  const [splitModal, setSplitModal] = useState<{
+    codes: string[];
+    groups: Array<{ id: string; label: string; floorIds: string[] }>;
+    isEditingExisting: boolean;
+    showAllFloors: boolean;
+  } | null>(null);
   const [preview2DModal, setPreview2DModal] = useState<{
     floorId: string;
     code: string;
@@ -358,18 +377,26 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   const [detailModal, setDetailModal] = useState<{
     code: string;
     filter: DetailFilterMode;
+    floorIds?: string[];
+    groupLabel?: string;
   } | null>(null);
 
   // Category manager panel & inline dropdown prompt modal
   const [showCatManager, setShowCatManager] = useState(false);
   const [newCatInput, setNewCatInput] = useState('');
   const [catPromptTarget, setCatPromptTarget] = useState<
-    { type: 'entry'; code: string } | { type: 'newForm' } | null
+    { type: 'entry'; code: string; groupId?: string } | { type: 'newForm' } | null
   >(null);
   const [catPromptDraft, setCatPromptDraft] = useState('');
-  const [catPickerCode, setCatPickerCode] = useState<string | null>(null);
+  const [catPickerTarget, setCatPickerTarget] = useState<{
+    code: string;
+    groupId?: string;
+    groupLabel?: string;
+  } | null>(null);
   const [allocManagerTarget, setAllocManagerTarget] = useState<{
     code: string;
+    groupId?: string;
+    groupLabel?: string;
     draft: QuoteAllocation[];
   } | null>(null);
 
@@ -862,7 +889,11 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     const added = onAddCustomCategory(catPromptDraft);
     if (!added) return;
     if (catPromptTarget?.type === 'entry') {
-      onUpdateEntry(catPromptTarget.code, { category: added });
+      if (catPromptTarget.groupId && onUpdateFloorGroup) {
+        onUpdateFloorGroup(catPromptTarget.code, catPromptTarget.groupId, { category: added });
+      } else {
+        onUpdateEntry(catPromptTarget.code, { category: added });
+      }
     } else if (catPromptTarget?.type === 'newForm') {
       setNewCat(added);
     }
@@ -1024,7 +1055,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               onClick={() => {
                 setBatchMode((prev) => {
                   const next = !prev;
-                  if (!next) setBatchSelectedCodes(new Set());
+                  if (!next) setBatchSelectedRowIds(new Set());
                   return next;
                 });
               }}
@@ -1340,31 +1371,193 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
 
       {/* Expandable Dictionary Matrix Table (Sticky Headers + Dynamic 3-Col Freeze + Auto Zero-Qty Drawer) */}
       {(() => {
-        const activeEntries = entries.filter(
-          (e) => (usageByCode[normalizeCode(e.code) || e.code]?.activeQty ?? 0) > 0
-        );
-        const zeroEntries = entries.filter(
-          (e) => (usageByCode[normalizeCode(e.code) || e.code]?.activeQty ?? 0) === 0
-        );
-        const selectableEntries = zeroSectionOpen ? entries : activeEntries;
-        const allSelectableChecked =
-          selectableEntries.length > 0 &&
-          selectableEntries.every((e) => batchSelectedCodes.has(e.code));
+        interface DisplayRow {
+          rowId: string;
+          entry: ScheduleEntry;
+          group?: ScheduleFloorGroup;
+          groupFloorIds?: string[];
+          isFallbackUnassigned?: boolean;
+          category: DoorCategory;
+          allocs: QuoteAllocation[];
+          usage: {
+            totalQty: number;
+            ignoredQty: number;
+            activeQty: number;
+            totalM: number;
+            cai: number;
+          };
+        }
 
-        const toggleBatchCode = (code: string) => {
-          setBatchSelectedCodes((prev) => {
+        const displayRows: DisplayRow[] = [];
+        const allEnabledFloorList = [
+          ...(standardFloors && standardFloors.length > 0
+            ? standardFloors
+            : [standardFloor]
+          ).filter((f) => f.enabled && f.multiplier > 0),
+          ...nonStandardFloors.filter((f) => f.enabled && f.multiplier > 0),
+        ];
+
+        for (const entry of entries) {
+          const norm = normalizeCode(entry.code) || entry.code;
+          const baseUsage = usageByCode[norm] || {
+            totalQty: 0,
+            ignoredQty: 0,
+            activeQty: 0,
+            totalM: 0,
+            cai: 0,
+          };
+          const fgs = entry.floorGroups;
+          if (!Array.isArray(fgs) || fgs.length < 2) {
+            displayRows.push({
+              rowId: entry.code,
+              entry,
+              category: entry.category,
+              allocs: entry.quoteAllocations ?? [],
+              usage: baseUsage,
+            });
+            continue;
+          }
+
+          const occs = occurrencesByCode[norm] || [];
+          const coveredFloorIds = new Set<string>();
+          for (const fg of fgs) {
+            const fgSet = new Set(fg.floorIds);
+            fg.floorIds.forEach((fid) => coveredFloorIds.add(fid));
+            let tQty = 0;
+            let iQty = 0;
+            let aQty = 0;
+            for (const o of occs) {
+              if (!fgSet.has(o.floorId)) continue;
+              tQty += o.multiplier;
+              if (o.ignored) iQty += o.multiplier;
+              else aQty += o.multiplier;
+            }
+            const gAllocs = fg.quoteAllocations ?? [];
+            const gTotalM = gAllocs.reduce(
+              (sum, a) =>
+                sum +
+                computeSingleAllocationMeasure(entry.width, entry.height, a.perimeterMode) *
+                  a.multiplier *
+                  aQty,
+              0
+            );
+            displayRows.push({
+              rowId: `${entry.code}::${fg.id}`,
+              entry,
+              group: fg,
+              groupFloorIds: fg.floorIds,
+              category: fg.category,
+              allocs: gAllocs,
+              usage: {
+                totalQty: tQty,
+                ignoredQty: iQty,
+                activeQty: aQty,
+                totalM: roundTo(gTotalM, 2),
+                cai: roundTo(entry.width * entry.height * 10.89 * aQty, 1),
+              },
+            });
+          }
+
+          // Fallback row if enabled floors exist that aren't assigned to any group yet
+          const unassignedOccs = occs.filter((o) => !coveredFloorIds.has(o.floorId));
+          if (unassignedOccs.length > 0) {
+            let tQty = 0;
+            let iQty = 0;
+            let aQty = 0;
+            const uFloorIds = new Set<string>();
+            for (const o of unassignedOccs) {
+              uFloorIds.add(o.floorId);
+              tQty += o.multiplier;
+              if (o.ignored) iQty += o.multiplier;
+              else aQty += o.multiplier;
+            }
+            const uAllocs = entry.quoteAllocations ?? [];
+            const uTotalM = uAllocs.reduce(
+              (sum, a) =>
+                sum +
+                computeSingleAllocationMeasure(entry.width, entry.height, a.perimeterMode) *
+                  a.multiplier *
+                  aQty,
+              0
+            );
+            displayRows.push({
+              rowId: `${entry.code}::__unassigned__`,
+              entry,
+              groupFloorIds: Array.from(uFloorIds),
+              isFallbackUnassigned: true,
+              category: entry.category,
+              allocs: uAllocs,
+              usage: {
+                totalQty: tQty,
+                ignoredQty: iQty,
+                activeQty: aQty,
+                totalM: roundTo(uTotalM, 2),
+                cai: roundTo(entry.width * entry.height * 10.89 * aQty, 1),
+              },
+            });
+          }
+        }
+
+        const activeRows = displayRows.filter((r) => r.usage.activeQty > 0);
+        const zeroRows = displayRows.filter((r) => r.usage.activeQty === 0);
+        const selectableRows = zeroSectionOpen ? displayRows : activeRows;
+        const allSelectableChecked =
+          selectableRows.length > 0 &&
+          selectableRows.every((r) => batchSelectedRowIds.has(r.rowId));
+
+        const toggleBatchRow = (rowId: string) => {
+          setBatchSelectedRowIds((prev) => {
             const next = new Set(prev);
-            if (next.has(code)) next.delete(code);
-            else next.add(code);
+            if (next.has(rowId)) next.delete(rowId);
+            else next.add(rowId);
             return next;
           });
         };
 
         const toggleSelectAll = () => {
           if (allSelectableChecked) {
-            setBatchSelectedCodes(new Set());
+            setBatchSelectedRowIds(new Set());
           } else {
-            setBatchSelectedCodes(new Set(selectableEntries.map((e) => e.code)));
+            setBatchSelectedRowIds(new Set(selectableRows.map((r) => r.rowId)));
+          }
+        };
+
+        const openSplitForCode = (entry: ScheduleEntry) => {
+          const norm = normalizeCode(entry.code) || entry.code;
+          const occs = occurrencesByCode[norm] || [];
+          const occFloorIds = Array.from(new Set(occs.map((o) => o.floorId)));
+          const baseFloorIds =
+            occFloorIds.length >= 2
+              ? occFloorIds
+              : allEnabledFloorList.map((f) => f.id);
+          if (Array.isArray(entry.floorGroups) && entry.floorGroups.length >= 2) {
+            const existingAssigned = new Set(entry.floorGroups.flatMap((g) => g.floorIds));
+            const clonedGroups = entry.floorGroups.map((g) => ({
+              id: g.id,
+              label: g.label,
+              floorIds: [...g.floorIds],
+            }));
+            for (const fid of baseFloorIds) {
+              if (!existingAssigned.has(fid)) {
+                clonedGroups[0].floorIds.push(fid);
+              }
+            }
+            setSplitModal({
+              codes: [entry.code],
+              groups: clonedGroups,
+              isEditingExisting: true,
+              showAllFloors: false,
+            });
+          } else {
+            setSplitModal({
+              codes: [entry.code],
+              groups: [
+                { id: 'grp_1', label: '低樓層', floorIds: [...baseFloorIds] },
+                { id: 'grp_2', label: '高樓層', floorIds: [] },
+              ],
+              isEditingExisting: false,
+              showAllFloors: occFloorIds.length < 2,
+            });
           }
         };
 
@@ -1463,29 +1656,22 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </thead>
         );
 
-        const renderEntryRow = (entry: ScheduleEntry, isZeroRow = false) => {
-          const normEntryCode = normalizeCode(entry.code) || entry.code;
-          const usage = usageByCode[normEntryCode] || {
-            totalQty: 0,
-            ignoredQty: 0,
-            activeQty: 0,
-            totalM: 0,
-            cai: 0,
-          };
-          const allocs = entry.quoteAllocations ?? [];
+        const renderEntryRow = (row: DisplayRow, isZeroRow = false) => {
+          const { entry, group, groupFloorIds, isFallbackUnassigned, category, allocs, usage } = row;
+          const normEntryCode = normalizeCode(entry.code);
           const isHot = editingDim?.code === entry.code;
-          const isBatchChecked = batchSelectedCodes.has(entry.code);
+          const isBatchChecked = batchSelectedRowIds.has(row.rowId);
           const showCai =
-            entry.category === '落地窗、房間窗' ||
-            entry.category === '工作陽台二次窗' ||
-            entry.category === '廁所窗' ||
-            entry.category === '梯廳排煙窗' ||
-            entry.category === '工作陽台三合一門';
+            category === '落地窗、房間窗' ||
+            category === '工作陽台二次窗' ||
+            category === '廁所窗' ||
+            category === '梯廳排煙窗' ||
+            category === '工作陽台三合一門';
           const singleCai = roundTo(entry.width * entry.height * 10.89, 1);
 
           return (
             <tr
-              key={entry.code}
+              key={row.rowId}
               className={`transition-colors ${
                 isHot
                   ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-400/50'
@@ -1505,15 +1691,15 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     <input
                       type="checkbox"
                       checked={isBatchChecked}
-                      onChange={() => toggleBatchCode(entry.code)}
-                      aria-label={`選取編號 ${entry.code}`}
+                      onChange={() => toggleBatchRow(row.rowId)}
+                      aria-label={`選取編號 ${entry.code}${group ? ` (${group.label})` : ''}`}
                       className="rounded border-slate-600 bg-slate-900 text-cyan-400 cursor-pointer"
                     />
                   </div>
                 </td>
               )}
 
-              {/* 1. 編號 (dynamic sticky freeze + 0.45s long-press menu) */}
+              {/* 1. 編號 (dynamic sticky freeze + floor-group badge + 0.45s long-press menu) */}
               {visibleCols.code && (
                 <td
                   {...bindCodeLongPress(entry.code, entry)}
@@ -1534,20 +1720,40 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   }`}
                   title="長按編號可隱藏或刪除"
                 >
-                  <div className="min-h-6 flex flex-col justify-center max-w-[116px]">
+                  <div className="min-h-6 flex flex-col justify-center max-w-[132px]">
                     {(() => {
                       const split = splitSuffixedCode(entry.code);
                       return (
                         <>
-                          <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight select-none">
-                            {split.baseCode || entry.code}
-                          </span>
+                          <div className="flex items-center gap-1">
+                            <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight select-none">
+                              {split.baseCode || entry.code}
+                            </span>
+                            {group && (
+                              <span
+                                className="px-1 py-0.2 rounded bg-cyan-500/20 border border-cyan-400/45 text-[9.5px] font-sans font-bold text-cyan-200 leading-tight truncate max-w-[64px]"
+                                title={`樓層分組：${group.label}（${group.floorIds.length} 張樓層圖）`}
+                              >
+                                {group.label}
+                              </span>
+                            )}
+                            {isFallbackUnassigned && (
+                              <span className="px-1 py-0.2 rounded bg-amber-500/20 border border-amber-400/45 text-[9.5px] font-sans font-bold text-amber-200 leading-tight">
+                                其他樓層
+                              </span>
+                            )}
+                          </div>
                           {split.suffix && (
                             <span
                               title={entry.code}
                               className="font-mono text-[9.5px] text-slate-400 leading-tight truncate select-none"
                             >
                               -{split.suffix}
+                            </span>
+                          )}
+                          {group && (
+                            <span className="text-[9px] text-slate-500 font-mono leading-tight">
+                              {group.floorIds.length} 層圖
                             </span>
                           )}
                         </>
@@ -1572,14 +1778,24 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   <div className="h-6 flex items-center">
                     <button
                       type="button"
-                      {...tapProps(() => setCatPickerCode(entry.code))}
+                      {...tapProps(() =>
+                        setCatPickerTarget({
+                          code: entry.code,
+                          groupId: group?.id,
+                          groupLabel: group?.label,
+                        })
+                      )}
                       className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border whitespace-nowrap cursor-pointer hover:ring-1 hover:ring-cyan-400/70 transition ${getCategoryBadgeClass(
-                        entry.category,
+                        category,
                         customCategories
                       )}`}
-                      title={`點擊切換「${entry.code}」門窗分類（自動同步請款品項）`}
+                      title={
+                        group
+                          ? `點擊切換「${entry.code}（${group.label}）」門窗分類`
+                          : `點擊切換「${entry.code}」門窗分類（自動同步請款品項）`
+                      }
                     >
-                      {entry.category}
+                      {category}
                     </button>
                   </div>
                 </td>
@@ -1603,11 +1819,13 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                       {...tapProps(() =>
                         setAllocManagerTarget({
                           code: entry.code,
+                          groupId: group?.id,
+                          groupLabel: group?.label,
                           draft: [],
                         })
                       )}
                       className="h-6 leading-6 px-2 rounded-md bg-slate-900/90 hover:bg-sky-500/15 border border-dashed border-slate-700 hover:border-sky-400/60 text-[10.5px] text-slate-400 hover:text-sky-200 flex items-center gap-1 transition cursor-pointer"
-                      title={`點擊掛載「${entry.code}」的請款品項與公式`}
+                      title={`點擊掛載「${entry.code}${group ? `（${group.label}）` : ''}」的請款品項與公式`}
                     >
                       ＋ 掛載請款品項
                     </button>
@@ -1620,11 +1838,13 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                           {...tapProps(() =>
                             setAllocManagerTarget({
                               code: entry.code,
+                              groupId: group?.id,
+                              groupLabel: group?.label,
                               draft: structuredClone(allocs),
                             })
                           )}
                           className="h-6 leading-6 px-2 rounded-md bg-slate-900/90 hover:bg-cyan-500/15 border border-slate-800 hover:border-cyan-400/50 font-mono text-[10.5px] text-cyan-200 flex items-center gap-1 transition select-none cursor-pointer"
-                          title={`點擊編輯「${entry.code}」請款品項與公式`}
+                          title={`點擊編輯「${entry.code}${group ? `（${group.label}）` : ''}」請款品項與公式`}
                         >
                           <span
                             className="text-slate-200 font-sans font-semibold truncate max-w-[140px]"
@@ -1863,7 +2083,12 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setDetailModal({ code: entry.code, filter: 'all' });
+                                setDetailModal({
+                                  code: entry.code,
+                                  filter: 'all',
+                                  floorIds: groupFloorIds,
+                                  groupLabel: group?.label,
+                                });
                               }}
                               aria-label={`${entry.code} 全案明細`}
                               className="px-2 py-0.5 rounded-full bg-slate-900 hover:bg-slate-800 border border-slate-700/90 text-[10px] font-semibold text-slate-200 inline-flex items-center gap-1 transition"
@@ -1875,7 +2100,12 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setDetailModal({ code: entry.code, filter: 'ignored' });
+                                setDetailModal({
+                                  code: entry.code,
+                                  filter: 'ignored',
+                                  floorIds: groupFloorIds,
+                                  groupLabel: group?.label,
+                                });
                               }}
                               aria-label={`${entry.code} 忽略明細`}
                               className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold inline-flex items-center gap-1 transition ${
@@ -1891,7 +2121,12 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setDetailModal({ code: entry.code, filter: 'active' });
+                                setDetailModal({
+                                  code: entry.code,
+                                  filter: 'active',
+                                  floorIds: groupFloorIds,
+                                  groupLabel: group?.label,
+                                });
                               }}
                               aria-label={`${entry.code} 實際總數明細`}
                               className="px-2 py-0.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[10px] font-semibold text-emerald-200 inline-flex items-center gap-1 transition"
@@ -1947,9 +2182,31 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         </td>
                       )}
 
-                      {/* 操作：顯性隱藏與刪除 */}
+                      {/* 操作：拆分／隱藏／刪除 */}
                       <td className="px-2 py-1.5 whitespace-nowrap align-top text-center">
                         <div className="h-6 inline-flex items-center gap-1">
+                          {onSetFloorGroups && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openSplitForCode(entry);
+                              }}
+                              title={
+                                group
+                                  ? `編輯「${entry.code}」樓層分組或合併`
+                                  : `依樓層卡片拆分「${entry.code}」打法（單面／雙面或不同品項）`
+                              }
+                              aria-label={`拆分 ${entry.code}`}
+                              className={`p-1 rounded-md border transition cursor-pointer ${
+                                group
+                                  ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/50 hover:bg-cyan-500/30'
+                                  : 'bg-slate-900 hover:bg-cyan-500/20 text-slate-400 hover:text-cyan-200 border-slate-800 hover:border-cyan-500/45'
+                              }`}
+                            >
+                              <Split className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1982,7 +2239,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
 
         return (
           <div className="rounded-2xl border border-slate-800 bg-slate-950 overflow-hidden shadow-lg shadow-slate-950/40">
-            {entries.length === 0 ? (
+            {displayRows.length === 0 ? (
               <div className="p-10 text-center text-sm text-slate-500 space-y-2">
                 <div>找不到符合條件的門窗編號</div>
                 {hasActiveFilter && (
@@ -1997,7 +2254,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               </div>
             ) : (
               <>
-                {activeEntries.length > 0 ? (
+                {activeRows.length > 0 ? (
                   <div
                     className="overflow-auto max-h-[70vh]"
                     onScroll={() => {
@@ -2007,7 +2264,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     <table className="w-full border-collapse text-xs min-w-[680px] sm:min-w-0">
                       {renderTableHeader(true)}
                       <tbody className="divide-y divide-slate-800/70">
-                        {activeEntries.map((entry) => renderEntryRow(entry, false))}
+                        {activeRows.map((r) => renderEntryRow(r, false))}
                       </tbody>
                     </table>
                   </div>
@@ -2017,7 +2274,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   </div>
                 )}
 
-                {zeroEntries.length > 0 && (
+                {zeroRows.length > 0 && (
                   <div className="border-t border-slate-800 bg-slate-950/80">
                     <div className="px-3.5 py-2.5 bg-slate-900/80 flex flex-wrap items-center justify-between gap-2">
                       <button
@@ -2031,7 +2288,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                           <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-cyan-300 shrink-0" />
                         )}
                         <span className="text-xs font-extrabold text-slate-200 group-hover:text-white">
-                          實際為 0 / 未使用編號（{zeroEntries.length} 項）
+                          實際為 0 / 未使用編號（{zeroRows.length} 項）
                         </span>
                         <span className="text-[11px] text-slate-500 hidden sm:inline">
                           開關樓層時自動歸類，不會遺失門窗規格
@@ -2041,7 +2298,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          const codes = zeroEntries.map((e) => e.code);
+                          const codes = Array.from(new Set(zeroRows.map((r) => r.entry.code)));
                           if (onBatchHideCodes) {
                             onBatchHideCodes(codes, true);
                           } else {
@@ -2051,7 +2308,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-amber-500/20 border border-slate-700 hover:border-amber-500/45 text-amber-200 text-[11px] font-bold inline-flex items-center gap-1 transition cursor-pointer shrink-0"
                       >
                         <EyeOff className="w-3 h-3" />
-                        隱藏全部 0 數量（{zeroEntries.length}）
+                        隱藏全部 0 數量（{zeroRows.length}）
                       </button>
                     </div>
 
@@ -2063,9 +2320,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         }}
                       >
                         <table className="w-full border-collapse text-xs min-w-[680px] sm:min-w-0">
-                          {renderTableHeader(activeEntries.length === 0)}
+                          {renderTableHeader(activeRows.length === 0)}
                           <tbody className="divide-y divide-slate-800/70">
-                            {zeroEntries.map((entry) => renderEntryRow(entry, true))}
+                            {zeroRows.map((r) => renderEntryRow(r, true))}
                           </tbody>
                         </table>
                       </div>
@@ -2214,14 +2471,27 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       {detailModal && (() => {
         const normModalCode = normalizeCode(detailModal.code) || detailModal.code;
         const entry = findScheduleEntry(scheduleDict, detailModal.code)?.entry;
-        const occs = occurrencesByCode[normModalCode] || [];
-        const usage = usageByCode[normModalCode] || {
-          totalQty: 0,
-          ignoredQty: 0,
-          activeQty: 0,
-          totalM: 0,
-          cai: 0,
-        };
+        const floorFilterSet = detailModal.floorIds ? new Set(detailModal.floorIds) : null;
+        const occs = (occurrencesByCode[normModalCode] || []).filter(
+          (o) => !floorFilterSet || floorFilterSet.has(o.floorId)
+        );
+        const usage = floorFilterSet
+          ? occs.reduce(
+              (acc, o) => {
+                acc.totalQty += o.multiplier;
+                if (o.ignored) acc.ignoredQty += o.multiplier;
+                else acc.activeQty += o.multiplier;
+                return acc;
+              },
+              { totalQty: 0, ignoredQty: 0, activeQty: 0, totalM: 0, cai: 0 }
+            )
+          : usageByCode[normModalCode] || {
+              totalQty: 0,
+              ignoredQty: 0,
+              activeQty: 0,
+              totalM: 0,
+              cai: 0,
+            };
         const filteredOccs = occs.filter((o) => {
           if (detailModal.filter === 'ignored') return o.ignored;
           if (detailModal.filter === 'active') return !o.ignored;
@@ -2244,6 +2514,11 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     <span className="font-mono text-base font-extrabold text-white">
                       {detailModal.code}
                     </span>
+                    {detailModal.groupLabel && (
+                      <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/45 text-[10px] font-bold text-cyan-200">
+                        {detailModal.groupLabel}
+                      </span>
+                    )}
                     <span className="text-sm font-bold text-slate-300">分布位置明細</span>
                     {entry && (
                       <span
@@ -2389,15 +2664,19 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
         );
       })()}
 
-      {/* Modal: Quick Switch Category for a Schedule Code */}
-      {catPickerCode &&
+      {/* Modal: Quick Switch Category for a Schedule Code (or specific FloorGroup) */}
+      {catPickerTarget &&
         (() => {
-          const targetEntry = findScheduleEntry(scheduleDict, catPickerCode)?.entry;
+          const targetEntry = findScheduleEntry(scheduleDict, catPickerTarget.code)?.entry;
           if (!targetEntry) return null;
+          const activeGroup = catPickerTarget.groupId
+            ? targetEntry.floorGroups?.find((g) => g.id === catPickerTarget.groupId)
+            : undefined;
+          const currentCat = activeGroup?.category ?? targetEntry.category;
           return (
             <div
               className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
-              onClick={() => setCatPickerCode(null)}
+              onClick={() => setCatPickerTarget(null)}
             >
               <div
                 onClick={(e) => e.stopPropagation()}
@@ -2407,15 +2686,16 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   <div className="min-w-0">
                     <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
                       <Tag className="w-4 h-4 text-cyan-400 shrink-0" />
-                      切換「{targetEntry.code}」門窗分類
+                      切換「{targetEntry.code}
+                      {catPickerTarget.groupLabel ? `（${catPickerTarget.groupLabel}）` : ''}」門窗分類
                     </h3>
                     <p className="text-[11px] text-slate-400 mt-0.5">
-                      切換後將自動依目前報價單同步重算請款品項（不動歸戶與尺寸）
+                      切換後將自動依目前報價單同步重算{activeGroup ? '此分組' : ''}請款品項（不動歸戶與尺寸）
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setCatPickerCode(null)}
+                    onClick={() => setCatPickerTarget(null)}
                     className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white shrink-0"
                   >
                     <X className="w-4 h-4" />
@@ -2424,14 +2704,18 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
 
                 <div className="flex flex-wrap gap-2 max-h-64 overflow-y-auto py-1">
                   {allCategories.map((cat) => {
-                    const isCur = targetEntry.category === cat;
+                    const isCur = currentCat === cat;
                     return (
                       <button
                         key={cat}
                         type="button"
                         onClick={() => {
-                          onUpdateEntry(targetEntry.code, { category: cat });
-                          setCatPickerCode(null);
+                          if (activeGroup && onUpdateFloorGroup) {
+                            onUpdateFloorGroup(targetEntry.code, activeGroup.id, { category: cat });
+                          } else {
+                            onUpdateEntry(targetEntry.code, { category: cat });
+                          }
+                          setCatPickerTarget(null);
                         }}
                         className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
                           isCur
@@ -2447,9 +2731,10 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     type="button"
                     onClick={() => {
                       const code = targetEntry.code;
-                      setCatPickerCode(null);
+                      const groupId = activeGroup?.id;
+                      setCatPickerTarget(null);
                       setCatPromptDraft('');
-                      setCatPromptTarget({ type: 'entry', code });
+                      setCatPromptTarget({ type: 'entry', code, groupId });
                     }}
                     className="px-3 py-1.5 rounded-xl border border-dashed border-orange-500/60 bg-orange-500/10 hover:bg-orange-500/20 text-orange-300 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
                   >
@@ -2462,11 +2747,15 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           );
         })()}
 
-      {/* Modal: Direct Quote Allocations Editor for a Schedule Code */}
+      {/* Modal: Direct Quote Allocations Editor for a Schedule Code (or FloorGroup) */}
       {allocManagerTarget &&
         (() => {
           const targetEntry = findScheduleEntry(scheduleDict, allocManagerTarget.code)?.entry;
           if (!targetEntry) return null;
+          const activeGroup = allocManagerTarget.groupId
+            ? targetEntry.floorGroups?.find((g) => g.id === allocManagerTarget.groupId)
+            : undefined;
+          const effCat = activeGroup?.category ?? targetEntry.category;
           return (
             <div
               className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
@@ -2480,11 +2769,13 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   <div className="min-w-0">
                     <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
                       <SlidersHorizontal className="w-4 h-4 text-sky-400 shrink-0" />
-                      編輯「{targetEntry.code}」請款品項
+                      編輯「{targetEntry.code}
+                      {allocManagerTarget.groupLabel ? `（${allocManagerTarget.groupLabel}）` : ''}
+                      」請款品項
                     </h3>
                     <p className="text-[11px] text-slate-400 mt-0.5">
-                      分類：{targetEntry.category}・尺寸 {targetEntry.width.toFixed(2)} ×{' '}
-                      {targetEntry.height.toFixed(2)} m（僅更新請款項目，不動歸戶與分類）
+                      分類：{effCat}・尺寸 {targetEntry.width.toFixed(2)} ×{' '}
+                      {targetEntry.height.toFixed(2)} m（僅更新{activeGroup ? '此樓層分組' : ''}請款項目，不動歸戶與分類）
                     </p>
                   </div>
                   <button
@@ -2496,12 +2787,50 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   </button>
                 </div>
 
+                {allocManagerTarget.draft.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <span className="text-[11px] font-bold text-slate-400 mr-1">快速單／雙面：</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAllocManagerTarget((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                draft: prev.draft.map((a) => ({ ...a, multiplier: 1 })),
+                              }
+                            : null
+                        )
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-500/20 border border-slate-700 hover:border-sky-400/50 text-[11px] font-bold text-sky-200 cursor-pointer"
+                    >
+                      全部設為單面 ×1
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAllocManagerTarget((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                draft: prev.draft.map((a) => ({ ...a, multiplier: 2 })),
+                              }
+                            : null
+                        )
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-amber-500/20 border border-slate-700 hover:border-amber-400/50 text-[11px] font-bold text-amber-200 cursor-pointer"
+                    >
+                      全部設為雙面 ×2
+                    </button>
+                  </div>
+                )}
+
                 <div className="flex-1 overflow-y-auto pr-0.5">
                   <QuoteAllocationsEditor
                     allocations={allocManagerTarget.draft}
                     width={targetEntry.width}
                     height={targetEntry.height}
-                    category={targetEntry.category}
+                    category={effCat}
                     billingItems={billingItems}
                     mode="full"
                     onChange={(next) =>
@@ -2515,10 +2844,10 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     type="button"
                     onClick={() => {
                       const defaults = buildDefaultAllocationsForCategory(
-                        targetEntry.category,
+                        effCat,
                         billingItems,
                         {
-                          isWetZone: isScheduleEntryWetZone(targetEntry),
+                          isWetZone: isScheduleEntryWetZone({ ...targetEntry, category: effCat }),
                           codePrefix: `alloc_${targetEntry.code}`,
                         }
                       );
@@ -2541,9 +2870,15 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        onUpdateEntry(targetEntry.code, {
-                          quoteAllocations: allocManagerTarget.draft,
-                        });
+                        if (activeGroup && onUpdateFloorGroup) {
+                          onUpdateFloorGroup(targetEntry.code, activeGroup.id, {
+                            quoteAllocations: allocManagerTarget.draft,
+                          });
+                        } else {
+                          onUpdateEntry(targetEntry.code, {
+                            quoteAllocations: allocManagerTarget.draft,
+                          });
+                        }
                         setAllocManagerTarget(null);
                       }}
                       className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
@@ -2583,7 +2918,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
             </div>
             <p className="text-xs text-slate-400">
               {catPromptTarget.type === 'entry'
-                ? `建立後將立即套用至門窗編號「${catPromptTarget.code}」，並同步連動標準層明細與請款報價台。`
+                ? `建立後將立即套用至門窗編號「${catPromptTarget.code}」${catPromptTarget.groupId ? '（該樓層分組）' : ''}，並同步連動標準層明細與請款報價台。`
                 : '建立後將立即選用至新門窗表單，並同步至全站分類選單。'}
             </p>
             <input
@@ -2934,264 +3269,610 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
 
       {/* Floating Batch Action Bar */}
       {batchMode &&
-        batchSelectedCodes.size > 0 &&
+        batchSelectedRowIds.size > 0 &&
         typeof document !== 'undefined' &&
-        createPortal(
-          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(96vw,780px)] rounded-2xl bg-slate-900/95 backdrop-blur border border-cyan-500/50 shadow-2xl shadow-slate-950/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 safe-bottom">
-            <div className="flex items-center gap-2">
-              <span className="px-2.5 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-xs font-extrabold text-cyan-200 font-mono">
-                已選 {batchSelectedCodes.size} 筆
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  const list = zeroSectionOpen
-                    ? entries
-                    : entries.filter(
-                        (e) =>
-                          (usageByCode[normalizeCode(e.code) || e.code]?.activeQty ?? 0) > 0
-                      );
-                  setBatchSelectedCodes(new Set(list.map((e) => e.code)));
-                }}
-                className="text-[11px] font-bold text-slate-300 hover:text-cyan-200 cursor-pointer"
-              >
-                全選目前
-              </button>
-              <button
-                type="button"
-                onClick={() => setBatchSelectedCodes(new Set())}
-                className="text-[11px] font-bold text-slate-400 hover:text-white cursor-pointer"
-              >
-                取消全選
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  setBatchAllocModal({ mode: 'append_allocs', draft: [] })
-                }
-                className="px-3 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
-              >
-                批次請款品項
-              </button>
-              <button
-                type="button"
-                onClick={() => setBatchCatModalOpen(true)}
-                className="px-3 py-1.5 rounded-xl bg-indigo-500/25 hover:bg-indigo-500/35 border border-indigo-400/50 text-indigo-100 text-xs font-bold cursor-pointer"
-              >
-                批次改分類
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const codes = Array.from(batchSelectedCodes);
-                  if (onBatchHideCodes) {
-                    onBatchHideCodes(codes, true);
-                  } else {
-                    for (const c of codes) onToggleHideCode?.(c, true);
-                  }
-                  setBatchSelectedCodes(new Set());
-                }}
-                className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 text-xs font-bold cursor-pointer"
-              >
-                批次隱藏
-              </button>
-              <button
-                type="button"
-                onClick={() => setBatchDeleteConfirmOpen(true)}
-                className="px-3 py-1.5 rounded-xl bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/50 text-rose-200 text-xs font-bold cursor-pointer"
-              >
-                批次刪除
-              </button>
-            </div>
-          </div>,
-          document.body
-        )}
-
-      {/* Modal: Batch Quote Allocations Editor */}
-      {batchAllocModal &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-            onClick={() => setBatchAllocModal(null)}
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-sky-500/50 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col safe-bottom"
-            >
-              <div className="flex items-start justify-between gap-2 shrink-0">
-                <div>
-                  <h3 className="text-sm font-extrabold text-white">
-                    批次設定請款品項（已選 {batchSelectedCodes.size} 筆）
-                  </h3>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    選擇「追加品項」保留各編號既有品項，或「整批覆蓋」統一改成下方清單。
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setBatchAllocModal(null)}
-                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setBatchAllocModal((prev) =>
-                      prev ? { ...prev, mode: 'append_allocs' } : null
-                    )
-                  }
-                  className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
-                    batchAllocModal.mode === 'append_allocs'
-                      ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                      : 'bg-slate-950 border-slate-800 text-slate-400'
-                  }`}
-                >
-                  追加品項（保留原有）
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setBatchAllocModal((prev) =>
-                      prev ? { ...prev, mode: 'replace_allocs' } : null
-                    )
-                  }
-                  className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
-                    batchAllocModal.mode === 'replace_allocs'
-                      ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                      : 'bg-slate-950 border-slate-800 text-slate-400'
-                  }`}
-                >
-                  整批覆蓋（取代原有）
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto pr-0.5">
-                <QuoteAllocationsEditor
-                  allocations={batchAllocModal.draft}
-                  width={1}
-                  height={2}
-                  category={allCategories[0] || '落地窗、房間窗'}
-                  billingItems={billingItems}
-                  mode="full"
-                  onChange={(next) =>
-                    setBatchAllocModal((prev) => (prev ? { ...prev, draft: next } : null))
-                  }
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setBatchAllocModal(null)}
-                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const codes = Array.from(batchSelectedCodes);
-                    onBatchUpdateEntries?.(codes, {
-                      kind: batchAllocModal.mode,
-                      allocations: batchAllocModal.draft,
-                    });
-                    setBatchAllocModal(null);
-                    setBatchSelectedCodes(new Set());
-                  }}
-                  className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
-                >
-                  套用至這 {batchSelectedCodes.size} 筆
-                </button>
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
-
-      {/* Modal: Batch Category Picker */}
-      {batchCatModalOpen &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-            onClick={() => setBatchCatModalOpen(false)}
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-indigo-500/50 shadow-2xl p-5 space-y-3 safe-bottom"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-extrabold text-white">
-                    批次更改分類（已選 {batchSelectedCodes.size} 筆）
-                  </h3>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    將依目前報價單自動重建對應的請款品項（不動歸戶與尺寸）。
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setBatchCatModalOpen(false)}
-                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="flex flex-wrap gap-2">
-                {allCategories.map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => {
-                      const codes = Array.from(batchSelectedCodes);
-                      onBatchUpdateEntries?.(codes, {
-                        kind: 'set_category',
-                        category: cat,
-                      });
-                      setBatchCatModalOpen(false);
-                      setBatchSelectedCodes(new Set());
-                    }}
-                    className={`px-3 py-1.5 rounded-full border text-xs font-bold hover:ring-2 hover:ring-cyan-400/70 transition cursor-pointer ${getCategoryBadgeClass(
-                      cat,
-                      customCategories
-                    )}`}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
-
-      {/* Modal: Batch Delete Confirmation */}
-      <ConfirmDeleteModal
-        open={batchDeleteConfirmOpen}
-        title={`確認批次刪除 ${batchSelectedCodes.size} 項門窗編號？`}
-        description="刪除後將一併清理各樓層圖面上對應的殘留標點。"
-        impactNote="刪除後將立即重算全案米數與報價總計（可於頂部點「復原」一次還原）。"
-        onCancel={() => setBatchDeleteConfirmOpen(false)}
-        onConfirm={() => {
-          const codes = Array.from(batchSelectedCodes);
-          setBatchDeleteConfirmOpen(false);
-          if (onBatchDeleteEntries) {
-            onBatchDeleteEntries(codes);
-          } else {
-            for (const c of codes) onDeleteEntry?.(c);
+        (() => {
+          const allRowLookup = new Map<string, { code: string; groupId?: string }>();
+          const allSelectableIds: string[] = [];
+          const activeList: FloorPlanData[] = [
+            ...(standardFloors && standardFloors.length > 0 ? standardFloors : [standardFloor]),
+            ...nonStandardFloors,
+          ];
+          for (const e of entries) {
+            const norm = normalizeCode(e.code) || e.code;
+            const baseActiveQty = usageByCode[norm]?.activeQty ?? 0;
+            if (Array.isArray(e.floorGroups) && e.floorGroups.length >= 2) {
+              const occs = occurrencesByCode[norm] || [];
+              for (const fg of e.floorGroups) {
+                const rid = `${e.code}::${fg.id}`;
+                allRowLookup.set(rid, { code: e.code, groupId: fg.id });
+                const fgActive = occs
+                  .filter((o) => !o.ignored && fg.floorIds.includes(o.floorId))
+                  .reduce((s, o) => s + o.multiplier, 0);
+                if (zeroSectionOpen || fgActive > 0) allSelectableIds.push(rid);
+              }
+            } else {
+              allRowLookup.set(e.code, { code: e.code });
+              if (zeroSectionOpen || baseActiveQty > 0) allSelectableIds.push(e.code);
+            }
           }
-          setBatchSelectedCodes(new Set());
-        }}
-      />
+          const selectedTargets = Array.from(batchSelectedRowIds)
+            .map((rid) => allRowLookup.get(rid))
+            .filter((x): x is { code: string; groupId?: string } => Boolean(x));
+          const uniqueSelectedCodes = Array.from(new Set(selectedTargets.map((t) => t.code)));
+
+          return (
+            <>
+              {createPortal(
+                <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(96vw,840px)] rounded-2xl bg-slate-900/95 backdrop-blur border border-cyan-500/50 shadow-2xl shadow-slate-950/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 safe-bottom">
+                  <div className="flex items-center gap-2">
+                    <span className="px-2.5 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-xs font-extrabold text-cyan-200 font-mono">
+                      已選 {batchSelectedRowIds.size} 列
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBatchSelectedRowIds(new Set(allSelectableIds))}
+                      className="text-[11px] font-bold text-slate-300 hover:text-cyan-200 cursor-pointer"
+                    >
+                      全選目前
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBatchSelectedRowIds(new Set())}
+                      className="text-[11px] font-bold text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      取消全選
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchAllocModal({ mode: 'append_allocs', draft: [] })
+                      }
+                      className="px-3 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                    >
+                      批次請款品項
+                    </button>
+                    {onSetFloorGroups && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const enabledIds = activeList
+                            .filter((f) => f.enabled && f.multiplier > 0)
+                            .map((f) => f.id);
+                          setSplitModal({
+                            codes: uniqueSelectedCodes,
+                            groups: [
+                              { id: 'grp_1', label: '低樓層', floorIds: [...enabledIds] },
+                              { id: 'grp_2', label: '高樓層', floorIds: [] },
+                            ],
+                            isEditingExisting: false,
+                            showAllFloors: false,
+                          });
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/50 text-cyan-200 text-xs font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Split className="w-3.5 h-3.5" />
+                        批次拆分
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setBatchCatModalOpen(true)}
+                      className="px-3 py-1.5 rounded-xl bg-indigo-500/25 hover:bg-indigo-500/35 border border-indigo-400/50 text-indigo-100 text-xs font-bold cursor-pointer"
+                    >
+                      批次改分類
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onBatchHideCodes) {
+                          onBatchHideCodes(uniqueSelectedCodes, true);
+                        } else {
+                          for (const c of uniqueSelectedCodes) onToggleHideCode?.(c, true);
+                        }
+                        setBatchSelectedRowIds(new Set());
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 text-xs font-bold cursor-pointer"
+                    >
+                      批次隱藏
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBatchDeleteConfirmOpen(true)}
+                      className="px-3 py-1.5 rounded-xl bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/50 text-rose-200 text-xs font-bold cursor-pointer"
+                    >
+                      批次刪除
+                    </button>
+                  </div>
+                </div>,
+                document.body
+              )}
+
+              {/* Modal: Batch Quote Allocations Editor */}
+              {batchAllocModal &&
+                createPortal(
+                  <div
+                    className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+                    onClick={() => setBatchAllocModal(null)}
+                  >
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-sky-500/50 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col safe-bottom"
+                    >
+                      <div className="flex items-start justify-between gap-2 shrink-0">
+                        <div>
+                          <h3 className="text-sm font-extrabold text-white">
+                            批次設定請款品項（已選 {selectedTargets.length} 列）
+                          </h3>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            選擇「追加品項」保留既有品項，或「整批覆蓋」統一改成下方清單。
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setBatchAllocModal(null)}
+                          className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchAllocModal((prev) =>
+                              prev ? { ...prev, mode: 'append_allocs' } : null
+                            )
+                          }
+                          className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
+                            batchAllocModal.mode === 'append_allocs'
+                              ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                              : 'bg-slate-950 border-slate-800 text-slate-400'
+                          }`}
+                        >
+                          追加品項（保留原有）
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchAllocModal((prev) =>
+                              prev ? { ...prev, mode: 'replace_allocs' } : null
+                            )
+                          }
+                          className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
+                            batchAllocModal.mode === 'replace_allocs'
+                              ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                              : 'bg-slate-950 border-slate-800 text-slate-400'
+                          }`}
+                        >
+                          整批覆蓋（取代原有）
+                        </button>
+                      </div>
+
+                      {batchAllocModal.draft.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <span className="text-[11px] font-bold text-slate-400 mr-1">
+                            快速單／雙面：
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setBatchAllocModal((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      draft: prev.draft.map((a) => ({ ...a, multiplier: 1 })),
+                                    }
+                                  : null
+                              )
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-500/20 border border-slate-700 text-[11px] font-bold text-sky-200 cursor-pointer"
+                          >
+                            全部設為單面 ×1
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setBatchAllocModal((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      draft: prev.draft.map((a) => ({ ...a, multiplier: 2 })),
+                                    }
+                                  : null
+                              )
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-amber-500/20 border border-slate-700 text-[11px] font-bold text-amber-200 cursor-pointer"
+                          >
+                            全部設為雙面 ×2
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="flex-1 overflow-y-auto pr-0.5">
+                        <QuoteAllocationsEditor
+                          allocations={batchAllocModal.draft}
+                          width={1}
+                          height={2}
+                          category={allCategories[0] || '落地窗、房間窗'}
+                          billingItems={billingItems}
+                          mode="full"
+                          onChange={(next) =>
+                            setBatchAllocModal((prev) =>
+                              prev ? { ...prev, draft: next } : null
+                            )
+                          }
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setBatchAllocModal(null)}
+                          className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onBatchUpdateEntries?.(selectedTargets, {
+                              kind: batchAllocModal.mode,
+                              allocations: batchAllocModal.draft,
+                            });
+                            setBatchAllocModal(null);
+                            setBatchSelectedRowIds(new Set());
+                          }}
+                          className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                        >
+                          套用至這 {selectedTargets.length} 列
+                        </button>
+                      </div>
+                    </div>
+                  </div>,
+                  document.body
+                )}
+
+              {/* Modal: Batch Category Picker */}
+              {batchCatModalOpen &&
+                createPortal(
+                  <div
+                    className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+                    onClick={() => setBatchCatModalOpen(false)}
+                  >
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-indigo-500/50 shadow-2xl p-5 space-y-3 safe-bottom"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-extrabold text-white">
+                            批次更改分類（已選 {selectedTargets.length} 列）
+                          </h3>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            將依目前報價單自動重建對應的請款品項（不動歸戶與尺寸）。
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setBatchCatModalOpen(false)}
+                          className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {allCategories.map((cat) => (
+                          <button
+                            key={cat}
+                            type="button"
+                            onClick={() => {
+                              onBatchUpdateEntries?.(selectedTargets, {
+                                kind: 'set_category',
+                                category: cat,
+                              });
+                              setBatchCatModalOpen(false);
+                              setBatchSelectedRowIds(new Set());
+                            }}
+                            className={`px-3 py-1.5 rounded-full border text-xs font-bold hover:ring-2 hover:ring-cyan-400/70 transition cursor-pointer ${getCategoryBadgeClass(
+                              cat,
+                              customCategories
+                            )}`}
+                          >
+                            {cat}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>,
+                  document.body
+                )}
+
+              {/* Modal: Batch Delete Confirmation */}
+              <ConfirmDeleteModal
+                open={batchDeleteConfirmOpen}
+                title={`確認批次刪除 ${uniqueSelectedCodes.length} 項門窗編號？`}
+                description="刪除後將一併清理各樓層圖面上對應的殘留標點。"
+                impactNote="刪除後將立即重算全案米數與報價總計（可於頂部點「復原」一次還原）。"
+                onCancel={() => setBatchDeleteConfirmOpen(false)}
+                onConfirm={() => {
+                  setBatchDeleteConfirmOpen(false);
+                  if (onBatchDeleteEntries) {
+                    onBatchDeleteEntries(uniqueSelectedCodes);
+                  } else {
+                    for (const c of uniqueSelectedCodes) onDeleteEntry?.(c);
+                  }
+                  setBatchSelectedRowIds(new Set());
+                }}
+              />
+            </>
+          );
+        })()}
+
+      {/* Modal: 依樓層卡片拆分／合併門窗打法 */}
+      {splitModal &&
+        typeof document !== 'undefined' &&
+        (() => {
+          const allFloorsCombined = [
+            ...(standardFloors && standardFloors.length > 0 ? standardFloors : [standardFloor]),
+            ...nonStandardFloors,
+          ];
+          const isSingle = splitModal.codes.length === 1;
+          const singleNorm = isSingle ? normalizeCode(splitModal.codes[0]) || splitModal.codes[0] : '';
+          const occCountByFloor = new Map<string, number>();
+          if (isSingle) {
+            for (const o of occurrencesByCode[singleNorm] || []) {
+              if (!o.ignored) {
+                occCountByFloor.set(o.floorId, (occCountByFloor.get(o.floorId) || 0) + 1);
+              }
+            }
+          }
+          const candidateFloors = splitModal.showAllFloors
+            ? allFloorsCombined
+            : allFloorsCombined.filter(
+                (fl) =>
+                  (fl.enabled && fl.multiplier > 0) ||
+                  splitModal.groups.some((g) => g.floorIds.includes(fl.id))
+              );
+          const displayFloors = isSingle && !splitModal.showAllFloors
+            ? candidateFloors.filter(
+                (fl) =>
+                  occCountByFloor.has(fl.id) ||
+                  splitModal.groups.some((g) => g.floorIds.includes(fl.id))
+              )
+            : candidateFloors;
+          const effectiveDisplayFloors =
+            displayFloors.length > 0 ? displayFloors : candidateFloors;
+
+          const nonEmptyGroups = splitModal.groups.filter((g) => g.floorIds.length > 0);
+          const canConfirm = nonEmptyGroups.length >= 2;
+
+          const assignFloorToGroup = (groupIdx: number, floorId: string) => {
+            setSplitModal((prev) => {
+              if (!prev) return null;
+              return {
+                ...prev,
+                groups: prev.groups.map((g, idx) => {
+                  if (idx === groupIdx) {
+                    return g.floorIds.includes(floorId)
+                      ? g
+                      : { ...g, floorIds: [...g.floorIds, floorId] };
+                  }
+                  return { ...g, floorIds: g.floorIds.filter((id) => id !== floorId) };
+                }),
+              };
+            });
+          };
+
+          return createPortal(
+            <div
+              className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+              onClick={() => setSplitModal(null)}
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-xl rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-cyan-500/50 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col safe-bottom"
+              >
+                <div className="flex items-start justify-between gap-2 shrink-0">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                      <Split className="w-4 h-4 text-cyan-400" />
+                      {isSingle
+                        ? `依樓層拆分「${splitModal.codes[0]}」打法`
+                        : `批次依樓層拆分（${splitModal.codes.length} 筆編號）`}
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      2D 圖面仍維持原編號，寬高尺寸全案共用；拆完後各組可分別設定請款品項、公式與單／雙面。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSplitModal(null)}
+                    className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto space-y-3 pr-0.5">
+                  {splitModal.groups.map((grp, gIdx) => (
+                    <div
+                      key={grp.id}
+                      className="rounded-xl bg-slate-950/90 border border-slate-800 p-3 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-1 min-w-0">
+                          <span className="px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-200 text-[10px] font-bold shrink-0">
+                            分組 {gIdx + 1}
+                          </span>
+                          <input
+                            type="text"
+                            value={grp.label}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setSplitModal((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      groups: prev.groups.map((x, idx) =>
+                                        idx === gIdx ? { ...x, label: val } : x
+                                      ),
+                                    }
+                                  : null
+                              );
+                            }}
+                            placeholder="例：低樓層 / 高樓層"
+                            className="flex-1 min-w-0 rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1 text-xs font-bold text-white focus:border-cyan-400 focus:outline-none"
+                          />
+                        </div>
+                        <span className="text-[10.5px] font-mono text-slate-400 shrink-0">
+                          {grp.floorIds.length} 層圖
+                        </span>
+                        {splitModal.groups.length > 2 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSplitModal((prev) => {
+                                if (!prev || prev.groups.length <= 2) return prev;
+                                const removed = prev.groups[gIdx];
+                                const rest = prev.groups.filter((_, idx) => idx !== gIdx);
+                                rest[0] = {
+                                  ...rest[0],
+                                  floorIds: Array.from(
+                                    new Set([...rest[0].floorIds, ...removed.floorIds])
+                                  ),
+                                };
+                                return { ...prev, groups: rest };
+                              })
+                            }
+                            aria-label="移除此分組"
+                            className="p-1 rounded-lg bg-slate-900 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {effectiveDisplayFloors.map((fl) => {
+                          const inThis = grp.floorIds.includes(fl.id);
+                          const cnt = occCountByFloor.get(fl.id);
+                          return (
+                            <button
+                              key={fl.id}
+                              type="button"
+                              onClick={() => assignFloorToGroup(gIdx, fl.id)}
+                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold transition cursor-pointer ${
+                                inThis
+                                  ? 'bg-cyan-500 text-slate-950 border-cyan-300 shadow-sm'
+                                  : 'bg-slate-900 text-slate-400 border-slate-700 hover:border-slate-500 hover:text-slate-200'
+                              }`}
+                            >
+                              {fl.name}
+                              <span className="ml-1 font-mono text-[10px] opacity-80">
+                                ×{fl.multiplier}
+                              </span>
+                              {cnt != null && (
+                                <span className="ml-1 font-mono text-[10px] opacity-80">
+                                  ({cnt})
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSplitModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                groups: [
+                                  ...prev.groups,
+                                  {
+                                    id: `grp_${Date.now().toString(36)}`,
+                                    label: `分組 ${prev.groups.length + 1}`,
+                                    floorIds: [],
+                                  },
+                                ],
+                              }
+                            : null
+                        )
+                      }
+                      className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      新增分組
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSplitModal((prev) =>
+                          prev ? { ...prev, showAllFloors: !prev.showAllFloors } : null
+                        )
+                      }
+                      className="text-[11px] font-bold text-slate-400 hover:text-cyan-300 cursor-pointer"
+                    >
+                      {splitModal.showAllFloors ? '只顯示有出現的樓層' : '顯示全部樓層卡片'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800 shrink-0">
+                  <div>
+                    {splitModal.isEditingExisting && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSetFloorGroups?.(splitModal.codes, []);
+                          setSplitModal(null);
+                        }}
+                        className="px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 text-xs font-bold cursor-pointer"
+                      >
+                        合併回單列
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSplitModal(null)}
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canConfirm}
+                      onClick={() => {
+                        onSetFloorGroups?.(splitModal.codes, nonEmptyGroups);
+                        setSplitModal(null);
+                        setBatchSelectedRowIds(new Set());
+                      }}
+                      className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 text-xs font-extrabold cursor-pointer"
+                    >
+                      {splitModal.isEditingExisting
+                        ? '儲存分組設定'
+                        : `確認拆分為 ${nonEmptyGroups.length} 組`}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>,
+            document.body
+          );
+        })()}
 
       {/* Modal: 一鍵清理冗長編號預覽確認 */}
       {cleanupModalOpen &&

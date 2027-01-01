@@ -121,7 +121,7 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = React.memo(({
 
     for (const m of floor.markers) {
       const entry = findScheduleEntry(scheduleDict, m.code)?.entry;
-      const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+      const spec = getEffectiveMarkerSchedule(m, scheduleDict, floor.id);
       const effUnit = getEffectiveMarkerUnit(m, floor.zones);
       const normCode = normalizeCode(m.code) || m.code;
 
@@ -243,6 +243,7 @@ export const FloorMatrixTable: React.FC<FloorMatrixTableProps> = React.memo(({
       };
     });
   }, [
+    floor.id,
     floor.markers,
     floor.zones,
     scheduleDict,

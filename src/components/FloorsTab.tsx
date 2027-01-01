@@ -131,7 +131,7 @@ const FloorCardContent: React.FC<FloorCardContentProps> = ({
   let alumM = 0;
   let fireCnt = 0;
   for (const m of activeMarkers) {
-    const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+    const spec = getEffectiveMarkerSchedule(m, scheduleDict, floor.id);
     if (
       spec.category === '落地窗、房間窗' ||
       spec.category === '工作陽台二次窗' ||

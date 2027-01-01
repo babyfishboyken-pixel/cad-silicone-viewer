@@ -18,6 +18,7 @@ import type {
   ResponsibilityStatus,
   SanitaryMode,
   ScheduleEntry,
+  ScheduleFloorGroup,
   SpaceLabel,
   UnitMarkerLabel,
   WallSegment,
@@ -355,6 +356,27 @@ function parseQuoteAllocations(raw: unknown): QuoteAllocation[] | undefined {
     });
   }
   return parsed;
+}
+
+function parseScheduleFloorGroups(
+  raw: unknown,
+  customCategories?: Set<string>
+): ScheduleFloorGroup[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ScheduleFloorGroup[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const o = asObj(raw[i]);
+    if (!o) continue;
+    const floorIds = Array.isArray(o.floorIds)
+      ? o.floorIds.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    const label = String(o.label ?? '').trim() || `分組 ${i + 1}`;
+    const id = String(o.id ?? `grp_${i + 1}`).trim() || `grp_${i + 1}`;
+    const category = mapDesktopCategory(o.category, o.category_label, customCategories);
+    const quoteAllocations = parseQuoteAllocations(o.quoteAllocations) ?? [];
+    out.push({ id, label, floorIds, category, quoteAllocations });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function parsePoint(p: unknown): Point2D | null {
@@ -741,6 +763,9 @@ function parseScheduleDict(
         category: cat,
         need_interior_caulk: Boolean(o.need_interior_caulk),
         quoteAllocations: parseQuoteAllocations(o.quoteAllocations),
+        ...(parseScheduleFloorGroups(o.floorGroups, customCategories)
+          ? { floorGroups: parseScheduleFloorGroups(o.floorGroups, customCategories) }
+          : {}),
         note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
         needs_review: Boolean(o.needs_review),
         review_reasons: Array.isArray(o.review_reasons) ? o.review_reasons.map(String) : undefined,
@@ -771,6 +796,9 @@ function parseScheduleDict(
           category: cat,
           need_interior_caulk: Boolean(o.need_interior_caulk),
           quoteAllocations: parseQuoteAllocations(o.quoteAllocations),
+          ...(parseScheduleFloorGroups(o.floorGroups, customCategories)
+            ? { floorGroups: parseScheduleFloorGroups(o.floorGroups, customCategories) }
+            : {}),
           note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
           needs_review: Boolean(o.needs_review),
           review_reasons: Array.isArray(o.review_reasons) ? o.review_reasons.map(String) : undefined,
@@ -1707,6 +1735,9 @@ export function buildGasSavePayload(
       height_m: roundTo(d.height, 3),
       need_interior_caulk: Boolean(d.need_interior_caulk),
       ...(Array.isArray(d.quoteAllocations) ? { quoteAllocations: d.quoteAllocations } : {}),
+      ...(Array.isArray(d.floorGroups) && d.floorGroups.length > 0
+        ? { floorGroups: d.floorGroups }
+        : {}),
       source_note: d.note || '',
     };
   });
@@ -1823,7 +1854,7 @@ export function buildGasSavePayload(
       : {}),
     markers: fl.markers.map((m) => {
       const effUnit = getEffectiveMarkerUnit(m, fl.zones);
-      const spec = getEffectiveMarkerSchedule(m, state.schedule_dict);
+      const spec = getEffectiveMarkerSchedule(m, state.schedule_dict, fl.id);
       return {
         id: m.id,
         code: m.code,

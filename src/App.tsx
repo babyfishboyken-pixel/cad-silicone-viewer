@@ -96,6 +96,7 @@ import type {
   QuoteAllocation,
   QuoteTemplate,
   ScheduleEntry,
+  ScheduleFloorGroup,
   SpaceBaseOverrides,
   WorkflowStepKey,
   WorkspaceState,
@@ -3262,29 +3263,211 @@ export function App() {
     showToast('success', '已恢復顯示所有隱藏編號');
   };
 
-  const handleBatchUpdateScheduleEntries = (
+  const handleUpdateScheduleFloorGroup = (
+    code: string,
+    groupId: string,
+    patch: Partial<Pick<ScheduleFloorGroup, 'label' | 'category' | 'quoteAllocations'>>
+  ) => {
+    const targetNorm = normalizeCode(code);
+    if (!targetNorm || !groupId) return;
+
+    mutateWorkspace((prev) => {
+      const found = findScheduleEntry(prev.schedule_dict, code);
+      if (!found || !Array.isArray(found.entry.floorGroups)) return prev;
+      const targetGroup = found.entry.floorGroups.find((g) => g.id === groupId);
+      if (!targetGroup) return prev;
+
+      const nextCategory = patch.category ?? targetGroup.category;
+      const nextAllocs =
+        patch.quoteAllocations !== undefined
+          ? patch.quoteAllocations
+          : patch.category !== undefined
+            ? buildDefaultAllocationsForCategory(nextCategory, prev.billing_items, {
+                isWetZone: isScheduleEntryWetZone({ ...found.entry, category: nextCategory }),
+                codePrefix: `alloc_${found.key}_${groupId}`,
+              })
+            : targetGroup.quoteAllocations;
+
+      const updatedGroup: ScheduleFloorGroup = {
+        ...targetGroup,
+        ...(patch.label !== undefined ? { label: patch.label } : {}),
+        category: nextCategory,
+        quoteAllocations: nextAllocs,
+      };
+
+      const nextFloorGroups = found.entry.floorGroups.map((g) =>
+        g.id === groupId ? updatedGroup : g
+      );
+
+      const groupFloorIdSet = new Set(targetGroup.floorIds);
+      const shouldClearCat = patch.category !== undefined;
+      const shouldClearAllocs =
+        patch.quoteAllocations !== undefined || patch.category !== undefined;
+      const shouldClearInt = patch.category !== undefined;
+
+      const patchFloor = (fl: FloorPlanData): FloorPlanData => {
+        if (!groupFloorIdSet.has(fl.id)) return fl;
+        if (!shouldClearCat && !shouldClearAllocs && !shouldClearInt) return fl;
+        let changed = false;
+        const nextMarkers = fl.markers.map((m) => {
+          if (normalizeCode(m.code) !== targetNorm) return m;
+          const cleaned = clearMarkerLocalOverrides(m, {
+            category: shouldClearCat,
+            allocations: shouldClearAllocs,
+            interiorCaulk: shouldClearInt,
+          });
+          if (cleaned !== m) changed = true;
+          return cleaned;
+        });
+        return changed ? { ...fl, markers: nextMarkers } : fl;
+      };
+
+      return withSyncedFloors(
+        {
+          ...prev,
+          schedule_dict: {
+            ...prev.schedule_dict,
+            [found.key]: {
+              ...found.entry,
+              floorGroups: nextFloorGroups,
+            },
+          },
+        },
+        getStandardFloors(prev).map(patchFloor),
+        prev.non_standard_floors.map(patchFloor)
+      );
+    });
+  };
+
+  const handleSetScheduleFloorGroups = (
     codes: string[],
-    action:
-      | { kind: 'append_allocs'; allocations: QuoteAllocation[] }
-      | { kind: 'replace_allocs'; allocations: QuoteAllocation[] }
-      | { kind: 'set_category'; category: DoorCategory }
+    groupsSpec: Array<{ id?: string; label: string; floorIds: string[] }>
   ) => {
     const targetNorms = new Set(codes.map((c) => normalizeCode(c)).filter(Boolean));
     if (targetNorms.size === 0) return;
+
+    const validGroups = groupsSpec
+      .map((g, idx) => ({
+        id: (g.id || '').trim() || `grp_${idx + 1}`,
+        label: g.label.trim() || `分組 ${idx + 1}`,
+        floorIds: Array.from(new Set(g.floorIds.filter(Boolean))),
+      }))
+      .filter((g) => g.floorIds.length > 0);
+
+    const isMerge = validGroups.length < 2;
     let affectedCount = 0;
 
     mutateWorkspace((prev) => {
       const nextDict = { ...prev.schedule_dict };
       const nowTs = Date.now();
       const updatedNorms = new Set<string>();
+      const floorsToClear = new Set<string>();
 
       for (const [key, entry] of Object.entries(nextDict)) {
         const norm = normalizeCode(entry?.code || key);
         if (!entry || !targetNorms.has(norm)) continue;
         updatedNorms.add(norm);
 
+        if (isMerge) {
+          const primaryGroup = entry.floorGroups?.[0];
+          const merged: ScheduleEntry = {
+            ...entry,
+            ...(primaryGroup
+              ? {
+                  category: primaryGroup.category,
+                  quoteAllocations: structuredClone(primaryGroup.quoteAllocations),
+                }
+              : {}),
+          };
+          delete merged.floorGroups;
+          nextDict[key] = merged;
+        } else {
+          const prevById = new Map((entry.floorGroups || []).map((g) => [g.id, g]));
+          const nextGroups: ScheduleFloorGroup[] = validGroups.map((spec, idx) => {
+            const existing = prevById.get(spec.id);
+            for (const fid of spec.floorIds) floorsToClear.add(fid);
+            if (existing) {
+              return {
+                ...existing,
+                label: spec.label,
+                floorIds: spec.floorIds,
+              };
+            }
+            const clonedAllocs = (entry.quoteAllocations || []).map((a, aIdx) => ({
+              ...a,
+              id: `alloc_${key}_${spec.id}_${nowTs}_${idx}_${aIdx}`,
+            }));
+            return {
+              id: `${spec.id}_${nowTs.toString(36).slice(-4)}`,
+              label: spec.label,
+              floorIds: spec.floorIds,
+              category: entry.category,
+              quoteAllocations: clonedAllocs,
+            };
+          });
+          nextDict[key] = { ...entry, floorGroups: nextGroups };
+        }
+      }
+
+      if (updatedNorms.size === 0) return prev;
+      affectedCount = updatedNorms.size;
+
+      const patchFloor = (fl: FloorPlanData): FloorPlanData => {
+        if (!isMerge && !floorsToClear.has(fl.id)) return fl;
+        let changed = false;
+        const nextMarkers = fl.markers.map((m) => {
+          if (!updatedNorms.has(normalizeCode(m.code))) return m;
+          const cleaned = clearMarkerLocalOverrides(m, {
+            category: false,
+            allocations: true,
+            interiorCaulk: false,
+          });
+          if (cleaned !== m) changed = true;
+          return cleaned;
+        });
+        return changed ? { ...fl, markers: nextMarkers } : fl;
+      };
+
+      return withSyncedFloors(
+        { ...prev, schedule_dict: nextDict },
+        getStandardFloors(prev).map(patchFloor),
+        prev.non_standard_floors.map(patchFloor)
+      );
+    });
+
+    if (affectedCount > 0) {
+      showToast(
+        'success',
+        isMerge
+          ? `✓ 已將 ${affectedCount} 筆編號合併回單列`
+          : `✓ 已將 ${affectedCount} 筆編號依樓層拆分為 ${validGroups.length} 組（可按「復原」退回）`
+      );
+    }
+  };
+
+  const handleBatchUpdateScheduleEntries = (
+    targets: Array<{ code: string; groupId?: string }>,
+    action:
+      | { kind: 'append_allocs'; allocations: QuoteAllocation[] }
+      | { kind: 'replace_allocs'; allocations: QuoteAllocation[] }
+      | { kind: 'set_category'; category: DoorCategory }
+  ) => {
+    if (targets.length === 0) return;
+    let affectedCount = 0;
+
+    mutateWorkspace((prev) => {
+      const nextDict = { ...prev.schedule_dict };
+      const nowTs = Date.now();
+      const unsplitClearNorms = new Set<string>();
+      const groupClearPairs: Array<{ norm: string; floorIds: Set<string> }> = [];
+      let localAffected = 0;
+
+      const applyAllocsAction = (
+        curList: QuoteAllocation[],
+        prefix: string
+      ): QuoteAllocation[] => {
         if (action.kind === 'append_allocs') {
-          const cur = Array.isArray(entry.quoteAllocations) ? [...entry.quoteAllocations] : [];
+          const cur = [...curList];
           const existingPairs = new Set(
             cur.map((a) => `${a.quoteItemId}||${a.perimeterMode}`)
           );
@@ -3292,56 +3475,116 @@ export function App() {
             const pairKey = `${a.quoteItemId}||${a.perimeterMode}`;
             if (!existingPairs.has(pairKey)) {
               existingPairs.add(pairKey);
-              cur.push({
-                ...a,
-                id: `alloc_${key}_${nowTs}_${idx}`,
-              });
+              cur.push({ ...a, id: `${prefix}_${nowTs}_${idx}` });
             }
           });
-          nextDict[key] = { ...entry, quoteAllocations: cur };
-        } else if (action.kind === 'replace_allocs') {
-          const cloned = action.allocations.map((a, idx) => ({
+          return cur;
+        }
+        if (action.kind === 'replace_allocs') {
+          return action.allocations.map((a, idx) => ({
             ...a,
-            id: `alloc_${key}_${nowTs}_${idx}`,
+            id: `${prefix}_${nowTs}_${idx}`,
           }));
-          nextDict[key] = { ...entry, quoteAllocations: cloned };
-        } else {
-          const nextEntry: ScheduleEntry = {
+        }
+        return curList;
+      };
+
+      const seenTargetKeys = new Set<string>();
+      for (const tgt of targets) {
+        const norm = normalizeCode(tgt.code);
+        if (!norm) continue;
+        const tKey = `${norm}||${tgt.groupId || ''}`;
+        if (seenTargetKeys.has(tKey)) continue;
+        seenTargetKeys.add(tKey);
+
+        const found = findScheduleEntry(nextDict, tgt.code);
+        if (!found) continue;
+        const { key, entry } = found;
+
+        if (tgt.groupId && Array.isArray(entry.floorGroups)) {
+          const grp = entry.floorGroups.find((g) => g.id === tgt.groupId);
+          if (!grp) continue;
+          localAffected += 1;
+          groupClearPairs.push({ norm, floorIds: new Set(grp.floorIds) });
+
+          const nextGrp: ScheduleFloorGroup =
+            action.kind === 'set_category'
+              ? {
+                  ...grp,
+                  category: action.category,
+                  quoteAllocations: buildDefaultAllocationsForCategory(
+                    action.category,
+                    prev.billing_items,
+                    {
+                      isWetZone: isScheduleEntryWetZone({ ...entry, category: action.category }),
+                      codePrefix: `alloc_${key}_${grp.id}`,
+                    }
+                  ),
+                }
+              : {
+                  ...grp,
+                  quoteAllocations: applyAllocsAction(
+                    grp.quoteAllocations || [],
+                    `alloc_${key}_${grp.id}`
+                  ),
+                };
+
+          nextDict[key] = {
             ...entry,
-            category: action.category,
-            raw_category: undefined,
+            floorGroups: entry.floorGroups.map((g) => (g.id === grp.id ? nextGrp : g)),
           };
-          nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
-            action.category,
-            prev.billing_items,
-            {
-              isWetZone: isScheduleEntryWetZone(nextEntry),
-              codePrefix: `alloc_${key}`,
-            }
-          );
-          nextDict[key] = nextEntry;
+        } else {
+          localAffected += 1;
+          unsplitClearNorms.add(norm);
+
+          if (action.kind === 'set_category') {
+            const nextEntry: ScheduleEntry = {
+              ...entry,
+              category: action.category,
+              raw_category: undefined,
+            };
+            nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
+              action.category,
+              prev.billing_items,
+              {
+                isWetZone: isScheduleEntryWetZone(nextEntry),
+                codePrefix: `alloc_${key}`,
+              }
+            );
+            nextDict[key] = nextEntry;
+          } else {
+            nextDict[key] = {
+              ...entry,
+              quoteAllocations: applyAllocsAction(
+                Array.isArray(entry.quoteAllocations) ? entry.quoteAllocations : [],
+                `alloc_${key}`
+              ),
+            };
+          }
         }
       }
 
-      if (updatedNorms.size === 0) return prev;
-      affectedCount = updatedNorms.size;
+      if (localAffected === 0) return prev;
+      affectedCount = localAffected;
 
       const clearCategoryOv = action.kind === 'set_category';
       const clearInteriorOv = action.kind === 'set_category';
       const patchFloor = (fl: FloorPlanData): FloorPlanData => {
         let changed = false;
         const nextMarkers = fl.markers.map((m) => {
-          if (!updatedNorms.has(normalizeCode(m.code))) return m;
-          const hasAlloc = m.override_quote_allocations !== undefined;
-          const hasCat = clearCategoryOv && m.override_category !== undefined;
-          const hasInt = clearInteriorOv && m.override_interior_caulk !== undefined;
-          if (!hasAlloc && !hasCat && !hasInt) return m;
-          changed = true;
-          const nextM: FloorMarker = { ...m };
-          delete nextM.override_quote_allocations;
-          if (clearCategoryOv) delete nextM.override_category;
-          if (clearInteriorOv) delete nextM.override_interior_caulk;
-          return nextM;
+          const mNorm = normalizeCode(m.code);
+          const matchUnsplit = unsplitClearNorms.has(mNorm);
+          const matchGroup =
+            !matchUnsplit &&
+            groupClearPairs.some((gp) => gp.norm === mNorm && gp.floorIds.has(fl.id));
+          if (!matchUnsplit && !matchGroup) return m;
+          const cleaned = clearMarkerLocalOverrides(m, {
+            category: clearCategoryOv,
+            allocations: true,
+            interiorCaulk: clearInteriorOv,
+          });
+          if (cleaned !== m) changed = true;
+          return cleaned;
         });
         return changed ? { ...fl, markers: nextMarkers } : fl;
       };
@@ -3360,7 +3603,7 @@ export function App() {
           : action.kind === 'replace_allocs'
             ? '替換請款品項'
             : `變更分類為「${action.category}」`;
-      showToast('success', `✓ 已批次${label}（共 ${affectedCount} 筆，可按「復原」一次退回）`);
+      showToast('success', `✓ 已批次${label}（共 ${affectedCount} 列，可按「復原」一次退回）`);
     }
   };
 
@@ -5605,7 +5848,35 @@ export function App() {
       }
 
       const found = findScheduleEntry(prev.schedule_dict, params.code);
-      if (!found || !Array.isArray(found.entry.quoteAllocations)) return prev;
+      if (!found) return prev;
+      if (params.floorGroupId && Array.isArray(found.entry.floorGroups)) {
+        return {
+          ...prev,
+          schedule_dict: {
+            ...prev.schedule_dict,
+            [found.key]: {
+              ...found.entry,
+              floorGroups: found.entry.floorGroups.map((g) =>
+                g.id === params.floorGroupId
+                  ? {
+                      ...g,
+                      quoteAllocations: g.quoteAllocations.map((a) =>
+                        matchAlloc(a)
+                          ? {
+                              ...a,
+                              perimeterMode: params.nextPerimeterMode,
+                              multiplier: params.nextMultiplier,
+                            }
+                          : a
+                      ),
+                    }
+                  : g
+              ),
+            },
+          },
+        };
+      }
+      if (!Array.isArray(found.entry.quoteAllocations)) return prev;
       return {
         ...prev,
         schedule_dict: {
@@ -5627,7 +5898,13 @@ export function App() {
     });
     showToast(
       'success',
-      `已更新 ${params.code}${params.isPerMarkerOverride ? ' (局部客製)' : ''}：×${params.nextMultiplier} 並即時重算`
+      `已更新 ${params.code}${
+        params.floorGroupLabel
+          ? `（${params.floorGroupLabel}）`
+          : params.isPerMarkerOverride
+            ? ' (局部客製)'
+            : ''
+      }：×${params.nextMultiplier} 並即時重算`
     );
   };
 
@@ -6672,6 +6949,8 @@ export function App() {
             onRestoreAllHiddenCodes={handleRestoreAllHiddenScheduleCodes}
             onDeleteEntry={handleDeleteScheduleEntry}
             onBatchUpdateEntries={handleBatchUpdateScheduleEntries}
+            onUpdateFloorGroup={handleUpdateScheduleFloorGroup}
+            onSetFloorGroups={handleSetScheduleFloorGroups}
             onBatchHideCodes={handleBatchHideScheduleCodes}
             onBatchDeleteEntries={handleBatchDeleteScheduleEntries}
             onCleanupSuffixedCodes={handleCleanupSuffixedCodes}

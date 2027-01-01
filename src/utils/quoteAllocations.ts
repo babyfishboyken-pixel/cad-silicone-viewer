@@ -6,6 +6,7 @@ import type {
   PerimeterMode,
   QuoteAllocation,
   ScheduleEntry,
+  ScheduleFloorGroup,
   WorkspaceState,
 } from '../types/project';
 import { findScheduleEntry } from './codeUtils';
@@ -532,18 +533,50 @@ export function applyDefaultAllocationsToWorkspace(
   const nextSchedule: Record<string, ScheduleEntry> = {};
 
   for (const [code, entry] of Object.entries(state.schedule_dict)) {
-    if (!overwrite && Array.isArray(entry.quoteAllocations) && entry.quoteAllocations.length > 0) {
+    const keepEntryAllocs =
+      !overwrite && Array.isArray(entry.quoteAllocations) && entry.quoteAllocations.length > 0;
+    const nextQuoteAllocations = keepEntryAllocs
+      ? entry.quoteAllocations
+      : buildDefaultAllocationsForCategory(entry.category, state.billing_items, {
+          isWetZone: isScheduleEntryWetZone(entry),
+          codePrefix: `alloc_${code}`,
+        });
+
+    let floorGroupsChanged = false;
+    const nextFloorGroups =
+      Array.isArray(entry.floorGroups) && entry.floorGroups.length > 0
+        ? entry.floorGroups.map((g) => {
+            if (
+              !overwrite &&
+              Array.isArray(g.quoteAllocations) &&
+              g.quoteAllocations.length > 0
+            ) {
+              return g;
+            }
+            floorGroupsChanged = true;
+            return {
+              ...g,
+              quoteAllocations: buildDefaultAllocationsForCategory(
+                g.category,
+                state.billing_items,
+                {
+                  isWetZone: isScheduleEntryWetZone({ ...entry, category: g.category }),
+                  codePrefix: `alloc_${code}_${g.id}`,
+                }
+              ),
+            };
+          })
+        : undefined;
+
+    if (keepEntryAllocs && !floorGroupsChanged) {
       nextSchedule[code] = entry;
       continue;
     }
-    const isWet = isScheduleEntryWetZone(entry);
-    const allocs = buildDefaultAllocationsForCategory(entry.category, state.billing_items, {
-      isWetZone: isWet,
-      codePrefix: `alloc_${code}`,
-    });
+
     nextSchedule[code] = {
       ...entry,
-      quoteAllocations: allocs,
+      quoteAllocations: nextQuoteAllocations,
+      ...(nextFloorGroups ? { floorGroups: nextFloorGroups } : {}),
     };
   }
 
@@ -554,8 +587,10 @@ export function applyDefaultAllocationsToWorkspace(
         return m;
       }
       const entry = findScheduleEntry(nextSchedule, m.code)?.entry;
-      const effCat = m.override_category ?? entry?.category ?? '落地窗、房間窗';
-      if (m.override_category && entry && m.override_category !== entry.category) {
+      const fg = findScheduleFloorGroup(entry, fl.id);
+      const baseCat = fg?.category ?? entry?.category ?? '落地窗、房間窗';
+      const effCat = m.override_category ?? baseCat;
+      if (m.override_category && entry && m.override_category !== baseCat) {
         return {
           ...m,
           override_quote_allocations: buildDefaultAllocationsForCategory(
@@ -569,6 +604,7 @@ export function applyDefaultAllocationsToWorkspace(
         };
       }
       if (
+        !fg &&
         !hasSeparateDryWetWindowItems(state.billing_items) &&
         (effCat === '落地窗、房間窗' || effCat === '工作陽台二次窗') &&
         entry &&
@@ -619,16 +655,39 @@ export function syncAllocationsAfterBillingItemsUpdate(state: WorkspaceState): W
 }
 
 /**
- * Resolves effective `QuoteAllocation[]` for a given marker, falling back to its schedule entry.
+ * Finds the matching `ScheduleFloorGroup` on a `ScheduleEntry` for a specific floor card ID.
+ */
+export function findScheduleFloorGroup(
+  entry: ScheduleEntry | undefined,
+  floorId?: string
+): ScheduleFloorGroup | undefined {
+  if (!floorId || !entry || !Array.isArray(entry.floorGroups) || entry.floorGroups.length === 0) {
+    return undefined;
+  }
+  return entry.floorGroups.find(
+    (g) => Array.isArray(g.floorIds) && g.floorIds.includes(floorId)
+  );
+}
+
+/**
+ * Resolves effective `QuoteAllocation[]` for a given marker, preferring:
+ * 1. explicit per-marker `override_quote_allocations`
+ * 2. matching per-floor-card `floorGroup` on the schedule entry
+ * 3. base `schedule_dict` entry `quoteAllocations`
  */
 export function getEffectiveMarkerAllocations(
   marker: FloorMarker,
-  scheduleDict: Record<string, ScheduleEntry>
-): { allocations: QuoteAllocation[]; isOverride: boolean } {
-  if (Array.isArray(marker.override_quote_allocations)) {
-    return { allocations: marker.override_quote_allocations, isOverride: true };
-  }
+  scheduleDict: Record<string, ScheduleEntry>,
+  floorId?: string
+): { allocations: QuoteAllocation[]; isOverride: boolean; floorGroup?: ScheduleFloorGroup } {
   const entry = findScheduleEntry(scheduleDict, marker.code)?.entry;
+  const fg = findScheduleFloorGroup(entry, floorId);
+  if (Array.isArray(marker.override_quote_allocations)) {
+    return { allocations: marker.override_quote_allocations, isOverride: true, floorGroup: fg };
+  }
+  if (fg && Array.isArray(fg.quoteAllocations)) {
+    return { allocations: fg.quoteAllocations, isOverride: false, floorGroup: fg };
+  }
   if (entry && Array.isArray(entry.quoteAllocations)) {
     return { allocations: entry.quoteAllocations, isOverride: false };
   }

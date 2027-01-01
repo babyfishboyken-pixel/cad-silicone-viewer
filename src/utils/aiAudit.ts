@@ -191,7 +191,7 @@ export function buildCategoryAuditItems(params: {
     const unitId = getEffectiveMarkerUnit(m, floor.zones || []);
     if (scopeUnit !== 'ALL' && unitId !== scopeUnit) continue;
 
-    const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+    const spec = getEffectiveMarkerSchedule(m, scheduleDict, floor.id);
     const currentCategory = spec.category;
     const rawLayer = (m as unknown as { layer?: unknown }).layer;
     const layer =

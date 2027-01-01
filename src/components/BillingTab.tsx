@@ -65,6 +65,8 @@ export interface AllocationRuleUpdateParams {
   code: string;
   isPerMarkerOverride: boolean;
   overrideMarkerIds?: string[];
+  floorGroupId?: string;
+  floorGroupLabel?: string;
   oldPerimeterMode: PerimeterMode;
   oldMultiplier: number;
   nextPerimeterMode: PerimeterMode;
@@ -867,11 +869,18 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                               >
                                 <div className="flex flex-col leading-tight">
                                   <span>{r.code}</span>
-                                  {r.isPerMarkerOverride && (
+                                  {r.floorGroupLabel ? (
+                                    <span
+                                      className="text-[9px] font-sans font-bold text-cyan-300 truncate max-w-[76px]"
+                                      title={r.floorGroupLabel}
+                                    >
+                                      ({r.floorGroupLabel})
+                                    </span>
+                                  ) : r.isPerMarkerOverride ? (
                                     <span className="text-[9px] font-sans font-bold text-amber-300">
                                       (局部客製)
                                     </span>
-                                  )}
+                                  ) : null}
                                 </div>
                               </td>
                               <td
@@ -1806,6 +1815,11 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                   <span className="font-mono text-sm font-extrabold text-white">
                     {ruleModal.row.code}
                   </span>
+                  {ruleModal.row.floorGroupLabel && (
+                    <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-400/40">
+                      {ruleModal.row.floorGroupLabel}
+                    </span>
+                  )}
                   {ruleModal.row.isPerMarkerOverride && (
                     <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
                       局部客製
@@ -1939,6 +1953,8 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                     code: ruleModal.row.code,
                     isPerMarkerOverride: Boolean(ruleModal.row.isPerMarkerOverride),
                     overrideMarkerIds: ruleModal.row.overrideMarkerIds,
+                    floorGroupId: ruleModal.row.floorGroupId,
+                    floorGroupLabel: ruleModal.row.floorGroupLabel,
                     oldPerimeterMode: ruleModal.row.perimeterMode,
                     oldMultiplier: ruleModal.row.multiplier,
                     nextPerimeterMode: ruleModal.nextPerimeterMode,

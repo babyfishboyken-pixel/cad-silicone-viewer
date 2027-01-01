@@ -28,6 +28,14 @@ export interface QuoteAllocation {
   multiplier: number; // 1 (單面), 2 (雙面), or custom
 }
 
+export interface ScheduleFloorGroup {
+  id: string;
+  label: string;
+  floorIds: string[];
+  category: DoorCategory;
+  quoteAllocations: QuoteAllocation[];
+}
+
 export interface ScheduleEntry {
   code: string;
   label?: string;
@@ -36,6 +44,7 @@ export interface ScheduleEntry {
   category: DoorCategory;
   need_interior_caulk: boolean;
   quoteAllocations?: QuoteAllocation[];
+  floorGroups?: ScheduleFloorGroup[];
   note?: string;
   needs_review?: boolean;
   review_reasons?: string[];
@@ -550,6 +559,8 @@ export interface AllocationMatrixRow {
   totalMeasure: number;
   isPerMarkerOverride?: boolean;
   overrideMarkerIds?: string[];
+  floorGroupId?: string;
+  floorGroupLabel?: string;
 }
 
 export interface EquipmentMatrixRow {

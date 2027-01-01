@@ -26,6 +26,7 @@ import { isPublicUnit, resolveUnitFromZones } from './geometry';
 import {
   allocationMatchesBillingItem,
   computeSingleAllocationMeasure,
+  findScheduleFloorGroup,
   getEffectiveMarkerAllocations,
 } from './quoteAllocations';
 
@@ -62,7 +63,8 @@ export function getEffectiveBathroomUnit(
 
 export function getEffectiveMarkerSchedule(
   marker: FloorMarker,
-  scheduleDict: Record<string, ScheduleEntry>
+  scheduleDict: Record<string, ScheduleEntry>,
+  floorId?: string
 ): {
   width: number;
   height: number;
@@ -70,10 +72,11 @@ export function getEffectiveMarkerSchedule(
   need_interior_caulk: boolean;
 } {
   const entry = findScheduleEntry(scheduleDict, marker.code)?.entry;
+  const fg = findScheduleFloorGroup(entry, floorId);
   return {
     width: entry?.width ?? marker.width_m ?? 1.0,
     height: entry?.height ?? marker.height_m ?? 2.1,
-    category: marker.override_category ?? entry?.category ?? '鐵製門窗',
+    category: marker.override_category ?? fg?.category ?? entry?.category ?? '鐵製門窗',
     need_interior_caulk:
       marker.override_interior_caulk !== undefined
         ? marker.override_interior_caulk
@@ -118,7 +121,7 @@ export function computeFloorBathStats(
         autoByUnit[effUnit] = 0;
       }
     }
-    const spec = getEffectiveMarkerSchedule(marker, scheduleDict);
+    const spec = getEffectiveMarkerSchedule(marker, scheduleDict, floor.id);
     if (spec.category === '廁所木門') {
       toiletDoorsPerFloor += 1;
       toiletDoorsByUnit[effUnit] = (toiletDoorsByUnit[effUnit] ?? 0) + 1;
@@ -339,7 +342,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     for (const marker of floor.markers) {
       if (marker.ignored) continue;
       const effUnit = getEffectiveMarkerUnit(marker, floor.zones);
-      const spec = getEffectiveMarkerSchedule(marker, state.schedule_dict);
+      const spec = getEffectiveMarkerSchedule(marker, state.schedule_dict, floor.id);
 
       const perim4 = 2 * (spec.width + spec.height);
       const perim3 = spec.width + 2 * spec.height;
@@ -625,9 +628,10 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
 
         for (const marker of floor.markers) {
           if (marker.ignored) continue;
-          const { allocations, isOverride } = getEffectiveMarkerAllocations(
+          const { allocations, isOverride, floorGroup } = getEffectiveMarkerAllocations(
             marker,
-            state.schedule_dict
+            state.schedule_dict,
+            floor.id
           );
           const matchedAllocs = allocations.filter((a) =>
             allocationMatchesBillingItem(a, item)
@@ -635,7 +639,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
           if (matchedAllocs.length === 0) continue;
 
           const effUnit = getEffectiveMarkerUnit(marker, floor.zones);
-          const spec = getEffectiveMarkerSchedule(marker, state.schedule_dict);
+          const spec = getEffectiveMarkerSchedule(marker, state.schedule_dict, floor.id);
           const entry = findScheduleEntry(state.schedule_dict, marker.code)?.entry;
           const normCode = normalizeCode(marker.code) || marker.code;
           const isPub = isPublicUnit(effUnit) || !validResidentialSet.has(effUnit);
@@ -646,8 +650,9 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
               spec.height,
               alloc.perimeterMode
             );
-            // Separate per-marker override rows cleanly so e.g. `W1` and `W1 (局部客製)` never collide!
-            const baseKey = `${normCode}__${spec.category}__${spec.width}__${spec.height}__${alloc.perimeterMode}__${alloc.multiplier}__${isOverride ? 'ov' : 'base'}`;
+            // Separate per-floor-group and per-marker override rows cleanly so split groups never collide!
+            const fgId = floorGroup?.id || '';
+            const baseKey = `${normCode}__${fgId}__${spec.category}__${spec.width}__${spec.height}__${alloc.perimeterMode}__${alloc.multiplier}__${isOverride ? 'ov' : 'base'}`;
 
             if (floor.is_standard) {
               const rowKey = isMultiStd ? `${floor.id}__${baseKey}` : baseKey;
@@ -674,6 +679,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
                   totalQty: 0,
                   totalMeasure: 0,
                   isPerMarkerOverride: isOverride,
+                  floorGroupId: floorGroup?.id,
+                  floorGroupLabel: floorGroup?.label,
                   _overrideMarkerIds: new Set<string>(),
                 };
                 rowMap.set(rowKey, row);
@@ -716,6 +723,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
                     totalQty: 0,
                     totalMeasure: 0,
                     isPerMarkerOverride: isOverride,
+                    floorGroupId: floorGroup?.id,
+                    floorGroupLabel: floorGroup?.label,
                     _overrideMarkerIds: new Set<string>(),
                   };
                   rowMap.set(rowKey, row);
@@ -752,6 +761,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
             totalQty,
             totalMeasure,
             isPerMarkerOverride: r.isPerMarkerOverride,
+            floorGroupId: r.floorGroupId,
+            floorGroupLabel: r.floorGroupLabel,
             overrideMarkerIds:
               r._overrideMarkerIds.size > 0 ? Array.from(r._overrideMarkerIds) : undefined,
           };
@@ -759,6 +770,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         .sort((a, b) => {
           const c = a.code.localeCompare(b.code, 'zh-Hant', { numeric: true });
           if (c !== 0) return c;
+          const gCmp = (a.floorGroupLabel || '').localeCompare(b.floorGroupLabel || '', 'zh-Hant');
+          if (gCmp !== 0) return gCmp;
           if (Boolean(a.isPerMarkerOverride) !== Boolean(b.isPerMarkerOverride)) {
             return a.isPerMarkerOverride ? 1 : -1;
           }

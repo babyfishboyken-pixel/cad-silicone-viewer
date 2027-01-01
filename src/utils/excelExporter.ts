@@ -107,7 +107,11 @@ function buildCadDetailWorksheet(sheet: BillingItemSheetData): {
   } else {
     for (const r of sheet.cadRows) {
       aoa.push([
-        r.isPerMarkerOverride ? `${r.code} (局部客製)` : r.code,
+        r.floorGroupLabel
+          ? `${r.code}（${r.floorGroupLabel}）`
+          : r.isPerMarkerOverride
+            ? `${r.code} (局部客製)`
+            : r.code,
         r.category,
         r.height,
         r.width,

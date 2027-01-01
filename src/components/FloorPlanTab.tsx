@@ -2396,7 +2396,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     const keys = new Set<string>();
     const byCat = new Map<DoorCategory, Set<string>>();
     for (const m of floor.markers) {
-      const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+      const spec = getEffectiveMarkerSchedule(m, scheduleDict, floor.id);
       const rk = `${spec.category}__${normalizeCode(m.code) || m.code}`;
       keys.add(rk);
       const set = byCat.get(spec.category) || new Set<string>();
@@ -2421,7 +2421,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       }));
 
     return { allFloorRowKeys: Array.from(keys), floorDoorCategoryGroups: groups };
-  }, [floor.markers, scheduleDict, customCategories]);
+  }, [floor.id, floor.markers, scheduleDict, customCategories]);
 
   const visibleFloorDoorCount = allFloorRowKeys.filter((k) => !hiddenRowKeys.has(k)).length;
 
@@ -2969,7 +2969,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     setHighlightedCode(marker.code);
 
     // Ensure the marker's category/code is visible on 2D map if it was previously hidden
-    const spec = getEffectiveMarkerSchedule(marker, scheduleDict);
+    const spec = getEffectiveMarkerSchedule(marker, scheduleDict, floor.id);
     const rk = `${spec.category}__${normalizeCode(marker.code) || marker.code}`;
     if (hiddenRowKeys.has(rk)) {
       setHiddenRowKeys((prev) => {
@@ -3347,7 +3347,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     );
     const primaryNodes: PrimaryMarkerNode[] = [];
     for (const m of floor.markers) {
-      const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+      const spec = getEffectiveMarkerSchedule(m, scheduleDict, floor.id);
       const normCode = normalizeCode(m.code) || m.code;
       const rk = `${spec.category}__${normCode}`;
       if (hiddenRowKeys.has(rk)) continue;
@@ -3364,6 +3364,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   }, [
     collisionZoomBucket,
     unitScale,
+    floor.id,
     floor.markers,
     scheduleDict,
     hiddenRowKeys,
@@ -3393,7 +3394,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         : floor.markers.filter((m) => normalizeCode(m.code) === targetNorm);
     if (targets.length > 0) {
       // Ensure this code is visible if it was previously hidden
-      const firstSpec = getEffectiveMarkerSchedule(targets[0], scheduleDict);
+      const firstSpec = getEffectiveMarkerSchedule(targets[0], scheduleDict, floor.id);
       const rk = `${firstSpec.category}__${targetNorm || code}`;
       if (hiddenRowKeys.has(rk)) {
         setHiddenRowKeys((prev) => {
@@ -4762,7 +4763,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 className={toolMode === 'delete_space' ? 'pointer-events-none' : undefined}
               >
               {floor.markers.map((m) => {
-                const spec = getEffectiveMarkerSchedule(m, scheduleDict);
+                const spec = getEffectiveMarkerSchedule(m, scheduleDict, floor.id);
                 const normMarkerCode = normalizeCode(m.code) || m.code;
                 const rowKey = `${spec.category}__${normMarkerCode}`;
                 if (hiddenRowKeys.has(rowKey)) return null;
@@ -7208,18 +7209,24 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           y: 260,
         };
         const effUnit = getEffectiveMarkerUnit(selectedMarker, floor.zones);
-        const spec = getEffectiveMarkerSchedule(selectedMarker, scheduleDict);
+        const spec = getEffectiveMarkerSchedule(selectedMarker, scheduleDict, floor.id);
         const foundDict = findScheduleEntry(scheduleDict, selectedMarker.code);
         const dictEntry = foundDict?.entry;
         const displayCode = normalizeCode(selectedMarker.code) || selectedMarker.code;
         const hasSingleOverride = hasMarkerLocalOverride(selectedMarker);
-        const effectiveAllocRes = getEffectiveMarkerAllocations(selectedMarker, scheduleDict);
+        const effectiveAllocRes = getEffectiveMarkerAllocations(
+          selectedMarker,
+          scheduleDict,
+          floor.id
+        );
         const isFloorLocalCodeScope =
           !floor.is_standard ||
           (allFloors ? allFloors.filter((f) => f.is_standard).length > 1 : false);
         const activeAllocations: QuoteAllocation[] =
           markerEditScope === 'code' && !isFloorLocalCodeScope
-            ? dictEntry?.quoteAllocations ?? effectiveAllocRes.allocations
+            ? effectiveAllocRes.floorGroup?.quoteAllocations ??
+              dictEntry?.quoteAllocations ??
+              effectiveAllocRes.allocations
             : effectiveAllocRes.allocations;
 
         const floorSameCodeMarkers = floor.markers.filter(
@@ -7232,7 +7239,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
         const displayedCategory: DoorCategory =
           markerEditScope === 'code' && !isFloorLocalCodeScope
-            ? dictEntry?.category ?? spec.category
+            ? effectiveAllocRes.floorGroup?.category ?? dictEntry?.category ?? spec.category
             : spec.category;
 
         const handleAllocationsChange = (nextAllocs: QuoteAllocation[]) => {
