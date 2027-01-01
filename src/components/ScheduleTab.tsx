@@ -5,7 +5,9 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   Filter,
@@ -43,7 +45,6 @@ import {
   buildDefaultAllocationsForCategory,
   computeSingleAllocationMeasure,
   isScheduleEntryWetZone,
-  PERIMETER_MODE_LABELS,
 } from '../utils/quoteAllocations';
 import {
   ADD_CUSTOM_CATEGORY_SENTINEL,
@@ -103,6 +104,14 @@ interface ScheduleTabProps {
   onToggleHideCode?: (code: string, hide: boolean) => void;
   onRestoreAllHiddenCodes?: () => void;
   onDeleteEntry?: (code: string) => void;
+  onBatchUpdateEntries?: (
+    codes: string[],
+    action:
+      | { kind: 'append_allocs' | 'replace_allocs'; allocations: QuoteAllocation[] }
+      | { kind: 'set_category'; category: DoorCategory }
+  ) => void;
+  onBatchHideCodes?: (codes: string[], hide: boolean) => void;
+  onBatchDeleteEntries?: (codes: string[]) => void;
   onCleanupSuffixedCodes?: (
     plan: Array<{ fromCode: string; toCode: string; action: 'merge' | 'rename' }>
   ) => void;
@@ -118,7 +127,6 @@ const NO_SELECT_STYLE = {
   touchAction: 'pan-x pan-y',
 } as React.CSSProperties;
 
-const ALLOC_MODES: PerimeterMode[] = ['four_sides', 'three_sides', 'area_cai', 'count'];
 const ALLOC_UNIT: Record<PerimeterMode, string> = {
   four_sides: 'M',
   three_sides: 'M',
@@ -139,7 +147,6 @@ type ScheduleColKey =
   | 'allocItems'
   | 'dimensions'
   | 'aiAudit'
-  | 'formula'
   | 'singleMeasure'
   | 'counts'
   | 'totalMeasure';
@@ -156,7 +163,6 @@ const COLUMN_LABELS: Array<[ScheduleColKey, string]> = [
   ['allocItems', '請款品項'],
   ['dimensions', '尺寸'],
   ['aiAudit', 'AI 核對'],
-  ['formula', '公式'],
   ['singleMeasure', '單一個米數'],
   ['counts', '全案 / 忽略 / 實際'],
   ['totalMeasure', '總米數 / 才數'],
@@ -201,6 +207,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onToggleHideCode,
   onRestoreAllHiddenCodes,
   onDeleteEntry,
+  onBatchUpdateEntries,
+  onBatchHideCodes,
+  onBatchDeleteEntries,
   onCleanupSuffixedCodes,
   engineBaseUrl = '',
 }) => {
@@ -225,11 +234,20 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     allocItems: true,
     dimensions: true,
     aiAudit: true,
-    formula: true,
     singleMeasure: true,
     counts: true,
     totalMeasure: true,
   });
+  const [zeroSectionOpen, setZeroSectionOpen] = useState(false);
+  const [hiddenManagerOpen, setHiddenManagerOpen] = useState(false);
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchSelectedCodes, setBatchSelectedCodes] = useState<Set<string>>(() => new Set());
+  const [batchAllocModal, setBatchAllocModal] = useState<{
+    mode: 'append_allocs' | 'replace_allocs';
+    draft: QuoteAllocation[];
+  } | null>(null);
+  const [batchCatModalOpen, setBatchCatModalOpen] = useState(false);
+  const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
   const [aiAuditPopover, setAiAuditPopover] = useState<{
     code: string;
     top: number;
@@ -397,50 +415,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     }
   };
 
-  // Formula editor for a mounted quote allocation (per schedule entry)
-  const [editingAlloc, setEditingAlloc] = useState<{
-    code: string;
-    allocId: string;
-    itemName: string;
-    mode: PerimeterMode;
-    multDraft: string;
-  } | null>(null);
-
-  const openAllocEdit = (code: string, a: QuoteAllocation) => {
-    setEditingAlloc({
-      code,
-      allocId: a.id,
-      itemName: a.quoteItemName,
-      mode: a.perimeterMode,
-      multDraft: String(a.multiplier),
-    });
-  };
-
-  const applyAllocEdit = () => {
-    if (!editingAlloc) return;
-    const targetEntry = findScheduleEntry(scheduleDict, editingAlloc.code)?.entry;
-    if (!targetEntry) return;
-    const mult = parseFloat(editingAlloc.multDraft);
-    if (!Number.isFinite(mult) || mult < 0) return;
-    onUpdateEntry(targetEntry.code, {
-      quoteAllocations: (targetEntry.quoteAllocations ?? []).map((a) =>
-        a.id === editingAlloc.allocId
-          ? { ...a, perimeterMode: editingAlloc.mode, multiplier: mult }
-          : a
-      ),
-    });
-    setEditingAlloc(null);
-  };
-
-  useEffect(() => {
-    if (!editingAlloc) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setEditingAlloc(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [editingAlloc]);
-
   // Shared anti-swipe tap guard: ignore click if the pointer moved >= 8px, was cancelled, or list scrolled
   const gestureRef = useRef({ x: 0, y: 0, moved: false });
   const tapProps = (onTap: () => void) => {
@@ -558,7 +532,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
 
   const { frozenLeftMap, lastFrozenCol } = useMemo(() => {
     const leftMap: Partial<Record<'code' | 'category' | 'allocItems', number>> = {};
-    let acc = 0;
+    let acc = batchMode ? 36 : 0;
     for (const k of visibleFrozenCols) {
       leftMap[k] = acc;
       acc += frozenColWidths[k];
@@ -567,7 +541,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       frozenLeftMap: leftMap,
       lastFrozenCol: visibleFrozenCols[visibleFrozenCols.length - 1] ?? null,
     };
-  }, [visibleFrozenCols, frozenColWidths]);
+  }, [visibleFrozenCols, frozenColWidths, batchMode]);
 
   useLayoutEffect(() => {
     const measure = () => {
@@ -594,7 +568,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       if (el) obs.observe(el);
     }
     return () => obs.disconnect();
-  }, [visibleCols, scheduleDict, search, sortConfig, selectedCodes, selectedCategories, selectedAllocItems]);
+  }, [visibleCols, scheduleDict, search, sortConfig, selectedCodes, selectedCategories, selectedAllocItems, batchMode, zeroSectionOpen]);
 
   const aiAuditByCode = useMemo(() => {
     const map: Record<string, AiAuditCellInfo> = {};
@@ -833,16 +807,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           cmp = rank[sa] - rank[sb];
           break;
         }
-        case 'formula': {
-          const fa = a.quoteAllocations?.[0]
-            ? `${a.quoteAllocations[0].quoteItemName}:${FORMULA_EXPR[a.quoteAllocations[0].perimeterMode]}`
-            : '';
-          const fb = b.quoteAllocations?.[0]
-            ? `${b.quoteAllocations[0].quoteItemName}:${FORMULA_EXPR[b.quoteAllocations[0].perimeterMode]}`
-            : '';
-          cmp = fa.localeCompare(fb, 'zh-Hant');
-          break;
-        }
         case 'singleMeasure':
           cmp = getPrimarySingle(a) - getPrimarySingle(b);
           break;
@@ -921,9 +885,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
             {hiddenCodeSet.size > 0 && (
               <button
                 type="button"
-                onClick={() => onRestoreAllHiddenCodes?.()}
-                title="點擊恢復顯示所有已隱藏的編號"
-                className="px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-[11px] font-bold text-amber-200 inline-flex items-center gap-1 transition"
+                onClick={() => setHiddenManagerOpen(true)}
+                title="管理並恢復已隱藏的門窗編號"
+                className="px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-[11px] font-bold text-amber-200 inline-flex items-center gap-1 transition cursor-pointer"
               >
                 <Eye className="w-3 h-3" />
                 已隱藏 {hiddenCodeSet.size} 項
@@ -1039,6 +1003,25 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                 </>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBatchMode((prev) => {
+                  const next = !prev;
+                  if (!next) setBatchSelectedCodes(new Set());
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                batchMode
+                  ? 'bg-cyan-500 text-slate-950 border-cyan-300 shadow'
+                  : 'bg-slate-950/80 hover:bg-slate-800 border-slate-700/80 text-slate-200'
+              }`}
+            >
+              {batchMode ? <X className="w-3.5 h-3.5" /> : <CheckSquare className="w-3.5 h-3.5" />}
+              <span>{batchMode ? '結束批次選取' : '批次選取'}</span>
+            </button>
 
             {onOpenAuditCenter && (
               <button
@@ -1340,260 +1323,309 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
         </div>
       )}
 
-      {/* Expandable Dictionary Matrix Table (Sticky Headers + Dynamic 3-Col Freeze) */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-950 overflow-hidden shadow-lg shadow-slate-950/40">
-        {entries.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500 space-y-2">
-            <div>找不到符合條件的門窗編號</div>
-            {hasActiveFilter && (
-              <button
-                type="button"
-                onClick={clearAllFilters}
-                className="px-3 py-1.5 rounded-lg bg-slate-800 text-cyan-300 text-xs font-bold"
-              >
-                清除篩選條件
-              </button>
-            )}
-          </div>
-        ) : (
-          <div
-            className="overflow-auto max-h-[70vh]"
-            onScroll={() => {
-              gestureRef.current.moved = true;
-            }}
-          >
-            <table className="w-full border-collapse text-xs min-w-[740px] sm:min-w-0">
-              <thead>
-                <tr className="bg-slate-900 border-b border-slate-800 text-[11px] font-semibold text-slate-400">
-                  {(
-                    [
-                      ['code', '編號', 'left'],
-                      ['category', '分類', 'left'],
-                      ['allocItems', '請款品項', 'left'],
-                      ['dimensions', '尺寸 (m)', 'left'],
-                      ['aiAudit', 'AI 核對', 'center'],
-                      ['formula', '公式（點擊調整）', 'left'],
-                      ['singleMeasure', '單一個米數', 'right'],
-                      ['counts', '全案 / 忽略 / 實際', 'left'],
-                      ['totalMeasure', '總米數 / 才數', 'right'],
-                    ] as Array<[ScheduleColKey, string, 'left' | 'right' | 'center']>
-                  ).map(([colKey, colTitle, align]) => {
-                    if (!visibleCols[colKey]) return null;
-                    const isFrozen =
-                      colKey === 'code' ||
-                      colKey === 'category' ||
-                      colKey === 'allocItems';
-                    const isLastFrozen = lastFrozenCol === colKey;
-                    const frozenLeft = isFrozen
-                      ? frozenLeftMap[colKey]
-                      : undefined;
-                    const isSorted = sortConfig.col === colKey;
-                    const isFiltered =
-                      (colKey === 'code' && selectedCodes !== null) ||
-                      (colKey === 'category' && selectedCategories !== null) ||
-                      (colKey === 'allocItems' && selectedAllocItems !== null);
+      {/* Expandable Dictionary Matrix Table (Sticky Headers + Dynamic 3-Col Freeze + Auto Zero-Qty Drawer) */}
+      {(() => {
+        const activeEntries = entries.filter(
+          (e) => (usageByCode[normalizeCode(e.code) || e.code]?.activeQty ?? 0) > 0
+        );
+        const zeroEntries = entries.filter(
+          (e) => (usageByCode[normalizeCode(e.code) || e.code]?.activeQty ?? 0) === 0
+        );
+        const selectableEntries = zeroSectionOpen ? entries : activeEntries;
+        const allSelectableChecked =
+          selectableEntries.length > 0 &&
+          selectableEntries.every((e) => batchSelectedCodes.has(e.code));
 
-                    return (
-                      <th
-                        key={colKey}
-                        ref={(el) => {
-                          if (isFrozen) frozenThRefs.current[colKey] = el;
-                        }}
-                        style={
-                          isFrozen
-                            ? {
-                                left: frozenLeft,
-                              }
-                            : undefined
-                        }
-                        className={`sticky top-0 ${
-                          isFrozen ? 'z-30 px-1.5 py-2' : 'z-20 px-2 py-2.5'
-                        } bg-slate-900 whitespace-nowrap ${
-                          align === 'right'
-                            ? 'text-right'
-                            : align === 'center'
-                              ? 'text-center'
-                              : 'text-left'
-                        } ${
-                          isLastFrozen
-                            ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
-                            : isFrozen
-                              ? 'border-r border-slate-800/70'
-                              : ''
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={(e) => openHeaderMenu(colKey, e)}
-                          className={`inline-flex items-center gap-1 rounded px-1 py-0.5 transition hover:bg-slate-800 ${
-                            isFiltered || isSorted ? 'text-cyan-300' : 'text-slate-300'
-                          }`}
-                        >
-                          <span>{colTitle}</span>
-                          {isSorted &&
-                            (sortConfig.dir === 'asc' ? (
-                              <ArrowUp className="w-3 h-3 text-cyan-400" />
-                            ) : (
-                              <ArrowDown className="w-3 h-3 text-cyan-400" />
-                            ))}
-                          {isFiltered ? (
-                            <Filter className="w-3 h-3 text-cyan-400 fill-cyan-400/20" />
-                          ) : (
-                            <ChevronDown className="w-3 h-3 opacity-60" />
-                          )}
-                        </button>
-                      </th>
-                    );
-                  })}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {entries.map((entry) => {
-                  const normEntryCode = normalizeCode(entry.code) || entry.code;
-                  const usage = usageByCode[normEntryCode] || {
-                    totalQty: 0,
-                    ignoredQty: 0,
-                    activeQty: 0,
-                    totalM: 0,
-                    cai: 0,
-                  };
-                  const allocs = entry.quoteAllocations ?? [];
-                  const isHot =
-                    editingDim?.code === entry.code || editingAlloc?.code === entry.code;
-                  const showCai =
-                    entry.category === '落地窗、房間窗' ||
-                    entry.category === '工作陽台二次窗' ||
-                    entry.category === '廁所窗' ||
-                    entry.category === '梯廳排煙窗' ||
-                    entry.category === '工作陽台三合一門';
-                  const singleCai = roundTo(entry.width * entry.height * 10.89, 1);
+        const toggleBatchCode = (code: string) => {
+          setBatchSelectedCodes((prev) => {
+            const next = new Set(prev);
+            if (next.has(code)) next.delete(code);
+            else next.add(code);
+            return next;
+          });
+        };
 
-                  return (
-                    <tr
-                      key={entry.code}
-                      className={`transition-colors ${
-                        isHot
-                          ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-400/50'
-                          : 'hover:bg-slate-900/70'
+        const toggleSelectAll = () => {
+          if (allSelectableChecked) {
+            setBatchSelectedCodes(new Set());
+          } else {
+            setBatchSelectedCodes(new Set(selectableEntries.map((e) => e.code)));
+          }
+        };
+
+        const renderTableHeader = (attachRefs: boolean) => (
+          <thead>
+            <tr className="bg-slate-900 border-b border-slate-800 text-[11px] font-semibold text-slate-400">
+              {batchMode && (
+                <th
+                  style={{ left: 0, width: 36, minWidth: 36 }}
+                  className="sticky top-0 z-30 bg-slate-900 px-1.5 py-2 text-center border-r border-slate-800/70"
+                >
+                  <input
+                    type="checkbox"
+                    checked={allSelectableChecked}
+                    onChange={toggleSelectAll}
+                    aria-label="全選目前顯示編號"
+                    className="rounded border-slate-600 bg-slate-950 text-cyan-400 cursor-pointer"
+                  />
+                </th>
+              )}
+              {(
+                [
+                  ['code', '編號', 'left'],
+                  ['category', '分類', 'left'],
+                  ['allocItems', '請款品項', 'left'],
+                  ['dimensions', '尺寸 (m)', 'left'],
+                  ['aiAudit', 'AI 核對', 'center'],
+                  ['singleMeasure', '單一個米數', 'right'],
+                  ['counts', '全案 / 忽略 / 實際', 'left'],
+                  ['totalMeasure', '總米數 / 才數', 'right'],
+                ] as Array<[ScheduleColKey, string, 'left' | 'right' | 'center']>
+              ).map(([colKey, colTitle, align]) => {
+                if (!visibleCols[colKey]) return null;
+                const isFrozen =
+                  colKey === 'code' ||
+                  colKey === 'category' ||
+                  colKey === 'allocItems';
+                const isLastFrozen = lastFrozenCol === colKey;
+                const frozenLeft = isFrozen ? frozenLeftMap[colKey] : undefined;
+                const isSorted = sortConfig.col === colKey;
+                const isFiltered =
+                  (colKey === 'code' && selectedCodes !== null) ||
+                  (colKey === 'category' && selectedCategories !== null) ||
+                  (colKey === 'allocItems' && selectedAllocItems !== null);
+
+                return (
+                  <th
+                    key={colKey}
+                    ref={(el) => {
+                      if (attachRefs && isFrozen) frozenThRefs.current[colKey] = el;
+                    }}
+                    style={isFrozen ? { left: frozenLeft } : undefined}
+                    className={`sticky top-0 ${
+                      isFrozen ? 'z-30 px-1.5 py-2' : 'z-20 px-2 py-2.5'
+                    } bg-slate-900 whitespace-nowrap ${
+                      align === 'right'
+                        ? 'text-right'
+                        : align === 'center'
+                          ? 'text-center'
+                          : 'text-left'
+                    } ${
+                      isLastFrozen
+                        ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
+                        : isFrozen
+                          ? 'border-r border-slate-800/70'
+                          : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => openHeaderMenu(colKey, e)}
+                      className={`inline-flex items-center gap-1 rounded px-1 py-0.5 transition hover:bg-slate-800 ${
+                        isFiltered || isSorted ? 'text-cyan-300' : 'text-slate-300'
                       }`}
                     >
-                      {/* 1. 編號 (dynamic sticky freeze + 0.45s long-press menu) */}
-                      {visibleCols.code && (
-                        <td
-                          {...bindCodeLongPress(entry.code, entry)}
-                          style={{
-                            ...NO_SELECT_STYLE,
-                            left: frozenLeftMap.code,
-                          }}
-                          className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top select-none cursor-pointer ${
-                            pressingCodeKey === entry.code
-                              ? 'bg-amber-500/25'
-                              : isHot
-                                ? 'bg-cyan-950'
-                                : 'bg-slate-950'
-                          } ${
-                            lastFrozenCol === 'code'
-                              ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
-                              : 'border-r border-slate-800/70'
-                          }`}
-                          title="長按編號可隱藏或刪除"
-                        >
-                          <div className="min-h-6 flex flex-col justify-center max-w-[116px]">
-                            {(() => {
-                              const split = splitSuffixedCode(entry.code);
-                              return (
-                                <>
-                                  <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight select-none">
-                                    {split.baseCode || entry.code}
-                                  </span>
-                                  {split.suffix && (
-                                    <span
-                                      title={entry.code}
-                                      className="font-mono text-[9.5px] text-slate-400 leading-tight truncate select-none"
-                                    >
-                                      -{split.suffix}
-                                    </span>
-                                  )}
-                                </>
-                              );
-                            })()}
-                          </div>
-                        </td>
+                      <span>{colTitle}</span>
+                      {isSorted &&
+                        (sortConfig.dir === 'asc' ? (
+                          <ArrowUp className="w-3 h-3 text-cyan-400" />
+                        ) : (
+                          <ArrowDown className="w-3 h-3 text-cyan-400" />
+                        ))}
+                      {isFiltered ? (
+                        <Filter className="w-3 h-3 text-cyan-400 fill-cyan-400/20" />
+                      ) : (
+                        <ChevronDown className="w-3 h-3 opacity-60" />
                       )}
+                    </button>
+                  </th>
+                );
+              })}
+              <th className="sticky top-0 z-20 px-2 py-2.5 bg-slate-900 whitespace-nowrap text-center text-slate-300">
+                操作
+              </th>
+            </tr>
+          </thead>
+        );
 
-                      {/* 2. 分類 (dynamic sticky freeze) */}
-                      {visibleCols.category && (
-                        <td
-                          style={{
-                            left: frozenLeftMap.category,
-                          }}
-                          className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${
-                            isHot ? 'bg-cyan-950' : 'bg-slate-950'
-                          } ${
-                            lastFrozenCol === 'category'
-                              ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
-                              : 'border-r border-slate-800/70'
-                          }`}
-                        >
-                          <div className="h-6 flex items-center">
-                            <button
-                              type="button"
-                              {...tapProps(() => setCatPickerCode(entry.code))}
-                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border whitespace-nowrap cursor-pointer hover:ring-1 hover:ring-cyan-400/70 transition ${getCategoryBadgeClass(
-                                entry.category,
-                                customCategories
-                              )}`}
-                              title={`點擊切換「${entry.code}」門窗分類（自動同步請款品項）`}
+        const renderEntryRow = (entry: ScheduleEntry, isZeroRow = false) => {
+          const normEntryCode = normalizeCode(entry.code) || entry.code;
+          const usage = usageByCode[normEntryCode] || {
+            totalQty: 0,
+            ignoredQty: 0,
+            activeQty: 0,
+            totalM: 0,
+            cai: 0,
+          };
+          const allocs = entry.quoteAllocations ?? [];
+          const isHot = editingDim?.code === entry.code;
+          const isBatchChecked = batchSelectedCodes.has(entry.code);
+          const showCai =
+            entry.category === '落地窗、房間窗' ||
+            entry.category === '工作陽台二次窗' ||
+            entry.category === '廁所窗' ||
+            entry.category === '梯廳排煙窗' ||
+            entry.category === '工作陽台三合一門';
+          const singleCai = roundTo(entry.width * entry.height * 10.89, 1);
+
+          return (
+            <tr
+              key={entry.code}
+              className={`transition-colors ${
+                isHot
+                  ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-400/50'
+                  : isBatchChecked
+                    ? 'bg-cyan-500/10'
+                    : 'hover:bg-slate-900/70'
+              } ${isZeroRow ? 'opacity-85' : ''}`}
+            >
+              {batchMode && (
+                <td
+                  style={{ left: 0, width: 36, minWidth: 36 }}
+                  className={`sticky z-10 px-1.5 py-1.5 text-center align-top border-r border-slate-800/70 ${
+                    isHot || isBatchChecked ? 'bg-cyan-950' : 'bg-slate-950'
+                  }`}
+                >
+                  <div className="h-6 flex items-center justify-center">
+                    <input
+                      type="checkbox"
+                      checked={isBatchChecked}
+                      onChange={() => toggleBatchCode(entry.code)}
+                      aria-label={`選取編號 ${entry.code}`}
+                      className="rounded border-slate-600 bg-slate-900 text-cyan-400 cursor-pointer"
+                    />
+                  </div>
+                </td>
+              )}
+
+              {/* 1. 編號 (dynamic sticky freeze + 0.45s long-press menu) */}
+              {visibleCols.code && (
+                <td
+                  {...bindCodeLongPress(entry.code, entry)}
+                  style={{
+                    ...NO_SELECT_STYLE,
+                    left: frozenLeftMap.code,
+                  }}
+                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top select-none cursor-pointer ${
+                    pressingCodeKey === entry.code
+                      ? 'bg-amber-500/25'
+                      : isHot || isBatchChecked
+                        ? 'bg-cyan-950'
+                        : 'bg-slate-950'
+                  } ${
+                    lastFrozenCol === 'code'
+                      ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
+                      : 'border-r border-slate-800/70'
+                  }`}
+                  title="長按編號可隱藏或刪除"
+                >
+                  <div className="min-h-6 flex flex-col justify-center max-w-[116px]">
+                    {(() => {
+                      const split = splitSuffixedCode(entry.code);
+                      return (
+                        <>
+                          <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight select-none">
+                            {split.baseCode || entry.code}
+                          </span>
+                          {split.suffix && (
+                            <span
+                              title={entry.code}
+                              className="font-mono text-[9.5px] text-slate-400 leading-tight truncate select-none"
                             >
-                              {entry.category}
-                            </button>
-                          </div>
-                        </td>
-                      )}
+                              -{split.suffix}
+                            </span>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                </td>
+              )}
 
-                      {/* 3. 請款品項 (dynamic sticky freeze, line-by-line aligned & clickable) */}
-                      {visibleCols.allocItems && (
-                        <td
-                          style={{
-                            left: frozenLeftMap.allocItems,
-                          }}
-                          className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${
-                            isHot ? 'bg-cyan-950' : 'bg-slate-950'
-                          } ${
-                            lastFrozenCol === 'allocItems'
-                              ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
-                              : 'border-r border-slate-800/70'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            {...tapProps(() =>
-                              setAllocManagerTarget({
-                                code: entry.code,
-                                draft: structuredClone(allocs),
-                              })
-                            )}
-                            className="w-full text-left space-y-1 rounded-md hover:bg-sky-500/10 px-1 -mx-1 py-0.5 -my-0.5 transition cursor-pointer"
-                            title={`點擊增刪或切換「${entry.code}」的請款品項與公式`}
-                          >
-                            {allocs.length === 0 ? (
-                              <div className="h-6 flex items-center text-[11px] text-slate-500 hover:text-sky-300">
-                                ＋ 掛載請款品項
-                              </div>
-                            ) : (
-                              allocs.map((a) => (
-                                <div
-                                  key={a.id}
-                                  className="h-6 leading-6 flex items-center text-[11px] font-semibold text-slate-200 whitespace-nowrap"
-                                  title={a.quoteItemName}
-                                >
-                                  {formatBillingDisplayName(a.quoteItemName)}
-                                </div>
-                              ))
-                            )}
-                          </button>
-                        </td>
+              {/* 2. 分類 (dynamic sticky freeze) */}
+              {visibleCols.category && (
+                <td
+                  style={{ left: frozenLeftMap.category }}
+                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${
+                    isHot || isBatchChecked ? 'bg-cyan-950' : 'bg-slate-950'
+                  } ${
+                    lastFrozenCol === 'category'
+                      ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
+                      : 'border-r border-slate-800/70'
+                  }`}
+                >
+                  <div className="h-6 flex items-center">
+                    <button
+                      type="button"
+                      {...tapProps(() => setCatPickerCode(entry.code))}
+                      className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border whitespace-nowrap cursor-pointer hover:ring-1 hover:ring-cyan-400/70 transition ${getCategoryBadgeClass(
+                        entry.category,
+                        customCategories
+                      )}`}
+                      title={`點擊切換「${entry.code}」門窗分類（自動同步請款品項）`}
+                    >
+                      {entry.category}
+                    </button>
+                  </div>
+                </td>
+              )}
+
+              {/* 3. 請款品項 (merged with formula pills; clicking opens full modal) */}
+              {visibleCols.allocItems && (
+                <td
+                  style={{ left: frozenLeftMap.allocItems }}
+                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${
+                    isHot || isBatchChecked ? 'bg-cyan-950' : 'bg-slate-950'
+                  } ${
+                    lastFrozenCol === 'allocItems'
+                      ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
+                      : 'border-r border-slate-800/70'
+                  }`}
+                >
+                  {allocs.length === 0 ? (
+                    <button
+                      type="button"
+                      {...tapProps(() =>
+                        setAllocManagerTarget({
+                          code: entry.code,
+                          draft: [],
+                        })
                       )}
+                      className="h-6 leading-6 px-2 rounded-md bg-slate-900/90 hover:bg-sky-500/15 border border-dashed border-slate-700 hover:border-sky-400/60 text-[10.5px] text-slate-400 hover:text-sky-200 flex items-center gap-1 transition cursor-pointer"
+                      title={`點擊掛載「${entry.code}」的請款品項與公式`}
+                    >
+                      ＋ 掛載請款品項
+                    </button>
+                  ) : (
+                    <div className="space-y-1">
+                      {allocs.map((a) => (
+                        <button
+                          key={a.id}
+                          type="button"
+                          {...tapProps(() =>
+                            setAllocManagerTarget({
+                              code: entry.code,
+                              draft: structuredClone(allocs),
+                            })
+                          )}
+                          className="h-6 leading-6 px-2 rounded-md bg-slate-900/90 hover:bg-cyan-500/15 border border-slate-800 hover:border-cyan-400/50 font-mono text-[10.5px] text-cyan-200 flex items-center gap-1 transition select-none cursor-pointer"
+                          title={`點擊編輯「${entry.code}」請款品項與公式`}
+                        >
+                          <span
+                            className="text-slate-200 font-sans font-semibold truncate max-w-[140px]"
+                            title={a.quoteItemName}
+                          >
+                            {formatBillingDisplayName(a.quoteItemName)}：
+                          </span>
+                          <span>
+                            {FORMULA_EXPR[a.perimeterMode]}×{a.multiplier}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </td>
+              )}
 
                       {/* 4. 尺寸 (單次點擊編輯) */}
                       {visibleCols.dimensions && (
@@ -1772,36 +1804,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         );
                       })()}
 
-                      {/* 5. 公式 (line-by-line aligned & clickable per row) */}
-                      {visibleCols.formula && (
-                        <td className="px-2 py-2 whitespace-nowrap align-top">
-                          {allocs.length === 0 ? (
-                            <div className="h-6 flex items-center text-[11px] text-slate-500">
-                              未掛載公式
-                            </div>
-                          ) : (
-                            <div className="space-y-1">
-                              {allocs.map((a) => (
-                                <button
-                                  key={a.id}
-                                  type="button"
-                                  {...tapProps(() => openAllocEdit(entry.code, a))}
-                                  className="h-6 leading-6 px-2 rounded-md bg-slate-900/90 hover:bg-cyan-500/15 border border-slate-800 hover:border-cyan-400/50 font-mono text-[10.5px] text-cyan-200 flex items-center gap-1 transition select-none"
-                                  title={`點擊調整 ${entry.code}「${a.quoteItemName}」計算公式`}
-                                >
-                                  <span className="text-slate-400 font-sans truncate max-w-[110px]" title={a.quoteItemName}>
-                                    {formatBillingDisplayName(a.quoteItemName)}：
-                                  </span>
-                                  <span>
-                                    {FORMULA_EXPR[a.perimeterMode]}×{a.multiplier}
-                                  </span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-                      )}
-
                       {/* 6. 單一個米數 (line-by-line aligned) */}
                       {visibleCols.singleMeasure && (
                         <td className="px-2 py-2 text-right font-mono whitespace-nowrap align-top">
@@ -1929,14 +1931,137 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                           )}
                         </td>
                       )}
+
+                      {/* 操作：顯性隱藏與刪除 */}
+                      <td className="px-2 py-1.5 whitespace-nowrap align-top text-center">
+                        <div className="h-6 inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleHideCode?.(entry.code, true);
+                            }}
+                            title={`隱藏編號 ${entry.code}`}
+                            aria-label={`隱藏 ${entry.code}`}
+                            className="p-1 rounded-md bg-slate-900 hover:bg-amber-500/20 text-slate-400 hover:text-amber-300 border border-slate-800 hover:border-amber-500/45 transition cursor-pointer"
+                          >
+                            <EyeOff className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDeleteConfirm({ entry, markerCount: usage.totalQty });
+                            }}
+                            title={`刪除編號 ${entry.code}`}
+                            aria-label={`刪除 ${entry.code}`}
+                            className="p-1 rounded-md bg-slate-900 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 border border-slate-800 hover:border-rose-500/45 transition cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
                     </tr>
                   );
-                })}
-              </tbody>
-            </table>
+        };
+
+        return (
+          <div className="rounded-2xl border border-slate-800 bg-slate-950 overflow-hidden shadow-lg shadow-slate-950/40">
+            {entries.length === 0 ? (
+              <div className="p-10 text-center text-sm text-slate-500 space-y-2">
+                <div>找不到符合條件的門窗編號</div>
+                {hasActiveFilter && (
+                  <button
+                    type="button"
+                    onClick={clearAllFilters}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 text-cyan-300 text-xs font-bold"
+                  >
+                    清除篩選條件
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                {activeEntries.length > 0 ? (
+                  <div
+                    className="overflow-auto max-h-[70vh]"
+                    onScroll={() => {
+                      gestureRef.current.moved = true;
+                    }}
+                  >
+                    <table className="w-full border-collapse text-xs min-w-[680px] sm:min-w-0">
+                      {renderTableHeader(true)}
+                      <tbody className="divide-y divide-slate-800/70">
+                        {activeEntries.map((entry) => renderEntryRow(entry, false))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="p-6 text-center text-xs text-slate-400">
+                    目前篩選結果沒有實際數量大於 0 的編號（請展開下方「實際為 0 / 未使用編號」檢視）。
+                  </div>
+                )}
+
+                {zeroEntries.length > 0 && (
+                  <div className="border-t border-slate-800 bg-slate-950/80">
+                    <div className="px-3.5 py-2.5 bg-slate-900/80 flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setZeroSectionOpen((v) => !v)}
+                        className="inline-flex items-center gap-2 text-left cursor-pointer group min-w-0"
+                      >
+                        {zeroSectionOpen ? (
+                          <ChevronDown className="w-4 h-4 text-slate-400 group-hover:text-cyan-300 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-cyan-300 shrink-0" />
+                        )}
+                        <span className="text-xs font-extrabold text-slate-200 group-hover:text-white">
+                          實際為 0 / 未使用編號（{zeroEntries.length} 項）
+                        </span>
+                        <span className="text-[11px] text-slate-500 hidden sm:inline">
+                          開關樓層時自動歸類，不會遺失門窗規格
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const codes = zeroEntries.map((e) => e.code);
+                          if (onBatchHideCodes) {
+                            onBatchHideCodes(codes, true);
+                          } else {
+                            for (const c of codes) onToggleHideCode?.(c, true);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-amber-500/20 border border-slate-700 hover:border-amber-500/45 text-amber-200 text-[11px] font-bold inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+                      >
+                        <EyeOff className="w-3 h-3" />
+                        隱藏全部 0 數量（{zeroEntries.length}）
+                      </button>
+                    </div>
+
+                    {zeroSectionOpen && (
+                      <div
+                        className="overflow-auto max-h-[50vh] border-t border-slate-800/80"
+                        onScroll={() => {
+                          gestureRef.current.moved = true;
+                        }}
+                      >
+                        <table className="w-full border-collapse text-xs min-w-[680px] sm:min-w-0">
+                          {renderTableHeader(activeEntries.length === 0)}
+                          <tbody className="divide-y divide-slate-800/70">
+                            {zeroEntries.map((entry) => renderEntryRow(entry, true))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
           </div>
-        )}
-      </div>
+        );
+      })()}
 
       {/* Portal Header Sort & Checkbox Filter Menu */}
       {headerMenu &&
@@ -2069,140 +2194,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </>,
           document.body
         )}
-
-      {/* Compact Formula Editor Modal (Opened on tapping a formula row) */}
-      {editingAlloc && (() => {
-        const targetEntry = findScheduleEntry(scheduleDict, editingAlloc.code)?.entry;
-        if (!targetEntry) return null;
-        const normCode = normalizeCode(targetEntry.code) || targetEntry.code;
-        const activeQty = usageByCode[normCode]?.activeQty ?? 0;
-        const singleVal = computeSingleAllocationMeasure(
-          targetEntry.width,
-          targetEntry.height,
-          editingAlloc.mode
-        );
-        const multNum = parseFloat(editingAlloc.multDraft);
-        const previewTotal =
-          Number.isFinite(multNum) && multNum >= 0
-            ? roundTo(singleVal * multNum * activeQty, 2)
-            : 0;
-
-        return (
-          <div
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
-            onClick={() => setEditingAlloc(null)}
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-cyan-500/50 shadow-2xl p-4 space-y-3 safe-bottom"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-sm font-extrabold text-white">
-                      {targetEntry.code}
-                    </span>
-                    <span className="text-xs font-bold text-cyan-300">
-                      {editingAlloc.itemName}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                    {targetEntry.width.toFixed(2)} × {targetEntry.height.toFixed(2)} m · 實際 {activeQty} 樘
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setEditingAlloc(null)}
-                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white"
-                  aria-label="關閉公式編輯"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="space-y-1">
-                {ALLOC_MODES.map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setEditingAlloc({ ...editingAlloc, mode: m })}
-                    className={`w-full px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between transition ${
-                      editingAlloc.mode === m
-                        ? 'bg-cyan-500/20 border-cyan-400 text-cyan-100'
-                        : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
-                    }`}
-                  >
-                    <span>{PERIMETER_MODE_LABELS[m]}</span>
-                    <span className="font-mono text-cyan-300 tabular-nums">
-                      單次 {computeSingleAllocationMeasure(targetEntry.width, targetEntry.height, m)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-400">施作次數</span>
-                {[1, 2].map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    onClick={() =>
-                      setEditingAlloc({ ...editingAlloc, multDraft: String(n) })
-                    }
-                    className={`px-3 py-1.5 rounded-lg border text-xs font-bold ${
-                      parseFloat(editingAlloc.multDraft) === n
-                        ? 'bg-cyan-500 text-slate-950 border-cyan-300'
-                        : 'bg-slate-950 text-slate-300 border-slate-800'
-                    }`}
-                  >
-                    ×{n}
-                  </button>
-                ))}
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  aria-label="自訂施作次數"
-                  value={editingAlloc.multDraft}
-                  onChange={(e) =>
-                    setEditingAlloc({ ...editingAlloc, multDraft: e.target.value })
-                  }
-                  className="w-16 h-8 text-center rounded-lg bg-slate-950 border border-slate-700 font-mono text-xs font-bold text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-cyan-400"
-                />
-              </div>
-
-              <div className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 flex items-center justify-between text-xs font-mono">
-                <span className="text-slate-400">
-                  {singleVal} × {editingAlloc.multDraft || '0'} × {activeQty}樘
-                </span>
-                <span className="font-extrabold text-emerald-300">
-                  ＝ {previewTotal.toLocaleString()} {ALLOC_UNIT[editingAlloc.mode]}
-                </span>
-              </div>
-
-              <div className="text-[10.5px] text-slate-500">
-                公式僅套用至編號「{targetEntry.code}」的全部掛載標點（不影響其他編號）。
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingAlloc(null)}
-                  className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  onClick={applyAllocEdit}
-                  className="py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-extrabold"
-                >
-                  套用並即時重算
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
 
       {/* Modal: Per-Code Distribution Detail (全案 / 忽略 / 實際總數) */}
       {detailModal && (() => {
@@ -2845,6 +2836,345 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           const targetCode = deleteConfirm.entry.code;
           setDeleteConfirm(null);
           onDeleteEntry?.(targetCode);
+        }}
+      />
+
+      {/* Modal: 已隱藏編號管理 */}
+      {hiddenManagerOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setHiddenManagerOpen(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-amber-500/45 shadow-2xl p-5 space-y-4 max-h-[82vh] flex flex-col safe-bottom"
+            >
+              <div className="flex items-start justify-between gap-2 shrink-0">
+                <div>
+                  <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                    <Eye className="w-4 h-4 text-amber-400" />
+                    已隱藏編號（{hiddenCodeSet.size} 項）
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    隱藏僅影響此清單顯示，不會刪除圖面標點與算量資料。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setHiddenManagerOpen(false)}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
+                {Array.from(hiddenCodeSet)
+                  .sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true }))
+                  .map((normCode) => (
+                    <div
+                      key={normCode}
+                      className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 flex items-center justify-between gap-2"
+                    >
+                      <span className="font-mono text-xs font-extrabold text-slate-200">
+                        {normCode}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onToggleHideCode?.(normCode, false)}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-amber-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Eye className="w-3 h-3" />
+                        恢復顯示
+                      </button>
+                    </div>
+                  ))}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setHiddenManagerOpen(false)}
+                  className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+                >
+                  關閉
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRestoreAllHiddenCodes?.();
+                    setHiddenManagerOpen(false);
+                  }}
+                  className="py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                >
+                  全部恢復顯示
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Floating Batch Action Bar */}
+      {batchMode &&
+        batchSelectedCodes.size > 0 &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(96vw,780px)] rounded-2xl bg-slate-900/95 backdrop-blur border border-cyan-500/50 shadow-2xl shadow-slate-950/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 safe-bottom">
+            <div className="flex items-center gap-2">
+              <span className="px-2.5 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-xs font-extrabold text-cyan-200 font-mono">
+                已選 {batchSelectedCodes.size} 筆
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const list = zeroSectionOpen
+                    ? entries
+                    : entries.filter(
+                        (e) =>
+                          (usageByCode[normalizeCode(e.code) || e.code]?.activeQty ?? 0) > 0
+                      );
+                  setBatchSelectedCodes(new Set(list.map((e) => e.code)));
+                }}
+                className="text-[11px] font-bold text-slate-300 hover:text-cyan-200 cursor-pointer"
+              >
+                全選目前
+              </button>
+              <button
+                type="button"
+                onClick={() => setBatchSelectedCodes(new Set())}
+                className="text-[11px] font-bold text-slate-400 hover:text-white cursor-pointer"
+              >
+                取消全選
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setBatchAllocModal({ mode: 'append_allocs', draft: [] })
+                }
+                className="px-3 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+              >
+                批次請款品項
+              </button>
+              <button
+                type="button"
+                onClick={() => setBatchCatModalOpen(true)}
+                className="px-3 py-1.5 rounded-xl bg-indigo-500/25 hover:bg-indigo-500/35 border border-indigo-400/50 text-indigo-100 text-xs font-bold cursor-pointer"
+              >
+                批次改分類
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const codes = Array.from(batchSelectedCodes);
+                  if (onBatchHideCodes) {
+                    onBatchHideCodes(codes, true);
+                  } else {
+                    for (const c of codes) onToggleHideCode?.(c, true);
+                  }
+                  setBatchSelectedCodes(new Set());
+                }}
+                className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 text-xs font-bold cursor-pointer"
+              >
+                批次隱藏
+              </button>
+              <button
+                type="button"
+                onClick={() => setBatchDeleteConfirmOpen(true)}
+                className="px-3 py-1.5 rounded-xl bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/50 text-rose-200 text-xs font-bold cursor-pointer"
+              >
+                批次刪除
+              </button>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Modal: Batch Quote Allocations Editor */}
+      {batchAllocModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setBatchAllocModal(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-sky-500/50 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col safe-bottom"
+            >
+              <div className="flex items-start justify-between gap-2 shrink-0">
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">
+                    批次設定請款品項（已選 {batchSelectedCodes.size} 筆）
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    選擇「追加品項」保留各編號既有品項，或「整批覆蓋」統一改成下方清單。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBatchAllocModal(null)}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBatchAllocModal((prev) =>
+                      prev ? { ...prev, mode: 'append_allocs' } : null
+                    )
+                  }
+                  className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
+                    batchAllocModal.mode === 'append_allocs'
+                      ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  追加品項（保留原有）
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBatchAllocModal((prev) =>
+                      prev ? { ...prev, mode: 'replace_allocs' } : null
+                    )
+                  }
+                  className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
+                    batchAllocModal.mode === 'replace_allocs'
+                      ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  整批覆蓋（取代原有）
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto pr-0.5">
+                <QuoteAllocationsEditor
+                  allocations={batchAllocModal.draft}
+                  width={1}
+                  height={2}
+                  category={allCategories[0] || '落地窗、房間窗'}
+                  billingItems={billingItems}
+                  mode="full"
+                  onChange={(next) =>
+                    setBatchAllocModal((prev) => (prev ? { ...prev, draft: next } : null))
+                  }
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setBatchAllocModal(null)}
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const codes = Array.from(batchSelectedCodes);
+                    onBatchUpdateEntries?.(codes, {
+                      kind: batchAllocModal.mode,
+                      allocations: batchAllocModal.draft,
+                    });
+                    setBatchAllocModal(null);
+                    setBatchSelectedCodes(new Set());
+                  }}
+                  className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                >
+                  套用至這 {batchSelectedCodes.size} 筆
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Modal: Batch Category Picker */}
+      {batchCatModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+            onClick={() => setBatchCatModalOpen(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-indigo-500/50 shadow-2xl p-5 space-y-3 safe-bottom"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">
+                    批次更改分類（已選 {batchSelectedCodes.size} 筆）
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    將依目前報價單自動重建對應的請款品項（不動歸戶與尺寸）。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBatchCatModalOpen(false)}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {allCategories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => {
+                      const codes = Array.from(batchSelectedCodes);
+                      onBatchUpdateEntries?.(codes, {
+                        kind: 'set_category',
+                        category: cat,
+                      });
+                      setBatchCatModalOpen(false);
+                      setBatchSelectedCodes(new Set());
+                    }}
+                    className={`px-3 py-1.5 rounded-full border text-xs font-bold hover:ring-2 hover:ring-cyan-400/70 transition cursor-pointer ${getCategoryBadgeClass(
+                      cat,
+                      customCategories
+                    )}`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Modal: Batch Delete Confirmation */}
+      <ConfirmDeleteModal
+        open={batchDeleteConfirmOpen}
+        title={`確認批次刪除 ${batchSelectedCodes.size} 項門窗編號？`}
+        description="刪除後將一併清理各樓層圖面上對應的殘留標點。"
+        impactNote="刪除後將立即重算全案米數與報價總計（可於頂部點「復原」一次還原）。"
+        onCancel={() => setBatchDeleteConfirmOpen(false)}
+        onConfirm={() => {
+          const codes = Array.from(batchSelectedCodes);
+          setBatchDeleteConfirmOpen(false);
+          if (onBatchDeleteEntries) {
+            onBatchDeleteEntries(codes);
+          } else {
+            for (const c of codes) onDeleteEntry?.(c);
+          }
+          setBatchSelectedCodes(new Set());
         }}
       />
 

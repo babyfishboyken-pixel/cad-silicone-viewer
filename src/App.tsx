@@ -3262,6 +3262,196 @@ export function App() {
     showToast('success', '已恢復顯示所有隱藏編號');
   };
 
+  const handleBatchUpdateScheduleEntries = (
+    codes: string[],
+    action:
+      | { kind: 'append_allocs'; allocations: QuoteAllocation[] }
+      | { kind: 'replace_allocs'; allocations: QuoteAllocation[] }
+      | { kind: 'set_category'; category: DoorCategory }
+  ) => {
+    const targetNorms = new Set(codes.map((c) => normalizeCode(c)).filter(Boolean));
+    if (targetNorms.size === 0) return;
+    let affectedCount = 0;
+
+    mutateWorkspace((prev) => {
+      const nextDict = { ...prev.schedule_dict };
+      const nowTs = Date.now();
+      const updatedNorms = new Set<string>();
+
+      for (const [key, entry] of Object.entries(nextDict)) {
+        const norm = normalizeCode(entry?.code || key);
+        if (!entry || !targetNorms.has(norm)) continue;
+        updatedNorms.add(norm);
+
+        if (action.kind === 'append_allocs') {
+          const cur = Array.isArray(entry.quoteAllocations) ? [...entry.quoteAllocations] : [];
+          const existingPairs = new Set(
+            cur.map((a) => `${a.quoteItemId}||${a.perimeterMode}`)
+          );
+          action.allocations.forEach((a, idx) => {
+            const pairKey = `${a.quoteItemId}||${a.perimeterMode}`;
+            if (!existingPairs.has(pairKey)) {
+              existingPairs.add(pairKey);
+              cur.push({
+                ...a,
+                id: `alloc_${key}_${nowTs}_${idx}`,
+              });
+            }
+          });
+          nextDict[key] = { ...entry, quoteAllocations: cur };
+        } else if (action.kind === 'replace_allocs') {
+          const cloned = action.allocations.map((a, idx) => ({
+            ...a,
+            id: `alloc_${key}_${nowTs}_${idx}`,
+          }));
+          nextDict[key] = { ...entry, quoteAllocations: cloned };
+        } else {
+          const nextEntry: ScheduleEntry = {
+            ...entry,
+            category: action.category,
+            raw_category: undefined,
+          };
+          nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
+            action.category,
+            prev.billing_items,
+            {
+              isWetZone: isScheduleEntryWetZone(nextEntry),
+              codePrefix: `alloc_${key}`,
+            }
+          );
+          nextDict[key] = nextEntry;
+        }
+      }
+
+      if (updatedNorms.size === 0) return prev;
+      affectedCount = updatedNorms.size;
+
+      const clearCategoryOv = action.kind === 'set_category';
+      const clearInteriorOv = action.kind === 'set_category';
+      const patchFloor = (fl: FloorPlanData): FloorPlanData => {
+        let changed = false;
+        const nextMarkers = fl.markers.map((m) => {
+          if (!updatedNorms.has(normalizeCode(m.code))) return m;
+          const hasAlloc = m.override_quote_allocations !== undefined;
+          const hasCat = clearCategoryOv && m.override_category !== undefined;
+          const hasInt = clearInteriorOv && m.override_interior_caulk !== undefined;
+          if (!hasAlloc && !hasCat && !hasInt) return m;
+          changed = true;
+          const nextM: FloorMarker = { ...m };
+          delete nextM.override_quote_allocations;
+          if (clearCategoryOv) delete nextM.override_category;
+          if (clearInteriorOv) delete nextM.override_interior_caulk;
+          return nextM;
+        });
+        return changed ? { ...fl, markers: nextMarkers } : fl;
+      };
+
+      return withSyncedFloors(
+        { ...prev, schedule_dict: nextDict },
+        getStandardFloors(prev).map(patchFloor),
+        prev.non_standard_floors.map(patchFloor)
+      );
+    });
+
+    if (affectedCount > 0) {
+      const label =
+        action.kind === 'append_allocs'
+          ? '追加請款品項'
+          : action.kind === 'replace_allocs'
+            ? '替換請款品項'
+            : `變更分類為「${action.category}」`;
+      showToast('success', `✓ 已批次${label}（共 ${affectedCount} 筆，可按「復原」一次退回）`);
+    }
+  };
+
+  const handleBatchHideScheduleCodes = (codes: string[], hide: boolean) => {
+    const targetNorms = codes.map((c) => normalizeCode(c)).filter(Boolean);
+    if (targetNorms.length === 0) return;
+    mutateWorkspace((prev) => {
+      const cur = new Set((prev.hidden_schedule_codes || []).map((c) => normalizeCode(c)));
+      for (const norm of targetNorms) {
+        if (hide) cur.add(norm);
+        else cur.delete(norm);
+      }
+      return { ...prev, hidden_schedule_codes: Array.from(cur) };
+    });
+    showToast(
+      'info',
+      hide
+        ? `已批次隱藏 ${targetNorms.length} 項編號（可按「復原」或從「已隱藏」恢復）`
+        : `已批次恢復顯示 ${targetNorms.length} 項編號`
+    );
+  };
+
+  const handleBatchDeleteScheduleEntries = (codes: string[]) => {
+    const targetNorms = new Set(codes.map((c) => normalizeCode(c)).filter(Boolean));
+    if (targetNorms.size === 0) return;
+    mutateWorkspace((prev) => {
+      const nextDict = { ...prev.schedule_dict };
+      for (const [k, v] of Object.entries(nextDict)) {
+        if (targetNorms.has(normalizeCode(k)) || (v && targetNorms.has(normalizeCode(v.code)))) {
+          delete nextDict[k];
+        }
+      }
+
+      const nextHidden = (prev.hidden_schedule_codes || []).filter(
+        (c) => !targetNorms.has(normalizeCode(c))
+      );
+
+      let nextDecisions = prev.ai_audit_decisions;
+      if (nextDecisions) {
+        let decChanged = false;
+        const copyDec = { ...nextDecisions };
+        for (const norm of targetNorms) {
+          if (copyDec[norm]) {
+            delete copyDec[norm];
+            decChanged = true;
+          }
+        }
+        if (decChanged) nextDecisions = copyDec;
+      }
+
+      const stripFloorMarkers = (fl: FloorPlanData): FloorPlanData => {
+        const removedKeys: string[] = [];
+        const remaining = fl.markers.filter((m) => {
+          if (targetNorms.has(normalizeCode(m.code))) {
+            removedKeys.push(
+              `${normalizeCode(m.code)}@${Math.round(Number(m.x) || 0)},${Math.round(Number(m.y) || 0)}`
+            );
+            return false;
+          }
+          return true;
+        });
+        if (removedKeys.length === 0) return fl;
+        const nextDeletedKeys = Array.from(
+          new Set([...(fl.deleted_marker_keys || []), ...removedKeys])
+        );
+        return {
+          ...fl,
+          markers: remaining,
+          deleted_marker_keys: nextDeletedKeys,
+        };
+      };
+
+      const nextStdFloors = getStandardFloors(prev).map(stripFloorMarkers);
+      const nextNonStdFloors = prev.non_standard_floors.map(stripFloorMarkers);
+
+      return withSyncedFloors(
+        {
+          ...prev,
+          schedule_dict: nextDict,
+          hidden_schedule_codes: nextHidden,
+          ...(nextDecisions !== prev.ai_audit_decisions
+            ? { ai_audit_decisions: nextDecisions }
+            : {}),
+        },
+        nextStdFloors,
+        nextNonStdFloors
+      );
+    });
+    showToast('info', `已批次刪除 ${targetNorms.size} 項門窗編號（可按「復原」一次退回）`);
+  };
+
   const handleDeleteScheduleEntry = (code: string) => {
     const targetNorm = normalizeCode(code);
     if (!targetNorm) return;
@@ -6480,6 +6670,9 @@ export function App() {
             onToggleHideCode={handleToggleHideScheduleCode}
             onRestoreAllHiddenCodes={handleRestoreAllHiddenScheduleCodes}
             onDeleteEntry={handleDeleteScheduleEntry}
+            onBatchUpdateEntries={handleBatchUpdateScheduleEntries}
+            onBatchHideCodes={handleBatchHideScheduleCodes}
+            onBatchDeleteEntries={handleBatchDeleteScheduleEntries}
             onCleanupSuffixedCodes={handleCleanupSuffixedCodes}
             engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
           />

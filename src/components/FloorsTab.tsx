@@ -95,6 +95,18 @@ interface FloorCardContentProps {
   onRequestDelete?: () => void;
 }
 
+function getFloorChecklistProgress(floor: FloorPlanData): {
+  doneCount: number;
+  isCompleted: boolean;
+} {
+  const cp = floor.checklist_progress || {};
+  const doneCount =
+    (cp.unit_assigned ? 1 : 0) +
+    (cp.category_checked ? 1 : 0) +
+    (cp.calc_checked ? 1 : 0);
+  return { doneCount, isCompleted: doneCount === 3 };
+}
+
 const FloorCardContent: React.FC<FloorCardContentProps> = ({
   floor,
   standardFloor,
@@ -107,7 +119,6 @@ const FloorCardContent: React.FC<FloorCardContentProps> = ({
   onRenameDraftChange,
   onSubmitRename,
   onCancelRename,
-  onToggleCompleted,
   onToggleFloor,
   onChangeMultiplier,
   onResyncSubStandard,
@@ -115,6 +126,7 @@ const FloorCardContent: React.FC<FloorCardContentProps> = ({
   onInspectFloor,
   onRequestDelete,
 }) => {
+  const { doneCount, isCompleted } = getFloorChecklistProgress(floor);
   const activeMarkers = floor.markers.filter((m) => !m.ignored);
   let alumM = 0;
   let fireCnt = 0;
@@ -235,28 +247,33 @@ const FloorCardContent: React.FC<FloorCardContentProps> = ({
         </div>
 
         <div {...stopDragProps} className="flex items-center gap-2 shrink-0">
-          {onToggleCompleted && (
-            <div className="flex flex-col items-center gap-0.5">
-              <span className="text-[9px] font-bold text-emerald-300/80 leading-none">
-                完成
-              </span>
-              <button
-                type="button"
-                onClick={() => onToggleCompleted(floor.id, !floor.is_completed)}
-                role="switch"
-                aria-checked={Boolean(floor.is_completed)}
-                aria-label={`標記 ${floor.name} 是否已完成`}
-                title={floor.is_completed ? '已標記完成（點擊取消）' : '標記此層已設置完成'}
-                className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center ${
-                  floor.is_completed
-                    ? 'bg-emerald-500 justify-end'
-                    : 'bg-slate-700 justify-start'
-                }`}
-              >
-                <span className="w-5 h-5 rounded-full bg-white shadow block" />
-              </button>
-            </div>
-          )}
+          <div className="flex flex-col items-center gap-0.5">
+            <span
+              className={`text-[9px] font-bold leading-none ${
+                isCompleted ? 'text-emerald-300' : 'text-slate-400'
+              }`}
+            >
+              完成
+            </span>
+            <button
+              type="button"
+              onClick={() => onInspectFloor(floor.id)}
+              aria-label={`${floor.name} 2D 確認進度 ${doneCount}/3`}
+              title={
+                isCompleted
+                  ? '已完成 2D 圖 3 項確認（點擊檢視 2D 圖）'
+                  : '尚未完成（需於 2D 圖內勾選歸戶／分類／計算 3 項後自動亮起，點擊前往 2D 圖）'
+              }
+              className={`shrink-0 h-6 px-2 rounded-full border text-[10.5px] font-mono font-extrabold inline-flex items-center gap-1 transition cursor-pointer ${
+                isCompleted
+                  ? 'bg-emerald-500/25 border-emerald-400/70 text-emerald-200 shadow-sm shadow-emerald-500/25'
+                  : 'bg-slate-800/90 border-slate-700 text-slate-400 hover:border-sky-500/50 hover:text-sky-200'
+              }`}
+            >
+              {isCompleted && <Check className="w-3 h-3 shrink-0" />}
+              <span>{doneCount}/3</span>
+            </button>
+          </div>
 
           <div className="flex flex-col items-center gap-0.5">
             <span className="text-[9px] font-bold text-sky-300/80 leading-none">
@@ -407,7 +424,7 @@ const SortableFloorCard: React.FC<SortableFloorCardProps> = (props) => {
       className={`group rounded-xl border p-3 select-none transition-colors ${
         isDragging
           ? 'opacity-25 scale-[0.98] border-dashed border-cyan-500/60 bg-slate-900/30'
-          : floor.is_completed
+          : getFloorChecklistProgress(floor).isCompleted
             ? 'bg-slate-900 border-emerald-500/50 shadow-sm shadow-emerald-950/20'
             : floor.enabled
               ? 'bg-slate-900 border-sky-500/40 shadow-sm shadow-sky-950/20'
@@ -462,7 +479,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
   );
 
   const activeCount = floors.filter((f) => f.enabled).length;
-  const completedCount = floors.filter((f) => Boolean(f.is_completed)).length;
+  const completedCount = floors.filter((f) => getFloorChecklistProgress(f).isCompleted).length;
   const totalLayers = floors.reduce((sum, f) => sum + (f.enabled ? f.multiplier : 0), 0);
 
   const handleDragStart = (event: DragStartEvent) => {
@@ -499,7 +516,7 @@ export const FloorsTab: React.FC<FloorsTabProps> = ({
             非標準層管理
           </h2>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            電腦可直接拖曳卡片、手機長按卡片約 0.3 秒浮起後可自由拖曳排序；綠鈕標記已完成、藍鈕控制併入總表（樓層歸屬請至「1. 設定樓層」切換）
+            電腦可直接拖曳卡片、手機長按卡片約 0.3 秒浮起後可自由拖曳排序；「完成」由 2D 圖內 3 項確認全勾後自動亮起、藍鈕控制併入總表（樓層歸屬請至「1. 設定樓層」切換）
           </p>
         </div>
         <div className="flex items-center gap-1.5 flex-wrap">

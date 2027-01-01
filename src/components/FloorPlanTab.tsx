@@ -6634,13 +6634,22 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                         aria-checked={checked}
                         aria-label={`切換 ${it.label} 是否完成`}
                         onClick={() =>
-                          commitFloorChange((prev) => ({
-                            ...prev,
-                            checklist_progress: {
+                          commitFloorChange((prev) => {
+                            const nextCp = {
                               ...(prev.checklist_progress || {}),
                               [it.key]: !checked,
-                            },
-                          }))
+                            };
+                            const allThreeDone = Boolean(
+                              nextCp.unit_assigned &&
+                                nextCp.category_checked &&
+                                nextCp.calc_checked
+                            );
+                            return {
+                              ...prev,
+                              checklist_progress: nextCp,
+                              is_completed: allThreeDone,
+                            };
+                          })
                         }
                         className={`shrink-0 w-10 h-6 rounded-full p-0.5 transition flex items-center cursor-pointer ${
                           checked
@@ -6653,13 +6662,22 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          commitFloorChange((prev) => ({
-                            ...prev,
-                            checklist_progress: {
+                          commitFloorChange((prev) => {
+                            const nextCp = {
                               ...(prev.checklist_progress || {}),
                               [it.key]: !checked,
-                            },
-                          }))
+                            };
+                            const allThreeDone = Boolean(
+                              nextCp.unit_assigned &&
+                                nextCp.category_checked &&
+                                nextCp.calc_checked
+                            );
+                            return {
+                              ...prev,
+                              checklist_progress: nextCp,
+                              is_completed: allThreeDone,
+                            };
+                          })
                         }
                         className={`text-xs font-extrabold transition cursor-pointer whitespace-nowrap ${
                           checked ? 'text-emerald-300' : 'text-slate-200 hover:text-white'
