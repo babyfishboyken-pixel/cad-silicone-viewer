@@ -155,14 +155,20 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
     [billingItems]
   );
 
-  // Valid Step 6 billing items that equipment can merge into (CAD items first, then standalone items)
+  // Valid Step 6 billing items that equipment can merge into:
+  // Strictly prefer items from the active builder quote template (never other Step 5 equipment blocks)
   const targetBillingCandidates = useMemo(() => {
-    const enabled = billingItems.filter(
-      (b) => b.enabled && (b.kind.startsWith('cad_') || b.equipment_mode !== 'merge')
+    const enabled = billingItems.filter((b) => b.enabled);
+    const quoteTemplateItems = enabled.filter(
+      (b) => Boolean(b.quote_template_item_id) || b.id.startsWith('bill_qt_')
     );
+    const pool =
+      quoteTemplateItems.length > 0
+        ? quoteTemplateItems
+        : enabled.filter((b) => b.kind.startsWith('cad_'));
     return [
-      ...enabled.filter((b) => b.kind.startsWith('cad_')),
-      ...enabled.filter((b) => !b.kind.startsWith('cad_')),
+      ...pool.filter((b) => b.kind.startsWith('cad_')),
+      ...pool.filter((b) => !b.kind.startsWith('cad_')),
     ];
   }, [billingItems]);
 

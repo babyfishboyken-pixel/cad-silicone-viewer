@@ -53,16 +53,23 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
     return map;
   }, [billingItems]);
 
-  // Offer enabled CAD billing items first, then any other enabled billing item not yet attached
+  // Strictly prefer items from the active builder quote template (never unrelated Step 5 equipment blocks)
   const availableToAdd = useMemo(() => {
     const attachedIds = new Set(allocations.map((a) => a.quoteItemId));
     const attachedNames = new Set(allocations.map((a) => a.quoteItemName.trim()));
     const enabled = billingItems.filter(
       (b) => b.enabled && !attachedIds.has(b.id) && !attachedNames.has(b.name.trim())
     );
+    const quoteTemplateItems = enabled.filter(
+      (b) => Boolean(b.quote_template_item_id) || b.id.startsWith('bill_qt_')
+    );
+    const pool =
+      quoteTemplateItems.length > 0
+        ? quoteTemplateItems
+        : enabled.filter((b) => b.kind.startsWith('cad_'));
     return [
-      ...enabled.filter((b) => b.kind.startsWith('cad_')),
-      ...enabled.filter((b) => !b.kind.startsWith('cad_')),
+      ...pool.filter((b) => b.kind.startsWith('cad_')),
+      ...pool.filter((b) => !b.kind.startsWith('cad_')),
     ];
   }, [billingItems, allocations]);
 
