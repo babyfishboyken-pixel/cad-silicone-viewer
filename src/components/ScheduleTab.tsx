@@ -8,6 +8,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Circle,
   Eye,
   EyeOff,
   Filter,
@@ -112,12 +113,21 @@ interface ScheduleTabProps {
     targets: Array<{ code: string; groupId?: string }>,
     action:
       | { kind: 'append_allocs' | 'replace_allocs'; allocations: QuoteAllocation[] }
+      | { kind: 'remove_allocs'; quoteItemIds: string[] }
+      | {
+          kind: 'swap_allocs';
+          fromQuoteItemId: string;
+          toQuoteItemId: string;
+          toQuoteItemName: string;
+          overrideMultiplier?: number | null;
+        }
       | { kind: 'set_category'; category: DoorCategory }
+      | { kind: 'set_reviewed'; reviewed: boolean }
   ) => void;
   onUpdateFloorGroup?: (
     code: string,
     groupId: string,
-    patch: Partial<Pick<ScheduleFloorGroup, 'label' | 'category' | 'quoteAllocations'>>
+    patch: Partial<Pick<ScheduleFloorGroup, 'label' | 'category' | 'quoteAllocations' | 'reviewed'>>
   ) => void;
   onSetFloorGroups?: (
     codes: string[],
@@ -128,6 +138,7 @@ interface ScheduleTabProps {
   onCleanupSuffixedCodes?: (
     plan: Array<{ fromCode: string; toCode: string; action: 'merge' | 'rename' }>
   ) => void;
+  lastEditedRowId?: string;
   engineBaseUrl?: string;
 }
 
@@ -226,6 +237,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onBatchHideCodes,
   onBatchDeleteEntries,
   onCleanupSuffixedCodes,
+  lastEditedRowId,
   engineBaseUrl = '',
 }) => {
   const [search, setSearch] = useState('');
@@ -255,12 +267,38 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   });
   const [zeroSectionOpen, setZeroSectionOpen] = useState(false);
   const [hiddenManagerOpen, setHiddenManagerOpen] = useState(false);
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'pending' | 'edited' | 'reviewed'>('all');
+  const [jumpHighlightRowId, setJumpHighlightRowId] = useState<string | null>(null);
+  const [pendingScrollRowId, setPendingScrollRowId] = useState<string | null>(null);
   const [batchMode, setBatchMode] = useState(false);
   const [batchSelectedRowIds, setBatchSelectedRowIds] = useState<Set<string>>(() => new Set());
   const [batchAllocModal, setBatchAllocModal] = useState<{
-    mode: 'append_allocs' | 'replace_allocs';
+    mode: 'swap_allocs' | 'remove_allocs' | 'replace_allocs' | 'append_allocs';
     draft: QuoteAllocation[];
+    fromQuoteItemId: string;
+    toQuoteItemId: string;
+    swapMultiplierMode: 'keep' | 'x1' | 'x2';
+    removeIds: string[];
   } | null>(null);
+
+  useEffect(() => {
+    if (!pendingScrollRowId) return;
+    let clearTimer: ReturnType<typeof setTimeout> | undefined;
+    const rafId = requestAnimationFrame(() => {
+      const escaped = pendingScrollRowId.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const el = document.querySelector(`tr[data-row-id="${escaped}"]`);
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setJumpHighlightRowId(pendingScrollRowId);
+        clearTimer = setTimeout(() => setJumpHighlightRowId(null), 2000);
+      }
+      setPendingScrollRowId(null);
+    });
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (clearTimer) clearTimeout(clearTimer);
+    };
+  }, [pendingScrollRowId, reviewFilter, zeroSectionOpen, selectedCodes, selectedCategories, selectedAllocItems, search]);
   const [batchCatModalOpen, setBatchCatModalOpen] = useState(false);
   const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
   const [splitModal, setSplitModal] = useState<{
@@ -1168,6 +1206,140 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           })}
         </div>
 
+        {/* Inline Review Progress Bar + Quick Status Filter */}
+        {(() => {
+          let totalActiveCount = 0;
+          let reviewedCount = 0;
+          let editedOnlyCount = 0;
+          let pendingCount = 0;
+          let lastRowInfo: { rowId: string; label: string; isZero: boolean } | null = null;
+
+          for (const entry of Object.values(scheduleDict)) {
+            const norm = normalizeCode(entry.code) || entry.code;
+            if (hiddenCodeSet.has(norm)) continue;
+            const occs = occurrencesByCode[norm] || [];
+            if (Array.isArray(entry.floorGroups) && entry.floorGroups.length >= 2) {
+              for (const fg of entry.floorGroups) {
+                const rid = `${entry.code}::${fg.id}`;
+                const aQty = occs
+                  .filter((o) => !o.ignored && fg.floorIds.includes(o.floorId))
+                  .reduce((s, o) => s + o.multiplier, 0);
+                if (rid === lastEditedRowId) {
+                  lastRowInfo = {
+                    rowId: rid,
+                    label: `${entry.code}（${fg.label}）`,
+                    isZero: aQty === 0,
+                  };
+                }
+                if (aQty <= 0) continue;
+                totalActiveCount += 1;
+                if (fg.reviewed) reviewedCount += 1;
+                else {
+                  pendingCount += 1;
+                  if (fg.edited_at) editedOnlyCount += 1;
+                }
+              }
+            } else {
+              const aQty = usageByCode[norm]?.activeQty ?? 0;
+              if (entry.code === lastEditedRowId) {
+                lastRowInfo = {
+                  rowId: entry.code,
+                  label: entry.code,
+                  isZero: aQty === 0,
+                };
+              }
+              if (aQty <= 0) continue;
+              totalActiveCount += 1;
+              if (entry.reviewed) reviewedCount += 1;
+              else {
+                pendingCount += 1;
+                if (entry.edited_at) editedOnlyCount += 1;
+              }
+            }
+          }
+
+          if (totalActiveCount === 0 && !lastRowInfo) return null;
+          const pct =
+            totalActiveCount > 0 ? Math.round((reviewedCount / totalActiveCount) * 100) : 0;
+
+          return (
+            <div className="rounded-xl bg-slate-950/75 border border-slate-800/90 px-3 py-2 flex flex-col sm:flex-row sm:items-center gap-2">
+              <div className="flex-1 min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
+                  <span className="font-bold text-slate-200 inline-flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    核對進度：已確認{' '}
+                    <strong className="font-mono text-emerald-300">{reviewedCount}</strong> /{' '}
+                    <span className="font-mono text-slate-300">{totalActiveCount}</span> 列
+                    <span className="font-mono text-slate-500">({pct}%)</span>
+                  </span>
+                  {editedOnlyCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[10px] font-bold text-sky-300">
+                      已修改待確認 {editedOnlyCount} 列
+                    </span>
+                  )}
+                  {lastRowInfo && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReviewFilter('all');
+                        clearAllFilters();
+                        setSearch('');
+                        if (lastRowInfo!.isZero) setZeroSectionOpen(true);
+                        setPendingScrollRowId(lastRowInfo!.rowId);
+                      }}
+                      className="px-2 py-0.5 rounded-full bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-[10px] font-bold text-cyan-200 inline-flex items-center gap-1 cursor-pointer transition"
+                      title="清除篩選並捲動至上次最後編輯的項目"
+                    >
+                      <MapPin className="w-3 h-3" />
+                      定位上次編輯：{lastRowInfo.label}
+                    </button>
+                  )}
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-sky-500 to-emerald-400 transition-all duration-300"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1 shrink-0">
+                {(
+                  [
+                    ['all', `全部 ${totalActiveCount}`],
+                    ['pending', `待核對 ${pendingCount}`],
+                    ['edited', `已修改 ${editedOnlyCount}`],
+                    ['reviewed', `已確認 ${reviewedCount}`],
+                  ] as const
+                ).map(([key, label]) => {
+                  const active = reviewFilter === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setReviewFilter(key)}
+                      className={`px-2 py-1 rounded-lg text-[10.5px] font-bold border transition cursor-pointer ${
+                        active
+                          ? key === 'reviewed'
+                            ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                            : key === 'edited'
+                              ? 'bg-sky-500/25 border-sky-400/60 text-sky-200'
+                              : key === 'pending'
+                                ? 'bg-amber-500/25 border-amber-400/60 text-amber-200'
+                                : 'bg-slate-200 border-slate-100 text-slate-950'
+                          : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
+
         {/* Inline Custom Category Manager Panel */}
         {showCatManager && (
           <div className="rounded-xl bg-slate-950 border border-orange-500/40 p-3.5 space-y-3">
@@ -1379,6 +1551,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           isFallbackUnassigned?: boolean;
           category: DoorCategory;
           allocs: QuoteAllocation[];
+          reviewed: boolean;
+          editedAt?: string;
+          isLastEdited: boolean;
           usage: {
             totalQty: number;
             ignoredQty: number;
@@ -1413,6 +1588,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               entry,
               category: entry.category,
               allocs: entry.quoteAllocations ?? [],
+              reviewed: Boolean(entry.reviewed),
+              editedAt: entry.edited_at,
+              isLastEdited: entry.code === lastEditedRowId,
               usage: baseUsage,
             });
             continue;
@@ -1441,13 +1619,17 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   aQty,
               0
             );
+            const rid = `${entry.code}::${fg.id}`;
             displayRows.push({
-              rowId: `${entry.code}::${fg.id}`,
+              rowId: rid,
               entry,
               group: fg,
               groupFloorIds: fg.floorIds,
               category: fg.category,
               allocs: gAllocs,
+              reviewed: Boolean(fg.reviewed),
+              editedAt: fg.edited_at,
+              isLastEdited: rid === lastEditedRowId,
               usage: {
                 totalQty: tQty,
                 ignoredQty: iQty,
@@ -1480,13 +1662,17 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   aQty,
               0
             );
+            const rid = `${entry.code}::__unassigned__`;
             displayRows.push({
-              rowId: `${entry.code}::__unassigned__`,
+              rowId: rid,
               entry,
               groupFloorIds: Array.from(uFloorIds),
               isFallbackUnassigned: true,
               category: entry.category,
               allocs: uAllocs,
+              reviewed: Boolean(entry.reviewed),
+              editedAt: entry.edited_at,
+              isLastEdited: rid === lastEditedRowId,
               usage: {
                 totalQty: tQty,
                 ignoredQty: iQty,
@@ -1498,9 +1684,17 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           }
         }
 
-        const activeRows = displayRows.filter((r) => r.usage.activeQty > 0);
-        const zeroRows = displayRows.filter((r) => r.usage.activeQty === 0);
-        const selectableRows = zeroSectionOpen ? displayRows : activeRows;
+        const matchesReviewFilter = (r: DisplayRow): boolean => {
+          if (reviewFilter === 'pending') return !r.reviewed;
+          if (reviewFilter === 'edited') return !r.reviewed && Boolean(r.editedAt);
+          if (reviewFilter === 'reviewed') return r.reviewed;
+          return true;
+        };
+
+        const filteredDisplayRows = displayRows.filter(matchesReviewFilter);
+        const activeRows = filteredDisplayRows.filter((r) => r.usage.activeQty > 0);
+        const zeroRows = filteredDisplayRows.filter((r) => r.usage.activeQty === 0);
+        const selectableRows = zeroSectionOpen ? filteredDisplayRows : activeRows;
         const allSelectableChecked =
           selectableRows.length > 0 &&
           selectableRows.every((r) => batchSelectedRowIds.has(r.rowId));
@@ -1660,7 +1854,14 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           const { entry, group, groupFloorIds, isFallbackUnassigned, category, allocs, usage } = row;
           const normEntryCode = normalizeCode(entry.code);
           const isHot = editingDim?.code === entry.code;
+          const isJumpHighlight = jumpHighlightRowId === row.rowId;
           const isBatchChecked = batchSelectedRowIds.has(row.rowId);
+          const stickyBg =
+            isJumpHighlight || isHot || isBatchChecked
+              ? 'bg-cyan-950'
+              : row.reviewed
+                ? 'bg-emerald-950/40'
+                : 'bg-slate-950';
           const showCai =
             category === '落地窗、房間窗' ||
             category === '工作陽台二次窗' ||
@@ -1672,20 +1873,23 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           return (
             <tr
               key={row.rowId}
+              data-row-id={row.rowId}
               className={`transition-colors ${
-                isHot
-                  ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-400/50'
-                  : isBatchChecked
-                    ? 'bg-cyan-500/10'
-                    : 'hover:bg-slate-900/70'
+                isJumpHighlight
+                  ? 'bg-cyan-500/20 ring-2 ring-inset ring-cyan-400'
+                  : isHot
+                    ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-400/50'
+                    : isBatchChecked
+                      ? 'bg-cyan-500/10'
+                      : row.reviewed
+                        ? 'bg-emerald-950/20 hover:bg-emerald-950/30'
+                        : 'hover:bg-slate-900/70'
               } ${isZeroRow ? 'opacity-85' : ''}`}
             >
               {batchMode && (
                 <td
                   style={{ left: 0, width: 36, minWidth: 36 }}
-                  className={`sticky z-10 px-1.5 py-1.5 text-center align-top border-r border-slate-800/70 ${
-                    isHot || isBatchChecked ? 'bg-cyan-950' : 'bg-slate-950'
-                  }`}
+                  className={`sticky z-10 px-1.5 py-1.5 text-center align-top border-r border-slate-800/70 ${stickyBg}`}
                 >
                   <div className="h-6 flex items-center justify-center">
                     <input
@@ -1699,7 +1903,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                 </td>
               )}
 
-              {/* 1. 編號 (dynamic sticky freeze + floor-group badge + 0.45s long-press menu) */}
+              {/* 1. 編號 (dynamic sticky freeze + review toggle + floor-group badge + 0.45s long-press menu) */}
               {visibleCols.code && (
                 <td
                   {...bindCodeLongPress(entry.code, entry)}
@@ -1708,11 +1912,9 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     left: frozenLeftMap.code,
                   }}
                   className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top select-none cursor-pointer ${
-                    pressingCodeKey === entry.code
-                      ? 'bg-amber-500/25'
-                      : isHot || isBatchChecked
-                        ? 'bg-cyan-950'
-                        : 'bg-slate-950'
+                    pressingCodeKey === entry.code ? 'bg-amber-500/25' : stickyBg
+                  } ${
+                    row.reviewed ? 'border-l-2 border-l-emerald-400/80' : ''
                   } ${
                     lastFrozenCol === 'code'
                       ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
@@ -1720,45 +1922,92 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   }`}
                   title="長按編號可隱藏或刪除"
                 >
-                  <div className="min-h-6 flex flex-col justify-center max-w-[132px]">
-                    {(() => {
-                      const split = splitSuffixedCode(entry.code);
-                      return (
-                        <>
-                          <div className="flex items-center gap-1">
-                            <span className="font-mono text-xs sm:text-sm font-extrabold text-white leading-tight select-none">
-                              {split.baseCode || entry.code}
-                            </span>
-                            {group && (
+                  <div className="min-h-6 flex items-start gap-1 max-w-[162px]">
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (group && onUpdateFloorGroup) {
+                          onUpdateFloorGroup(entry.code, group.id, { reviewed: !row.reviewed });
+                        } else {
+                          onUpdateEntry(entry.code, { reviewed: !row.reviewed });
+                        }
+                      }}
+                      title={row.reviewed ? '已確認（點擊取消標記）' : '點擊標記此列為已確認'}
+                      aria-label={`${entry.code}${group ? ` (${group.label})` : ''} ${row.reviewed ? '取消已確認' : '標記已確認'}`}
+                      className={`mt-0.5 shrink-0 p-0.5 rounded-full transition cursor-pointer ${
+                        row.reviewed
+                          ? 'text-emerald-400 hover:text-emerald-300'
+                          : 'text-slate-600 hover:text-emerald-400'
+                      }`}
+                    >
+                      {row.reviewed ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <Circle className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <div className="min-w-0 flex flex-col justify-center">
+                      {(() => {
+                        const split = splitSuffixedCode(entry.code);
+                        return (
+                          <>
+                            <div className="flex items-center gap-1 flex-wrap">
                               <span
-                                className="px-1 py-0.2 rounded bg-cyan-500/20 border border-cyan-400/45 text-[9.5px] font-sans font-bold text-cyan-200 leading-tight truncate max-w-[64px]"
-                                title={`樓層分組：${group.label}（${group.floorIds.length} 張樓層圖）`}
+                                className={`font-mono text-xs sm:text-sm font-extrabold leading-tight select-none ${
+                                  row.reviewed ? 'text-emerald-100' : 'text-white'
+                                }`}
                               >
-                                {group.label}
+                                {split.baseCode || entry.code}
+                              </span>
+                              {group && (
+                                <span
+                                  className="px-1 py-0.2 rounded bg-cyan-500/20 border border-cyan-400/45 text-[9.5px] font-sans font-bold text-cyan-200 leading-tight truncate max-w-[64px]"
+                                  title={`樓層分組：${group.label}（${group.floorIds.length} 張樓層圖）`}
+                                >
+                                  {group.label}
+                                </span>
+                              )}
+                              {isFallbackUnassigned && (
+                                <span className="px-1 py-0.2 rounded bg-amber-500/20 border border-amber-400/45 text-[9.5px] font-sans font-bold text-amber-200 leading-tight">
+                                  其他樓層
+                                </span>
+                              )}
+                              {!row.reviewed && row.editedAt && (
+                                <span
+                                  className="px-1 py-0.2 rounded bg-sky-500/20 border border-sky-400/40 text-[9px] font-sans font-bold text-sky-300 leading-tight"
+                                  title="已修改過，點左側圓圈標記為已確認"
+                                >
+                                  已改
+                                </span>
+                              )}
+                              {row.isLastEdited && (
+                                <span
+                                  className="px-1 py-0.2 rounded bg-cyan-500/20 border border-cyan-400/50 text-[9px] font-sans font-bold text-cyan-200 leading-tight"
+                                  title="上次最後編輯的位置"
+                                >
+                                  上次
+                                </span>
+                              )}
+                            </div>
+                            {split.suffix && (
+                              <span
+                                title={entry.code}
+                                className="font-mono text-[9.5px] text-slate-400 leading-tight truncate select-none"
+                              >
+                                -{split.suffix}
                               </span>
                             )}
-                            {isFallbackUnassigned && (
-                              <span className="px-1 py-0.2 rounded bg-amber-500/20 border border-amber-400/45 text-[9.5px] font-sans font-bold text-amber-200 leading-tight">
-                                其他樓層
+                            {group && (
+                              <span className="text-[9px] text-slate-500 font-mono leading-tight">
+                                {group.floorIds.length} 層圖
                               </span>
                             )}
-                          </div>
-                          {split.suffix && (
-                            <span
-                              title={entry.code}
-                              className="font-mono text-[9.5px] text-slate-400 leading-tight truncate select-none"
-                            >
-                              -{split.suffix}
-                            </span>
-                          )}
-                          {group && (
-                            <span className="text-[9px] text-slate-500 font-mono leading-tight">
-                              {group.floorIds.length} 層圖
-                            </span>
-                          )}
-                        </>
-                      );
-                    })()}
+                          </>
+                        );
+                      })()}
+                    </div>
                   </div>
                 </td>
               )}
@@ -1767,9 +2016,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               {visibleCols.category && (
                 <td
                   style={{ left: frozenLeftMap.category }}
-                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${
-                    isHot || isBatchChecked ? 'bg-cyan-950' : 'bg-slate-950'
-                  } ${
+                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${stickyBg} ${
                     lastFrozenCol === 'category'
                       ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
                       : 'border-r border-slate-800/70'
@@ -1805,9 +2052,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               {visibleCols.allocItems && (
                 <td
                   style={{ left: frozenLeftMap.allocItems }}
-                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${
-                    isHot || isBatchChecked ? 'bg-cyan-950' : 'bg-slate-950'
-                  } ${
+                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${stickyBg} ${
                     lastFrozenCol === 'allocItems'
                       ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
                       : 'border-r border-slate-800/70'
@@ -3301,10 +3546,60 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
             .filter((x): x is { code: string; groupId?: string } => Boolean(x));
           const uniqueSelectedCodes = Array.from(new Set(selectedTargets.map((t) => t.code)));
 
+          // Summarize quote items currently attached across the selected rows
+          const attachedSummaryMap = new Map<
+            string,
+            { quoteItemId: string; quoteItemName: string; count: number }
+          >();
+          let firstTargetAllocs: QuoteAllocation[] = [];
+          selectedTargets.forEach((tgt, idx) => {
+            const found = findScheduleEntry(scheduleDict, tgt.code);
+            if (!found) return;
+            const grp =
+              tgt.groupId && Array.isArray(found.entry.floorGroups)
+                ? found.entry.floorGroups.find((g) => g.id === tgt.groupId)
+                : undefined;
+            const allocs = grp ? grp.quoteAllocations || [] : found.entry.quoteAllocations || [];
+            if (idx === 0) firstTargetAllocs = allocs;
+            const seenInRow = new Set<string>();
+            for (const a of allocs) {
+              if (!a.quoteItemId || seenInRow.has(a.quoteItemId)) continue;
+              seenInRow.add(a.quoteItemId);
+              const prev = attachedSummaryMap.get(a.quoteItemId);
+              if (prev) {
+                prev.count += 1;
+              } else {
+                attachedSummaryMap.set(a.quoteItemId, {
+                  quoteItemId: a.quoteItemId,
+                  quoteItemName: a.quoteItemName,
+                  count: 1,
+                });
+              }
+            }
+          });
+          const attachedSummary = Array.from(attachedSummaryMap.values()).sort(
+            (a, b) => b.count - a.count || a.quoteItemName.localeCompare(b.quoteItemName, 'zh-Hant')
+          );
+
+          const openBatchAllocModal = () => {
+            setBatchAllocModal({
+              mode: attachedSummary.length > 0 ? 'swap_allocs' : 'replace_allocs',
+              draft: [],
+              fromQuoteItemId: attachedSummary[0]?.quoteItemId ?? '',
+              toQuoteItemId: '',
+              swapMultiplierMode: 'keep',
+              removeIds: [],
+            });
+          };
+
+          const enabledSwapCandidates = billingItems.filter(
+            (b) => b.enabled && b.id !== batchAllocModal?.fromQuoteItemId
+          );
+
           return (
             <>
               {createPortal(
-                <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(96vw,840px)] rounded-2xl bg-slate-900/95 backdrop-blur border border-cyan-500/50 shadow-2xl shadow-slate-950/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 safe-bottom">
+                <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(96vw,920px)] rounded-2xl bg-slate-900/95 backdrop-blur border border-cyan-500/50 shadow-2xl shadow-slate-950/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 safe-bottom">
                   <div className="flex items-center gap-2">
                     <span className="px-2.5 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-xs font-extrabold text-cyan-200 font-mono">
                       已選 {batchSelectedRowIds.size} 列
@@ -3328,12 +3623,36 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() =>
-                        setBatchAllocModal({ mode: 'append_allocs', draft: [] })
-                      }
+                      onClick={openBatchAllocModal}
                       className="px-3 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
                     >
                       批次請款品項
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onBatchUpdateEntries?.(selectedTargets, {
+                          kind: 'set_reviewed',
+                          reviewed: true,
+                        });
+                        setBatchSelectedRowIds(new Set());
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 text-xs font-bold cursor-pointer"
+                    >
+                      標記已確認
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onBatchUpdateEntries?.(selectedTargets, {
+                          kind: 'set_reviewed',
+                          reviewed: false,
+                        });
+                        setBatchSelectedRowIds(new Set());
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                    >
+                      取消確認
                     </button>
                     {onSetFloorGroups && (
                       <button
@@ -3391,7 +3710,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                 document.body
               )}
 
-              {/* Modal: Batch Quote Allocations Editor */}
+              {/* Modal: Batch Quote Allocations Editor (Swap / Remove / Replace / Append) */}
               {batchAllocModal &&
                 createPortal(
                   <div
@@ -3400,15 +3719,15 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   >
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-sky-500/50 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col safe-bottom"
+                      className="w-full sm:max-w-xl rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-sky-500/50 shadow-2xl p-5 space-y-4 max-h-[88vh] flex flex-col safe-bottom"
                     >
                       <div className="flex items-start justify-between gap-2 shrink-0">
                         <div>
                           <h3 className="text-sm font-extrabold text-white">
-                            批次設定請款品項（已選 {selectedTargets.length} 列）
+                            批次管理請款品項（已選 {selectedTargets.length} 列）
                           </h3>
                           <p className="text-[11px] text-slate-400 mt-0.5">
-                            選擇「追加品項」保留既有品項，或「整批覆蓋」統一改成下方清單。
+                            可直接把「防霉」一鍵替換為「一般」、批次移除特定品項、整批覆蓋或追加品項。
                           </p>
                         </div>
                         <button
@@ -3420,21 +3739,36 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         </button>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-2 shrink-0">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 shrink-0">
                         <button
                           type="button"
                           onClick={() =>
                             setBatchAllocModal((prev) =>
-                              prev ? { ...prev, mode: 'append_allocs' } : null
+                              prev ? { ...prev, mode: 'swap_allocs' } : null
                             )
                           }
-                          className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
-                            batchAllocModal.mode === 'append_allocs'
-                              ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                              : 'bg-slate-950 border-slate-800 text-slate-400'
+                          className={`py-2 px-1.5 rounded-xl border text-[11px] font-extrabold cursor-pointer transition ${
+                            batchAllocModal.mode === 'swap_allocs'
+                              ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
                           }`}
                         >
-                          追加品項（保留原有）
+                          品項替換 (A→B)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchAllocModal((prev) =>
+                              prev ? { ...prev, mode: 'remove_allocs' } : null
+                            )
+                          }
+                          className={`py-2 px-1.5 rounded-xl border text-[11px] font-extrabold cursor-pointer transition ${
+                            batchAllocModal.mode === 'remove_allocs'
+                              ? 'bg-rose-500/20 border-rose-400 text-rose-200'
+                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          批次刪除品項
                         </button>
                         <button
                           type="button"
@@ -3443,71 +3777,318 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                               prev ? { ...prev, mode: 'replace_allocs' } : null
                             )
                           }
-                          className={`py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
+                          className={`py-2 px-1.5 rounded-xl border text-[11px] font-extrabold cursor-pointer transition ${
                             batchAllocModal.mode === 'replace_allocs'
                               ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                              : 'bg-slate-950 border-slate-800 text-slate-400'
+                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
                           }`}
                         >
-                          整批覆蓋（取代原有）
+                          整批覆蓋
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchAllocModal((prev) =>
+                              prev ? { ...prev, mode: 'append_allocs' } : null
+                            )
+                          }
+                          className={`py-2 px-1.5 rounded-xl border text-[11px] font-extrabold cursor-pointer transition ${
+                            batchAllocModal.mode === 'append_allocs'
+                              ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          追加品項
                         </button>
                       </div>
 
-                      {batchAllocModal.draft.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                          <span className="text-[11px] font-bold text-slate-400 mr-1">
-                            快速單／雙面：
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setBatchAllocModal((prev) =>
-                                prev
-                                  ? {
-                                      ...prev,
-                                      draft: prev.draft.map((a) => ({ ...a, multiplier: 1 })),
-                                    }
-                                  : null
-                              )
-                            }
-                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-500/20 border border-slate-700 text-[11px] font-bold text-sky-200 cursor-pointer"
-                          >
-                            全部設為單面 ×1
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setBatchAllocModal((prev) =>
-                                prev
-                                  ? {
-                                      ...prev,
-                                      draft: prev.draft.map((a) => ({ ...a, multiplier: 2 })),
-                                    }
-                                  : null
-                              )
-                            }
-                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-amber-500/20 border border-slate-700 text-[11px] font-bold text-amber-200 cursor-pointer"
-                          >
-                            全部設為雙面 ×2
-                          </button>
+                      {batchAllocModal.mode === 'swap_allocs' && (
+                        <div className="flex-1 overflow-y-auto space-y-3.5 pr-0.5">
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] font-bold text-emerald-300">
+                              1. 選擇原品項（要被換掉的）
+                            </div>
+                            {attachedSummary.length === 0 ? (
+                              <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/60 px-3 py-3 text-[11px] text-slate-500 text-center">
+                                所選列目前都沒有掛載任何請款品項，請改用「整批覆蓋」或「追加品項」。
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap gap-1.5">
+                                {attachedSummary.map((item) => {
+                                  const active = batchAllocModal.fromQuoteItemId === item.quoteItemId;
+                                  return (
+                                    <button
+                                      key={item.quoteItemId}
+                                      type="button"
+                                      onClick={() =>
+                                        setBatchAllocModal((prev) =>
+                                          prev
+                                            ? {
+                                                ...prev,
+                                                fromQuoteItemId: item.quoteItemId,
+                                                toQuoteItemId:
+                                                  prev.toQuoteItemId === item.quoteItemId
+                                                    ? ''
+                                                    : prev.toQuoteItemId,
+                                              }
+                                            : null
+                                        )
+                                      }
+                                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold text-left cursor-pointer transition ${
+                                        active
+                                          ? 'bg-emerald-500/20 border-emerald-400 text-emerald-100'
+                                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600'
+                                      }`}
+                                    >
+                                      <span>{formatBillingDisplayName(item.quoteItemName)}</span>
+                                      <span className="ml-1.5 text-[10px] font-mono text-emerald-300/90">
+                                        ({item.count}列)
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] font-bold text-emerald-300">
+                              2. 改為新品項
+                            </div>
+                            <select
+                              aria-label="選擇替換後的新品項"
+                              value={batchAllocModal.toQuoteItemId}
+                              onChange={(e) =>
+                                setBatchAllocModal((prev) =>
+                                  prev ? { ...prev, toQuoteItemId: e.target.value } : null
+                                )
+                              }
+                              className="w-full h-9 rounded-xl bg-slate-950 border border-slate-700 px-3 text-xs text-white focus:border-emerald-400 focus:outline-none"
+                            >
+                              <option value="">-- 請選擇要替換成的請款品項 --</option>
+                              {enabledSwapCandidates.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {formatBillingDisplayName(b.name)}（${b.unit_price}/{b.unit}）
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] font-bold text-slate-400">
+                              3. 倍率與公式處理
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {(
+                                [
+                                  ['keep', '保留原倍率與公式'],
+                                  ['x1', '統一改為單面 ×1'],
+                                  ['x2', '統一改為雙面 ×2'],
+                                ] as const
+                              ).map(([k, lbl]) => (
+                                <button
+                                  key={k}
+                                  type="button"
+                                  onClick={() =>
+                                    setBatchAllocModal((prev) =>
+                                      prev ? { ...prev, swapMultiplierMode: k } : null
+                                    )
+                                  }
+                                  className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold cursor-pointer transition ${
+                                    batchAllocModal.swapMultiplierMode === k
+                                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                                  }`}
+                                >
+                                  {lbl}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
                         </div>
                       )}
 
-                      <div className="flex-1 overflow-y-auto pr-0.5">
-                        <QuoteAllocationsEditor
-                          allocations={batchAllocModal.draft}
-                          width={1}
-                          height={2}
-                          category={allCategories[0] || '落地窗、房間窗'}
-                          billingItems={billingItems}
-                          mode="full"
-                          onChange={(next) =>
-                            setBatchAllocModal((prev) =>
-                              prev ? { ...prev, draft: next } : null
-                            )
-                          }
-                        />
-                      </div>
+                      {batchAllocModal.mode === 'remove_allocs' && (
+                        <div className="flex-1 overflow-y-auto space-y-2.5 pr-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-rose-300">
+                              勾選要從所選列移除的請款品項
+                            </span>
+                            {attachedSummary.length > 0 && (
+                              <div className="flex items-center gap-2 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setBatchAllocModal((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            removeIds: attachedSummary.map((i) => i.quoteItemId),
+                                          }
+                                        : null
+                                    )
+                                  }
+                                  className="font-bold text-rose-300 hover:text-rose-200 cursor-pointer"
+                                >
+                                  全選（清空全部）
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setBatchAllocModal((prev) =>
+                                      prev ? { ...prev, removeIds: [] } : null
+                                    )
+                                  }
+                                  className="font-bold text-slate-400 hover:text-white cursor-pointer"
+                                >
+                                  取消勾選
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {attachedSummary.length === 0 ? (
+                            <div className="rounded-xl border border-dashed border-slate-800 bg-slate-950/60 px-3 py-4 text-[11px] text-slate-500 text-center">
+                              所選列目前都沒有掛載任何請款品項。
+                            </div>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {attachedSummary.map((item) => {
+                                const checked = batchAllocModal.removeIds.includes(
+                                  item.quoteItemId
+                                );
+                                return (
+                                  <label
+                                    key={item.quoteItemId}
+                                    className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border cursor-pointer transition ${
+                                      checked
+                                        ? 'bg-rose-500/15 border-rose-400/70 text-rose-100'
+                                        : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                                    }`}
+                                  >
+                                    <span className="flex items-center gap-2 min-w-0">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() =>
+                                          setBatchAllocModal((prev) => {
+                                            if (!prev) return null;
+                                            const set = new Set(prev.removeIds);
+                                            if (set.has(item.quoteItemId)) {
+                                              set.delete(item.quoteItemId);
+                                            } else {
+                                              set.add(item.quoteItemId);
+                                            }
+                                            return { ...prev, removeIds: Array.from(set) };
+                                          })
+                                        }
+                                        className="rounded border-slate-600 bg-slate-900 text-rose-400 cursor-pointer shrink-0"
+                                      />
+                                      <span className="text-xs font-bold truncate">
+                                        {formatBillingDisplayName(item.quoteItemName)}
+                                      </span>
+                                    </span>
+                                    <span className="text-[10.5px] font-mono text-rose-300 shrink-0">
+                                      存在於 {item.count} 列
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {(batchAllocModal.mode === 'replace_allocs' ||
+                        batchAllocModal.mode === 'append_allocs') && (
+                        <>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            {batchAllocModal.mode === 'replace_allocs' &&
+                              firstTargetAllocs.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setBatchAllocModal((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            draft: firstTargetAllocs.map((a, idx) => ({
+                                              ...a,
+                                              id: `draft_${Date.now()}_${idx}`,
+                                            })),
+                                          }
+                                        : null
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-emerald-500/20 border border-slate-700 text-[11px] font-bold text-emerald-200 cursor-pointer"
+                                >
+                                  帶入第一列現有品項
+                                </button>
+                              )}
+                            {batchAllocModal.draft.length > 0 && (
+                              <>
+                                <span className="text-[11px] font-bold text-slate-400 ml-1">
+                                  快速單／雙面：
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setBatchAllocModal((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            draft: prev.draft.map((a) => ({
+                                              ...a,
+                                              multiplier: 1,
+                                            })),
+                                          }
+                                        : null
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-sky-500/20 border border-slate-700 text-[11px] font-bold text-sky-200 cursor-pointer"
+                                >
+                                  全部設為單面 ×1
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setBatchAllocModal((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            draft: prev.draft.map((a) => ({
+                                              ...a,
+                                              multiplier: 2,
+                                            })),
+                                          }
+                                        : null
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-amber-500/20 border border-slate-700 text-[11px] font-bold text-amber-200 cursor-pointer"
+                                >
+                                  全部設為雙面 ×2
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="flex-1 overflow-y-auto pr-0.5">
+                            <QuoteAllocationsEditor
+                              allocations={batchAllocModal.draft}
+                              width={1}
+                              height={2}
+                              category={allCategories[0] || '落地窗、房間窗'}
+                              billingItems={billingItems}
+                              mode="full"
+                              onChange={(next) =>
+                                setBatchAllocModal((prev) =>
+                                  prev ? { ...prev, draft: next } : null
+                                )
+                              }
+                            />
+                          </div>
+                        </>
+                      )}
 
                       <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800 shrink-0">
                         <button
@@ -3517,20 +4098,94 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         >
                           取消
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onBatchUpdateEntries?.(selectedTargets, {
-                              kind: batchAllocModal.mode,
-                              allocations: batchAllocModal.draft,
-                            });
-                            setBatchAllocModal(null);
-                            setBatchSelectedRowIds(new Set());
-                          }}
-                          className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold cursor-pointer"
-                        >
-                          套用至這 {selectedTargets.length} 列
-                        </button>
+                        {batchAllocModal.mode === 'swap_allocs' && (
+                          <button
+                            type="button"
+                            disabled={
+                              !batchAllocModal.fromQuoteItemId || !batchAllocModal.toQuoteItemId
+                            }
+                            onClick={() => {
+                              const toItem = billingItems.find(
+                                (b) => b.id === batchAllocModal.toQuoteItemId
+                              );
+                              if (!toItem || !batchAllocModal.fromQuoteItemId) return;
+                              onBatchUpdateEntries?.(selectedTargets, {
+                                kind: 'swap_allocs',
+                                fromQuoteItemId: batchAllocModal.fromQuoteItemId,
+                                toQuoteItemId: toItem.id,
+                                toQuoteItemName: toItem.name,
+                                overrideMultiplier:
+                                  batchAllocModal.swapMultiplierMode === 'x1'
+                                    ? 1
+                                    : batchAllocModal.swapMultiplierMode === 'x2'
+                                      ? 2
+                                      : null,
+                              });
+                              setBatchAllocModal(null);
+                              setBatchSelectedRowIds(new Set());
+                            }}
+                            className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 text-xs font-extrabold cursor-pointer"
+                          >
+                            替換這 {selectedTargets.length} 列
+                          </button>
+                        )}
+                        {batchAllocModal.mode === 'remove_allocs' && (
+                          <button
+                            type="button"
+                            disabled={batchAllocModal.removeIds.length === 0}
+                            onClick={() => {
+                              onBatchUpdateEntries?.(selectedTargets, {
+                                kind: 'remove_allocs',
+                                quoteItemIds: batchAllocModal.removeIds,
+                              });
+                              setBatchAllocModal(null);
+                              setBatchSelectedRowIds(new Set());
+                            }}
+                            className="px-4 py-2 rounded-xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white text-xs font-extrabold cursor-pointer"
+                          >
+                            從這 {selectedTargets.length} 列移除 {batchAllocModal.removeIds.length}{' '}
+                            項品項
+                          </button>
+                        )}
+                        {batchAllocModal.mode === 'replace_allocs' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onBatchUpdateEntries?.(selectedTargets, {
+                                kind: 'replace_allocs',
+                                allocations: batchAllocModal.draft,
+                              });
+                              setBatchAllocModal(null);
+                              setBatchSelectedRowIds(new Set());
+                            }}
+                            className={`px-4 py-2 rounded-xl text-xs font-extrabold cursor-pointer ${
+                              batchAllocModal.draft.length === 0
+                                ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                                : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                            }`}
+                          >
+                            {batchAllocModal.draft.length === 0
+                              ? `確認清空這 ${selectedTargets.length} 列請款品項`
+                              : `覆蓋至這 ${selectedTargets.length} 列`}
+                          </button>
+                        )}
+                        {batchAllocModal.mode === 'append_allocs' && (
+                          <button
+                            type="button"
+                            disabled={batchAllocModal.draft.length === 0}
+                            onClick={() => {
+                              onBatchUpdateEntries?.(selectedTargets, {
+                                kind: 'append_allocs',
+                                allocations: batchAllocModal.draft,
+                              });
+                              setBatchAllocModal(null);
+                              setBatchSelectedRowIds(new Set());
+                            }}
+                            className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 text-xs font-extrabold cursor-pointer"
+                          >
+                            追加至這 {selectedTargets.length} 列
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>,

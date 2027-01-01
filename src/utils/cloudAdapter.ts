@@ -374,7 +374,17 @@ function parseScheduleFloorGroups(
     const id = String(o.id ?? `grp_${i + 1}`).trim() || `grp_${i + 1}`;
     const category = mapDesktopCategory(o.category, o.category_label, customCategories);
     const quoteAllocations = parseQuoteAllocations(o.quoteAllocations) ?? [];
-    out.push({ id, label, floorIds, category, quoteAllocations });
+    const reviewed = o.reviewed === true;
+    const editedAt = typeof o.edited_at === 'string' && o.edited_at.trim() ? o.edited_at.trim() : undefined;
+    out.push({
+      id,
+      label,
+      floorIds,
+      category,
+      quoteAllocations,
+      ...(reviewed ? { reviewed: true } : {}),
+      ...(editedAt ? { edited_at: editedAt } : {}),
+    });
   }
   return out.length > 0 ? out : undefined;
 }
@@ -766,6 +776,10 @@ function parseScheduleDict(
         ...(parseScheduleFloorGroups(o.floorGroups, customCategories)
           ? { floorGroups: parseScheduleFloorGroups(o.floorGroups, customCategories) }
           : {}),
+        ...(o.reviewed === true ? { reviewed: true } : {}),
+        ...(typeof o.edited_at === 'string' && o.edited_at.trim()
+          ? { edited_at: o.edited_at.trim() }
+          : {}),
         note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
         needs_review: Boolean(o.needs_review),
         review_reasons: Array.isArray(o.review_reasons) ? o.review_reasons.map(String) : undefined,
@@ -798,6 +812,10 @@ function parseScheduleDict(
           quoteAllocations: parseQuoteAllocations(o.quoteAllocations),
           ...(parseScheduleFloorGroups(o.floorGroups, customCategories)
             ? { floorGroups: parseScheduleFloorGroups(o.floorGroups, customCategories) }
+            : {}),
+          ...(o.reviewed === true ? { reviewed: true } : {}),
+          ...(typeof o.edited_at === 'string' && o.edited_at.trim()
+            ? { edited_at: o.edited_at.trim() }
             : {}),
           note: typeof o.note === 'string' ? o.note : typeof o.source_note === 'string' ? o.source_note : undefined,
           needs_review: Boolean(o.needs_review),
@@ -1603,6 +1621,9 @@ export function adaptCloudPayloadToWorkspace(
     ...(rawHiddenCodes && rawHiddenCodes.length > 0
       ? { hidden_schedule_codes: rawHiddenCodes }
       : {}),
+    ...(typeof ws.last_edited_schedule_row === 'string' && ws.last_edited_schedule_row.trim()
+      ? { last_edited_schedule_row: ws.last_edited_schedule_row.trim() }
+      : {}),
     units_list,
     schedule_dict,
     standard_floor: standardFloor,
@@ -1738,6 +1759,8 @@ export function buildGasSavePayload(
       ...(Array.isArray(d.floorGroups) && d.floorGroups.length > 0
         ? { floorGroups: d.floorGroups }
         : {}),
+      ...(d.reviewed === true ? { reviewed: true } : {}),
+      ...(d.edited_at ? { edited_at: d.edited_at } : {}),
       source_note: d.note || '',
     };
   });
@@ -2012,6 +2035,9 @@ export function buildGasSavePayload(
     ...(state.ai_pre_review_report ? { ai_pre_review_report: state.ai_pre_review_report } : {}),
     ...(state.hidden_schedule_codes && state.hidden_schedule_codes.length > 0
       ? { hidden_schedule_codes: state.hidden_schedule_codes }
+      : {}),
+    ...(state.last_edited_schedule_row
+      ? { last_edited_schedule_row: state.last_edited_schedule_row }
       : {}),
     ...(state.floor_order && state.floor_order.length > 0
       ? { floor_order: state.floor_order }

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { NumericInput } from './NumericInput';
 import {
   AlertTriangle,
   ArrowRight,
@@ -1162,14 +1163,13 @@ export const AiPreReviewPage: React.FC<AiPreReviewPageProps> = ({
                                     {draft.link_mode === 'manual' ? (
                                       <label className="inline-flex items-center gap-1 text-slate-300">
                                         <span>數量</span>
-                                        <input
-                                          type="number"
+                                        <NumericInput
                                           min={0}
-                                          step={1}
+                                          integer
                                           value={draft.manual_qty}
-                                          onChange={(e) =>
+                                          onValueChange={(v) =>
                                             updateEquipDraft(item.id, bi, {
-                                              manual_qty: Math.max(0, Number(e.target.value) || 0),
+                                              manual_qty: v,
                                             })
                                           }
                                           className="w-20 rounded-lg bg-slate-950 border border-slate-700 px-2 py-1 text-[11px] font-mono text-white focus:border-cyan-400 focus:outline-none"
@@ -1195,18 +1195,13 @@ export const AiPreReviewPage: React.FC<AiPreReviewPageProps> = ({
                                             ×{mult}
                                           </button>
                                         ))}
-                                        <input
-                                          type="number"
+                                        <NumericInput
                                           min={0}
-                                          step={0.5}
                                           value={draft.base_multiplier}
                                           aria-label={`${bi.name} 自訂倍數`}
-                                          onChange={(e) =>
+                                          onValueChange={(v) =>
                                             updateEquipDraft(item.id, bi, {
-                                              base_multiplier: Math.max(
-                                                0,
-                                                Number(e.target.value) || 0
-                                              ),
+                                              base_multiplier: v,
                                             })
                                           }
                                           className="w-16 rounded-lg bg-slate-950 border border-slate-700 px-2 py-1 text-[11px] font-mono text-white focus:border-cyan-400 focus:outline-none"

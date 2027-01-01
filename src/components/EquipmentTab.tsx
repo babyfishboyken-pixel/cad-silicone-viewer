@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { NumericInput } from './NumericInput';
 import {
   Blocks,
   ChevronDown,
@@ -259,18 +260,24 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                       <span>{field.label}</span>
                       <span className="text-[10px] text-slate-500">自動:{field.auto}</span>
                     </div>
-                    <input
-                      type="number"
-                      min="0"
-                      value={overridden ? String(spaceBaseOverrides[field.key]) : ''}
+                    <NumericInput
+                      allowEmpty
+                      integer
+                      min={0}
+                      value={overridden ? (spaceBaseOverrides[field.key] ?? null) : null}
                       placeholder={String(field.cur)}
-                      onChange={(e) => {
-                        const raw = e.target.value;
+                      onClear={() =>
                         onUpdateSpaceBaseOverrides({
                           ...spaceBaseOverrides,
-                          [field.key]: raw === '' ? null : Math.max(0, parseInt(raw, 10) || 0),
-                        });
-                      }}
+                          [field.key]: null,
+                        })
+                      }
+                      onValueChange={(v) =>
+                        onUpdateSpaceBaseOverrides({
+                          ...spaceBaseOverrides,
+                          [field.key]: v,
+                        })
+                      }
                       className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm font-mono font-bold text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
                     />
                   </div>
@@ -407,23 +414,20 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                             >
                               <Minus className="w-3 h-3" />
                             </button>
-                            <input
-                              type="number"
-                              min="0"
-                              step="1"
+                            <NumericInput
+                              allowEmpty
+                              min={0}
                               aria-label={`${item.name} 數量輸入`}
-                              value={isManualOverride ? item.manual_qty_override ?? 0 : preview.raw_qty}
-                              onChange={(e) => {
-                                const raw = e.target.value;
-                                if (raw === '') {
-                                  onUpdateBillingItem({ ...item, manual_qty_override: null });
-                                } else {
-                                  onUpdateBillingItem({
-                                    ...item,
-                                    manual_qty_override: Math.max(0, Number(raw) || 0),
-                                  });
-                                }
-                              }}
+                              value={isManualOverride ? (item.manual_qty_override ?? 0) : preview.raw_qty}
+                              onClear={() =>
+                                onUpdateBillingItem({ ...item, manual_qty_override: null })
+                              }
+                              onValueChange={(v) =>
+                                onUpdateBillingItem({
+                                  ...item,
+                                  manual_qty_override: v,
+                                })
+                              }
                               className="w-14 h-7 text-center bg-transparent text-xs font-mono font-bold text-white focus:outline-none"
                             />
                             <button
@@ -506,14 +510,13 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                   <div className="grid grid-cols-3 gap-2">
                     <div className="space-y-1">
                       <label className="text-[11px] text-slate-400">單價 ($)</label>
-                      <input
-                        type="number"
-                        min="0"
+                      <NumericInput
+                        min={0}
                         value={item.unit_price}
-                        onChange={(e) =>
+                        onValueChange={(v) =>
                           onUpdateBillingItem({
                             ...item,
-                            unit_price: Math.max(0, Number(e.target.value) || 0),
+                            unit_price: v,
                           })
                         }
                         className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-mono font-bold text-white"
@@ -521,15 +524,13 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                     </div>
                     <div className="space-y-1">
                       <label className="text-[11px] text-slate-400">損耗係數</label>
-                      <input
-                        type="number"
-                        min="0.1"
-                        step="0.01"
+                      <NumericInput
+                        min={0.1}
                         value={item.loss_factor}
-                        onChange={(e) =>
+                        onValueChange={(v) =>
                           onUpdateBillingItem({
                             ...item,
-                            loss_factor: Math.max(0.1, Number(e.target.value) || 1),
+                            loss_factor: v,
                           })
                         }
                         className="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs font-mono font-bold text-white"
@@ -589,16 +590,18 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                       </div>
                       <div className="flex items-center justify-between text-xs">
                         <span className="text-slate-400">1F 公設／店面補數</span>
-                        <input
-                          type="number"
+                        <NumericInput
+                          integer
+                          allowNegative
+                          emptyFallback={0}
                           value={item.exhaust_config.floor1_extra}
-                          onChange={(e) =>
+                          onValueChange={(v) =>
                             onUpdateBillingItem({
                               ...item,
                               manual_qty_override: null,
                               exhaust_config: {
                                 ...item.exhaust_config!,
-                                floor1_extra: parseInt(e.target.value, 10) || 0,
+                                floor1_extra: v,
                               },
                             })
                           }
@@ -708,17 +711,16 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                         {item.sanitary_config.mode === 'manual' && (
                           <div className="flex items-center justify-between text-xs">
                             <span className="text-slate-400">手動總數量</span>
-                            <input
-                              type="number"
-                              min="0"
+                            <NumericInput
+                              min={0}
                               value={item.sanitary_config.manual_qty}
-                              onChange={(e) =>
+                              onValueChange={(v) =>
                                 onUpdateBillingItem({
                                   ...item,
                                   manual_qty_override: null,
                                   sanitary_config: {
                                     ...item.sanitary_config!,
-                                    manual_qty: Math.max(0, Number(e.target.value) || 0),
+                                    manual_qty: v,
                                   },
                                 })
                               }
@@ -729,16 +731,18 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
 
                         <div className="flex items-center justify-between text-xs">
                           <span className="text-slate-400">1F 公廁增減數</span>
-                          <input
-                            type="number"
+                          <NumericInput
+                            integer
+                            allowNegative
+                            emptyFallback={0}
                             value={item.sanitary_config.floor1_delta}
-                            onChange={(e) =>
+                            onValueChange={(v) =>
                               onUpdateBillingItem({
                                 ...item,
                                 manual_qty_override: null,
                                 sanitary_config: {
                                   ...item.sanitary_config!,
-                                  floor1_delta: parseInt(e.target.value, 10) || 0,
+                                  floor1_delta: v,
                                 },
                               })
                             }
@@ -772,32 +776,28 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                       </select>
 
                       {item.link_mode === 'manual' ? (
-                        <input
-                          type="number"
-                          min="0"
-                          step="1"
+                        <NumericInput
+                          min={0}
                           value={item.manual_qty ?? 0}
-                          onChange={(e) =>
+                          onValueChange={(v) =>
                             onUpdateBillingItem({
                               ...item,
                               manual_qty_override: null,
-                              manual_qty: Math.max(0, Number(e.target.value) || 0),
+                              manual_qty: v,
                             })
                           }
                           placeholder="固定數量"
                           className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs font-mono font-bold text-white"
                         />
                       ) : (
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.1"
+                        <NumericInput
+                          min={0}
                           value={item.base_multiplier ?? 1}
-                          onChange={(e) =>
+                          onValueChange={(v) =>
                             onUpdateBillingItem({
                               ...item,
                               manual_qty_override: null,
-                              base_multiplier: Math.max(0, Number(e.target.value) || 0),
+                              base_multiplier: v,
                             })
                           }
                           placeholder="倍率"

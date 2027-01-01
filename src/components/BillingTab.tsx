@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { NumericInput } from './NumericInput';
 import {
   ArrowLeft,
   Calculator,
@@ -1195,15 +1196,13 @@ export const BillingTab: React.FC<BillingTabProps> = ({
               <div className="grid grid-cols-3 gap-2.5">
                 <div className="space-y-1">
                   <label className="text-[11px] font-semibold text-slate-400">單價 ($)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.1"
+                  <NumericInput
+                    min={0}
                     value={editingItem.unit_price}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       setEditingItem({
                         ...editingItem,
-                        unit_price: Math.max(0, Number(e.target.value) || 0),
+                        unit_price: v,
                       })
                     }
                     className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-sm font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
@@ -1211,15 +1210,13 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                 </div>
                 <div className="space-y-1">
                   <label className="text-[11px] font-semibold text-slate-400">損耗係數</label>
-                  <input
-                    type="number"
-                    min="0.1"
-                    step="0.01"
+                  <NumericInput
+                    min={0.1}
                     value={editingItem.loss_factor}
-                    onChange={(e) =>
+                    onValueChange={(v) =>
                       setEditingItem({
                         ...editingItem,
-                        loss_factor: Math.max(0.1, Number(e.target.value) || 1),
+                        loss_factor: v,
                       })
                     }
                     className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-sm font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
@@ -1327,15 +1324,13 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                       <label className="text-xs text-amber-200 font-semibold block">
                         手動指定固定淨數量（{editingItem.unit}）
                       </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.1"
-                        value={editingItem.manual_qty_override}
-                        onChange={(e) =>
+                      <NumericInput
+                        min={0}
+                        value={editingItem.manual_qty_override ?? 0}
+                        onValueChange={(v) =>
                           setEditingItem({
                             ...editingItem,
-                            manual_qty_override: Math.max(0, Number(e.target.value) || 0),
+                            manual_qty_override: v,
                           })
                         }
                         className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-sm font-mono font-bold text-white focus:border-amber-400 focus:outline-none"
@@ -1471,16 +1466,18 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                   </div>
                   <div className="flex items-center justify-between gap-2 pt-1">
                     <span className="text-xs text-slate-300">1F 公設／店面補數</span>
-                    <input
-                      type="number"
+                    <NumericInput
+                      integer
+                      allowNegative
+                      emptyFallback={0}
                       value={editingItem.exhaust_config.floor1_extra}
-                      onChange={(e) =>
+                      onValueChange={(v) =>
                         setEditingItem({
                           ...editingItem,
                           manual_qty_override: null,
                           exhaust_config: {
                             ...editingItem.exhaust_config!,
-                            floor1_extra: parseInt(e.target.value, 10) || 0,
+                            floor1_extra: v,
                           },
                         })
                       }
@@ -1591,17 +1588,16 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                     {editingItem.sanitary_config.mode === 'manual' && (
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs text-slate-300">手動總數量</span>
-                        <input
-                          type="number"
-                          min="0"
+                        <NumericInput
+                          min={0}
                           value={editingItem.sanitary_config.manual_qty}
-                          onChange={(e) =>
+                          onValueChange={(v) =>
                             setEditingItem({
                               ...editingItem,
                               manual_qty_override: null,
                               sanitary_config: {
                                 ...editingItem.sanitary_config!,
-                                manual_qty: Math.max(0, Number(e.target.value) || 0),
+                                manual_qty: v,
                               },
                             })
                           }
@@ -1612,16 +1608,18 @@ export const BillingTab: React.FC<BillingTabProps> = ({
 
                     <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800">
                       <span className="text-xs text-slate-300">1F 公廁增減數</span>
-                      <input
-                        type="number"
+                      <NumericInput
+                        integer
+                        allowNegative
+                        emptyFallback={0}
                         value={editingItem.sanitary_config.floor1_delta}
-                        onChange={(e) =>
+                        onValueChange={(v) =>
                           setEditingItem({
                             ...editingItem,
                             manual_qty_override: null,
                             sanitary_config: {
                               ...editingItem.sanitary_config!,
-                              floor1_delta: parseInt(e.target.value, 10) || 0,
+                              floor1_delta: v,
                             },
                           })
                         }
@@ -1658,32 +1656,28 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                     </select>
 
                     {editingItem.link_mode === 'manual' ? (
-                      <input
-                        type="number"
-                        step="0.5"
-                        min="0"
+                      <NumericInput
+                        min={0}
                         value={editingItem.manual_qty ?? 0}
-                        onChange={(e) =>
+                        onValueChange={(v) =>
                           setEditingItem({
                             ...editingItem,
                             manual_qty_override: null,
-                            manual_qty: Math.max(0, Number(e.target.value) || 0),
+                            manual_qty: v,
                           })
                         }
                         placeholder="手動數量"
                         className="rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-xs font-mono font-bold text-white"
                       />
                     ) : (
-                      <input
-                        type="number"
-                        step="0.1"
-                        min="0"
+                      <NumericInput
+                        min={0}
                         value={editingItem.base_multiplier ?? 1}
-                        onChange={(e) =>
+                        onValueChange={(v) =>
                           setEditingItem({
                             ...editingItem,
                             manual_qty_override: null,
-                            base_multiplier: Math.max(0, Number(e.target.value) || 0),
+                            base_multiplier: v,
                           })
                         }
                         placeholder="倍率"
@@ -1877,18 +1871,13 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                 </button>
                 <div className="flex items-center rounded-xl bg-slate-950 border border-slate-700 px-2">
                   <span className="text-[11px] text-slate-400 mr-1">×</span>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.5"
+                  <NumericInput
+                    min={0}
                     aria-label="自訂施作次數"
                     value={ruleModal.nextMultiplier}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      if (Number.isFinite(v) && v >= 0) {
-                        setRuleModal({ ...ruleModal, nextMultiplier: v });
-                      }
-                    }}
+                    onValueChange={(v) =>
+                      setRuleModal({ ...ruleModal, nextMultiplier: v })
+                    }
                     className="w-full bg-transparent text-center font-mono text-xs font-bold text-white focus:outline-none"
                   />
                 </div>

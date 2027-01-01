@@ -111,15 +111,19 @@ import {
   getCachedProject,
   loadCachedProjectListMeta,
   loadLastActiveProjectId,
+  loadProjectLastTab,
   loadProjectOrder,
   loadWorkflowProgressMetaMap,
   putCachedProject,
   removeProjectFromOrder,
+  removeProjectLastTab,
   removeProjectWorkflowCount,
   renameProjectInOrder,
+  renameProjectLastTab,
   renameProjectWorkflowCount,
   saveCachedProjectListMeta,
   saveLastActiveProjectId,
+  saveProjectLastTab,
   saveProjectOrder,
   saveProjectWorkflowCount,
   type CachedProjectRecord,
@@ -231,6 +235,12 @@ export function App() {
   );
   const [gasConfig, setGasConfig] = useState<GasConfig>({ url: '', secret: '', engineUrl: '' });
   const [isDemoMode, setIsDemoMode] = useState(true);
+
+  useEffect(() => {
+    if (appView === 'workspace' && activeLoadedProjectKey && !isDemoMode) {
+      saveProjectLastTab(activeLoadedProjectKey, activeTab);
+    }
+  }, [appView, activeLoadedProjectKey, isDemoMode, activeTab]);
 
   const [projects, setProjects] = useState<ProjectListItem[]>(() => loadCachedProjectListMeta());
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => createDemoWorkspace());
@@ -1540,13 +1550,27 @@ export function App() {
         const targetStdId = stdFls[0]?.id ?? null;
         setActiveStandardFloorId(targetStdId);
         const wantPreReview = workspaceRef.current.ai_pre_review_report?.status === 'ready';
+        const savedTab = loadProjectLastTab(cardId);
+        const VALID_TABS: ActiveTab[] = [
+          'floor_setup',
+          'map',
+          'floors',
+          'schedule',
+          'equipment',
+          'billing',
+        ];
+        const restoredTab: ActiveTab =
+          !wantPreReview && savedTab && VALID_TABS.includes(savedTab as ActiveTab)
+            ? (savedTab as ActiveTab)
+            : 'floor_setup';
+        setActiveTab(restoredTab);
         setShowPreReviewPage(wantPreReview);
         setPreReviewReturnContext(null);
         setAppView('workspace');
         pushNavState({
           kind: 'workspace',
           projectId: cardId,
-          step: activeTab,
+          step: restoredTab,
           floorId: targetStdId,
           inspectFloorId: null,
           modal: null,
@@ -2022,6 +2046,7 @@ export function App() {
         await deleteCachedProject(oldName);
         clearUncertainSelfSave(oldName);
         renameProjectWorkflowCount(oldName, newName);
+        renameProjectLastTab(oldName, newName);
         setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
         const nextOrder = renameProjectInOrder(oldName, newName);
         setProjectOrder(nextOrder);
@@ -2107,6 +2132,7 @@ export function App() {
       await putCachedProject(newName, finalWorkspace, newTs);
       await deleteCachedProject(oldName);
       renameProjectWorkflowCount(oldName, newName);
+      renameProjectLastTab(oldName, newName);
       setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
 
       const finalizedProjects = prevProjects.map((p) =>
@@ -2239,6 +2265,7 @@ export function App() {
         const nextOrder = removeProjectFromOrder(targetId);
         setProjectOrder(nextOrder);
         removeProjectWorkflowCount(targetId);
+        removeProjectLastTab(targetId);
         setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
         if (activeLoadedProjectKeyRef.current === targetId) {
           clearAutoSaveTimer();
@@ -2333,6 +2360,7 @@ export function App() {
       const nextOrder = removeProjectFromOrder(targetId);
       setProjectOrder(nextOrder);
       removeProjectWorkflowCount(targetId);
+      removeProjectLastTab(targetId);
       setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
       if (loadLastActiveProjectId() === targetId) {
         saveLastActiveProjectId('');
@@ -2422,6 +2450,7 @@ export function App() {
     const nextOrder = removeProjectFromOrder(targetName);
     setProjectOrder(nextOrder);
     removeProjectWorkflowCount(targetName);
+    removeProjectLastTab(targetName);
     setWorkflowProgressMeta(loadWorkflowProgressMetaMap());
     setCloudNewerNotice(null);
     showToast(
@@ -2989,6 +3018,10 @@ export function App() {
         }
       }
 
+      const patchKeys = Object.keys(patch);
+      const isOnlyUnreview = patchKeys.length === 1 && patch.reviewed === false;
+      const nowIso = new Date().toISOString();
+
       const nextEntry: ScheduleEntry = {
         code: existing?.code || entryKey,
         label: existing?.label,
@@ -2998,6 +3031,7 @@ export function App() {
         need_interior_caulk: existing?.need_interior_caulk ?? false,
         ...existing,
         ...patch,
+        ...(isOnlyUnreview ? {} : { edited_at: nowIso }),
         ...(patch.category !== undefined ? { raw_category: undefined } : {}),
       };
 
@@ -3063,6 +3097,7 @@ export function App() {
       return withSyncedFloors(
         {
           ...prev,
+          last_edited_schedule_row: nextEntry.code,
           schedule_dict: {
             ...prev.schedule_dict,
             [entryKey]: nextEntry,
@@ -3102,9 +3137,11 @@ export function App() {
         ...existing,
         width: w,
         height: h,
+        edited_at: nowIso,
       };
       return {
         ...prev,
+        last_edited_schedule_row: nextEntry.code,
         schedule_dict: {
           ...prev.schedule_dict,
           [entryKey]: nextEntry,
@@ -3266,7 +3303,7 @@ export function App() {
   const handleUpdateScheduleFloorGroup = (
     code: string,
     groupId: string,
-    patch: Partial<Pick<ScheduleFloorGroup, 'label' | 'category' | 'quoteAllocations'>>
+    patch: Partial<Pick<ScheduleFloorGroup, 'label' | 'category' | 'quoteAllocations' | 'reviewed'>>
   ) => {
     const targetNorm = normalizeCode(code);
     if (!targetNorm || !groupId) return;
@@ -3276,6 +3313,10 @@ export function App() {
       if (!found || !Array.isArray(found.entry.floorGroups)) return prev;
       const targetGroup = found.entry.floorGroups.find((g) => g.id === groupId);
       if (!targetGroup) return prev;
+
+      const patchKeys = Object.keys(patch);
+      const isOnlyUnreview = patchKeys.length === 1 && patch.reviewed === false;
+      const nowIso = new Date().toISOString();
 
       const nextCategory = patch.category ?? targetGroup.category;
       const nextAllocs =
@@ -3291,6 +3332,8 @@ export function App() {
       const updatedGroup: ScheduleFloorGroup = {
         ...targetGroup,
         ...(patch.label !== undefined ? { label: patch.label } : {}),
+        ...(patch.reviewed !== undefined ? { reviewed: patch.reviewed } : {}),
+        ...(isOnlyUnreview ? {} : { edited_at: nowIso }),
         category: nextCategory,
         quoteAllocations: nextAllocs,
       };
@@ -3325,6 +3368,7 @@ export function App() {
       return withSyncedFloors(
         {
           ...prev,
+          last_edited_schedule_row: `${found.entry.code}::${groupId}`,
           schedule_dict: {
             ...prev.schedule_dict,
             [found.key]: {
@@ -3360,8 +3404,10 @@ export function App() {
     mutateWorkspace((prev) => {
       const nextDict = { ...prev.schedule_dict };
       const nowTs = Date.now();
+      const nowIso = new Date(nowTs).toISOString();
       const updatedNorms = new Set<string>();
       const floorsToClear = new Set<string>();
+      let firstAffectedRowId: string | undefined;
 
       for (const [key, entry] of Object.entries(nextDict)) {
         const norm = normalizeCode(entry?.code || key);
@@ -3372,6 +3418,7 @@ export function App() {
           const primaryGroup = entry.floorGroups?.[0];
           const merged: ScheduleEntry = {
             ...entry,
+            edited_at: nowIso,
             ...(primaryGroup
               ? {
                   category: primaryGroup.category,
@@ -3381,6 +3428,7 @@ export function App() {
           };
           delete merged.floorGroups;
           nextDict[key] = merged;
+          if (!firstAffectedRowId) firstAffectedRowId = entry.code;
         } else {
           const prevById = new Map((entry.floorGroups || []).map((g) => [g.id, g]));
           const nextGroups: ScheduleFloorGroup[] = validGroups.map((spec, idx) => {
@@ -3391,6 +3439,7 @@ export function App() {
                 ...existing,
                 label: spec.label,
                 floorIds: spec.floorIds,
+                edited_at: nowIso,
               };
             }
             const clonedAllocs = (entry.quoteAllocations || []).map((a, aIdx) => ({
@@ -3403,9 +3452,13 @@ export function App() {
               floorIds: spec.floorIds,
               category: entry.category,
               quoteAllocations: clonedAllocs,
+              edited_at: nowIso,
             };
           });
-          nextDict[key] = { ...entry, floorGroups: nextGroups };
+          nextDict[key] = { ...entry, floorGroups: nextGroups, edited_at: nowIso };
+          if (!firstAffectedRowId && nextGroups[0]) {
+            firstAffectedRowId = `${entry.code}::${nextGroups[0].id}`;
+          }
         }
       }
 
@@ -3429,7 +3482,11 @@ export function App() {
       };
 
       return withSyncedFloors(
-        { ...prev, schedule_dict: nextDict },
+        {
+          ...prev,
+          schedule_dict: nextDict,
+          ...(firstAffectedRowId ? { last_edited_schedule_row: firstAffectedRowId } : {}),
+        },
         getStandardFloors(prev).map(patchFloor),
         prev.non_standard_floors.map(patchFloor)
       );
@@ -3450,7 +3507,16 @@ export function App() {
     action:
       | { kind: 'append_allocs'; allocations: QuoteAllocation[] }
       | { kind: 'replace_allocs'; allocations: QuoteAllocation[] }
+      | { kind: 'remove_allocs'; quoteItemIds: string[] }
+      | {
+          kind: 'swap_allocs';
+          fromQuoteItemId: string;
+          toQuoteItemId: string;
+          toQuoteItemName: string;
+          overrideMultiplier?: number | null;
+        }
       | { kind: 'set_category'; category: DoorCategory }
+      | { kind: 'set_reviewed'; reviewed: boolean }
   ) => {
     if (targets.length === 0) return;
     let affectedCount = 0;
@@ -3458,36 +3524,79 @@ export function App() {
     mutateWorkspace((prev) => {
       const nextDict = { ...prev.schedule_dict };
       const nowTs = Date.now();
+      const nowIso = new Date(nowTs).toISOString();
       const unsplitClearNorms = new Set<string>();
       const groupClearPairs: Array<{ norm: string; floorIds: Set<string> }> = [];
       let localAffected = 0;
+      let lastAffectedRowId: string | undefined;
+
+      const removeIdSet =
+        action.kind === 'remove_allocs' ? new Set(action.quoteItemIds) : null;
 
       const applyAllocsAction = (
         curList: QuoteAllocation[],
         prefix: string
-      ): QuoteAllocation[] => {
+      ): { changed: boolean; next: QuoteAllocation[] } => {
         if (action.kind === 'append_allocs') {
           const cur = [...curList];
           const existingPairs = new Set(
             cur.map((a) => `${a.quoteItemId}||${a.perimeterMode}`)
           );
+          let added = false;
           action.allocations.forEach((a, idx) => {
             const pairKey = `${a.quoteItemId}||${a.perimeterMode}`;
             if (!existingPairs.has(pairKey)) {
               existingPairs.add(pairKey);
               cur.push({ ...a, id: `${prefix}_${nowTs}_${idx}` });
+              added = true;
             }
           });
-          return cur;
+          return { changed: added, next: cur };
         }
         if (action.kind === 'replace_allocs') {
-          return action.allocations.map((a, idx) => ({
-            ...a,
-            id: `${prefix}_${nowTs}_${idx}`,
-          }));
+          return {
+            changed: true,
+            next: action.allocations.map((a, idx) => ({
+              ...a,
+              id: `${prefix}_${nowTs}_${idx}`,
+            })),
+          };
         }
-        return curList;
+        if (action.kind === 'remove_allocs' && removeIdSet) {
+          const next = curList.filter((a) => !removeIdSet.has(a.quoteItemId));
+          return { changed: next.length !== curList.length, next };
+        }
+        if (action.kind === 'swap_allocs') {
+          let swapped = false;
+          const seenPairs = new Set<string>();
+          const next: QuoteAllocation[] = [];
+          curList.forEach((a, idx) => {
+            const isMatch = a.quoteItemId === action.fromQuoteItemId;
+            if (isMatch) swapped = true;
+            const candidate: QuoteAllocation = isMatch
+              ? {
+                  ...a,
+                  id: `${prefix}_${nowTs}_${idx}`,
+                  quoteItemId: action.toQuoteItemId,
+                  quoteItemName: action.toQuoteItemName,
+                  ...(action.overrideMultiplier != null
+                    ? { multiplier: action.overrideMultiplier }
+                    : {}),
+                }
+              : a;
+            const pairKey = `${candidate.quoteItemId}||${candidate.perimeterMode}`;
+            if (!seenPairs.has(pairKey)) {
+              seenPairs.add(pairKey);
+              next.push(candidate);
+            }
+          });
+          return { changed: swapped, next };
+        }
+        return { changed: false, next: curList };
       };
+
+      const shouldClearOverrides = action.kind !== 'set_reviewed';
+      const stampEdited = !(action.kind === 'set_reviewed' && !action.reviewed);
 
       const seenTargetKeys = new Set<string>();
       for (const tgt of targets) {
@@ -3504,68 +3613,107 @@ export function App() {
         if (tgt.groupId && Array.isArray(entry.floorGroups)) {
           const grp = entry.floorGroups.find((g) => g.id === tgt.groupId);
           if (!grp) continue;
-          localAffected += 1;
-          groupClearPairs.push({ norm, floorIds: new Set(grp.floorIds) });
 
-          const nextGrp: ScheduleFloorGroup =
-            action.kind === 'set_category'
-              ? {
-                  ...grp,
-                  category: action.category,
-                  quoteAllocations: buildDefaultAllocationsForCategory(
-                    action.category,
-                    prev.billing_items,
-                    {
-                      isWetZone: isScheduleEntryWetZone({ ...entry, category: action.category }),
-                      codePrefix: `alloc_${key}_${grp.id}`,
-                    }
-                  ),
+          let nextGrp: ScheduleFloorGroup | null = null;
+          if (action.kind === 'set_reviewed') {
+            nextGrp = {
+              ...grp,
+              reviewed: action.reviewed,
+              ...(stampEdited ? { edited_at: nowIso } : {}),
+            };
+          } else if (action.kind === 'set_category') {
+            nextGrp = {
+              ...grp,
+              category: action.category,
+              edited_at: nowIso,
+              quoteAllocations: buildDefaultAllocationsForCategory(
+                action.category,
+                prev.billing_items,
+                {
+                  isWetZone: isScheduleEntryWetZone({ ...entry, category: action.category }),
+                  codePrefix: `alloc_${key}_${grp.id}`,
                 }
-              : {
-                  ...grp,
-                  quoteAllocations: applyAllocsAction(
-                    grp.quoteAllocations || [],
-                    `alloc_${key}_${grp.id}`
-                  ),
-                };
+              ),
+            };
+          } else {
+            const res = applyAllocsAction(
+              grp.quoteAllocations || [],
+              `alloc_${key}_${grp.id}`
+            );
+            if (!res.changed) continue;
+            nextGrp = {
+              ...grp,
+              edited_at: nowIso,
+              quoteAllocations: res.next,
+            };
+          }
+
+          localAffected += 1;
+          lastAffectedRowId = `${entry.code}::${grp.id}`;
+          if (shouldClearOverrides) {
+            groupClearPairs.push({ norm, floorIds: new Set(grp.floorIds) });
+          }
 
           nextDict[key] = {
             ...entry,
-            floorGroups: entry.floorGroups.map((g) => (g.id === grp.id ? nextGrp : g)),
+            floorGroups: entry.floorGroups.map((g) => (g.id === grp.id ? nextGrp! : g)),
           };
         } else {
-          localAffected += 1;
-          unsplitClearNorms.add(norm);
-
-          if (action.kind === 'set_category') {
-            const nextEntry: ScheduleEntry = {
+          let nextEntry: ScheduleEntry | null = null;
+          if (action.kind === 'set_reviewed') {
+            nextEntry = {
+              ...entry,
+              reviewed: action.reviewed,
+              ...(stampEdited ? { edited_at: nowIso } : {}),
+            };
+          } else if (action.kind === 'set_category') {
+            const catEntry: ScheduleEntry = {
               ...entry,
               category: action.category,
               raw_category: undefined,
+              edited_at: nowIso,
             };
-            nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
+            catEntry.quoteAllocations = buildDefaultAllocationsForCategory(
               action.category,
               prev.billing_items,
               {
-                isWetZone: isScheduleEntryWetZone(nextEntry),
+                isWetZone: isScheduleEntryWetZone(catEntry),
                 codePrefix: `alloc_${key}`,
               }
             );
-            nextDict[key] = nextEntry;
+            nextEntry = catEntry;
           } else {
-            nextDict[key] = {
+            const res = applyAllocsAction(
+              Array.isArray(entry.quoteAllocations) ? entry.quoteAllocations : [],
+              `alloc_${key}`
+            );
+            if (!res.changed) continue;
+            nextEntry = {
               ...entry,
-              quoteAllocations: applyAllocsAction(
-                Array.isArray(entry.quoteAllocations) ? entry.quoteAllocations : [],
-                `alloc_${key}`
-              ),
+              edited_at: nowIso,
+              quoteAllocations: res.next,
             };
           }
+
+          localAffected += 1;
+          lastAffectedRowId = entry.code;
+          if (shouldClearOverrides) {
+            unsplitClearNorms.add(norm);
+          }
+          nextDict[key] = nextEntry;
         }
       }
 
       if (localAffected === 0) return prev;
       affectedCount = localAffected;
+
+      if (!shouldClearOverrides) {
+        return {
+          ...prev,
+          schedule_dict: nextDict,
+          ...(lastAffectedRowId ? { last_edited_schedule_row: lastAffectedRowId } : {}),
+        };
+      }
 
       const clearCategoryOv = action.kind === 'set_category';
       const clearInteriorOv = action.kind === 'set_category';
@@ -3590,7 +3738,11 @@ export function App() {
       };
 
       return withSyncedFloors(
-        { ...prev, schedule_dict: nextDict },
+        {
+          ...prev,
+          schedule_dict: nextDict,
+          ...(lastAffectedRowId ? { last_edited_schedule_row: lastAffectedRowId } : {}),
+        },
         getStandardFloors(prev).map(patchFloor),
         prev.non_standard_floors.map(patchFloor)
       );
@@ -3601,9 +3753,19 @@ export function App() {
         action.kind === 'append_allocs'
           ? '追加請款品項'
           : action.kind === 'replace_allocs'
-            ? '替換請款品項'
-            : `變更分類為「${action.category}」`;
+            ? '覆蓋請款品項'
+            : action.kind === 'remove_allocs'
+              ? '移除請款品項'
+              : action.kind === 'swap_allocs'
+                ? '替換請款品項'
+                : action.kind === 'set_reviewed'
+                  ? action.reviewed
+                    ? '標記為已確認'
+                    : '取消已確認'
+                  : `變更分類為「${action.category}」`;
       showToast('success', `✓ 已批次${label}（共 ${affectedCount} 列，可按「復原」一次退回）`);
+    } else if (action.kind === 'remove_allocs' || action.kind === 'swap_allocs') {
+      showToast('info', '所選列中沒有符合要移除／替換的原品項，未更動任何資料');
     }
   };
 
@@ -5849,9 +6011,11 @@ export function App() {
 
       const found = findScheduleEntry(prev.schedule_dict, params.code);
       if (!found) return prev;
+      const nowIso = new Date().toISOString();
       if (params.floorGroupId && Array.isArray(found.entry.floorGroups)) {
         return {
           ...prev,
+          last_edited_schedule_row: `${found.entry.code}::${params.floorGroupId}`,
           schedule_dict: {
             ...prev.schedule_dict,
             [found.key]: {
@@ -5860,6 +6024,7 @@ export function App() {
                 g.id === params.floorGroupId
                   ? {
                       ...g,
+                      edited_at: nowIso,
                       quoteAllocations: g.quoteAllocations.map((a) =>
                         matchAlloc(a)
                           ? {
@@ -5879,10 +6044,12 @@ export function App() {
       if (!Array.isArray(found.entry.quoteAllocations)) return prev;
       return {
         ...prev,
+        last_edited_schedule_row: found.entry.code,
         schedule_dict: {
           ...prev.schedule_dict,
           [found.key]: {
             ...found.entry,
+            edited_at: nowIso,
             quoteAllocations: found.entry.quoteAllocations.map((a) =>
               matchAlloc(a)
                 ? {
@@ -6954,6 +7121,7 @@ export function App() {
             onBatchHideCodes={handleBatchHideScheduleCodes}
             onBatchDeleteEntries={handleBatchDeleteScheduleEntries}
             onCleanupSuffixedCodes={handleCleanupSuffixedCodes}
+            lastEditedRowId={workspace.last_edited_schedule_row}
             engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
           />
         )}

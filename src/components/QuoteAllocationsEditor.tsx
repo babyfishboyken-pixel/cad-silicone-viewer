@@ -7,6 +7,7 @@ import type {
   QuoteAllocation,
 } from '../types/project';
 import { formatBillingDisplayName } from '../utils/billingSources';
+import { NumericInput } from './NumericInput';
 import { roundTo } from '../utils/calcEngine';
 import {
   computeSingleAllocationMeasure,
@@ -208,18 +209,11 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
                       >
                         2次
                       </button>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.5"
+                      <NumericInput
+                        min={0}
                         aria-label={`${displayName} 施作次數`}
                         value={alloc.multiplier}
-                        onChange={(e) => {
-                          const v = parseFloat(e.target.value);
-                          if (Number.isFinite(v) && v >= 0) {
-                            handleUpdateRow(alloc.id, { multiplier: v });
-                          }
-                        }}
+                        onValueChange={(v) => handleUpdateRow(alloc.id, { multiplier: v })}
                         className="w-12 h-8 text-center rounded-lg bg-slate-900 border border-slate-700 text-[11px] font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
                       />
                     </div>

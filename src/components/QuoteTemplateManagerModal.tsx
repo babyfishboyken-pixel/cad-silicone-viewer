@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { NumericInput } from './NumericInput';
 import {
   Check,
   CheckCircle2,
@@ -759,17 +760,13 @@ export const QuoteTemplateManagerModal: React.FC<QuoteTemplateManagerModalProps>
                                 />
                               </td>
                               <td className="px-2 py-1.5">
-                                <input
-                                  type="number"
-                                  step="0.1"
-                                  min="0"
+                                <NumericInput
+                                  min={0}
                                   value={row.unit_price}
-                                  onChange={(e) =>
+                                  onValueChange={(v) =>
                                     setImportDraftItems((prev) =>
                                       prev.map((x) =>
-                                        x.id === row.id
-                                          ? { ...x, unit_price: Math.max(0, Number(e.target.value) || 0) }
-                                          : x
+                                        x.id === row.id ? { ...x, unit_price: v } : x
                                       )
                                     )
                                   }
@@ -955,14 +952,12 @@ export const QuoteTemplateManagerModal: React.FC<QuoteTemplateManagerModalProps>
                               />
                             </td>
                             <td className="px-1.5 py-1.5">
-                              <input
-                                type="number"
-                                step="0.1"
-                                min="0"
+                              <NumericInput
+                                min={0}
                                 value={item.unit_price}
-                                onChange={(e) =>
+                                onValueChange={(v) =>
                                   handleUpdateEditorItem(item.id, {
-                                    unit_price: Math.max(0, Number(e.target.value) || 0),
+                                    unit_price: v,
                                   })
                                 }
                                 className="w-full text-right font-mono font-bold rounded-lg bg-slate-900 border border-slate-800 px-2 py-1.5 text-xs text-amber-300 focus:border-sky-400 focus:outline-none"

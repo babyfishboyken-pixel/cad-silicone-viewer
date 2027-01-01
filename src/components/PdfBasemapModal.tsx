@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { NumericInput } from './NumericInput';
 import { FileUp, Loader2, RotateCcw, X } from 'lucide-react';
 import type { CadLayer, FloorPlanData } from '../types/project';
 import {
@@ -967,11 +968,11 @@ export const PdfBasemapModal: React.FC<PdfBasemapModalProps> = ({
                 </button>
                 <label className="flex items-center gap-2 text-xs text-slate-300">
                   頁碼
-                  <input
-                    type="number"
+                  <NumericInput
                     min={1}
+                    integer
                     value={page}
-                    onChange={(e) => setPage(Math.max(1, parseInt(e.target.value) || 1))}
+                    onValueChange={(v) => setPage(v)}
                     className="w-20 h-8 rounded-lg bg-slate-950 border border-slate-700 text-center text-white"
                   />
                   {result ? `（共 ${result.pageCount} 頁）` : '（預設第 1 頁）'}

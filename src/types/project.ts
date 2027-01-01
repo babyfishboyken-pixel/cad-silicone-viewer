@@ -34,6 +34,8 @@ export interface ScheduleFloorGroup {
   floorIds: string[];
   category: DoorCategory;
   quoteAllocations: QuoteAllocation[];
+  reviewed?: boolean;
+  edited_at?: string;
 }
 
 export interface ScheduleEntry {
@@ -45,6 +47,8 @@ export interface ScheduleEntry {
   need_interior_caulk: boolean;
   quoteAllocations?: QuoteAllocation[];
   floorGroups?: ScheduleFloorGroup[];
+  reviewed?: boolean;
+  edited_at?: string;
   note?: string;
   needs_review?: boolean;
   review_reasons?: string[];
@@ -412,6 +416,7 @@ export interface WorkspaceState {
   ai_audit_decisions?: Record<string, AiAuditDecision>;
   ai_pre_review_report?: AiPreReviewReport;
   hidden_schedule_codes?: string[];
+  last_edited_schedule_row?: string;
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;
   standard_floor: FloorPlanData;

@@ -9,6 +9,7 @@ const STORAGE_LAST_ACTIVE_PROJECT_ID = 'cad_silicone_last_active_project_id';
 const STORAGE_PROJECT_LIST_META = 'cad_silicone_project_list_meta';
 const STORAGE_PROJECT_ORDER = 'cad_silicone_project_order_v1';
 const STORAGE_WORKFLOW_PROGRESS_META = 'cad_silicone_workflow_progress_v1';
+const STORAGE_PROJECT_LAST_TAB = 'cad_silicone_project_last_tab_v1';
 
 export interface CachedProjectRecord {
   projectId: string;
@@ -313,6 +314,7 @@ export function clearProjectMetaCache(): void {
     localStorage.removeItem(STORAGE_PROJECT_LIST_META);
     localStorage.removeItem(STORAGE_PROJECT_ORDER);
     localStorage.removeItem(STORAGE_WORKFLOW_PROGRESS_META);
+    localStorage.removeItem(STORAGE_PROJECT_LAST_TAB);
   } catch {
     // ignore
   }
@@ -371,6 +373,68 @@ export function removeProjectWorkflowCount(projectName: string): void {
   if (key in map) {
     delete map[key];
     saveWorkflowProgressMetaMap(map);
+  }
+}
+
+function loadProjectLastTabMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(STORAGE_PROJECT_LAST_TAB);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveProjectLastTabMap(map: Record<string, string>): void {
+  try {
+    localStorage.setItem(STORAGE_PROJECT_LAST_TAB, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function loadProjectLastTab(projectName: string): string | null {
+  const key = String(projectName || '').trim();
+  if (!key) return null;
+  return loadProjectLastTabMap()[key] ?? null;
+}
+
+export function saveProjectLastTab(projectName: string, tab: string): void {
+  const key = String(projectName || '').trim();
+  const cleanTab = String(tab || '').trim();
+  if (!key || !cleanTab) return;
+  const map = loadProjectLastTabMap();
+  if (map[key] === cleanTab) return;
+  map[key] = cleanTab;
+  saveProjectLastTabMap(map);
+}
+
+export function renameProjectLastTab(oldName: string, newName: string): void {
+  const from = String(oldName || '').trim();
+  const to = String(newName || '').trim();
+  if (!from || !to || from === to) return;
+  const map = loadProjectLastTabMap();
+  if (from in map) {
+    map[to] = map[from];
+    delete map[from];
+    saveProjectLastTabMap(map);
+  }
+}
+
+export function removeProjectLastTab(projectName: string): void {
+  const key = String(projectName || '').trim();
+  if (!key) return;
+  const map = loadProjectLastTabMap();
+  if (key in map) {
+    delete map[key];
+    saveProjectLastTabMap(map);
   }
 }
 
