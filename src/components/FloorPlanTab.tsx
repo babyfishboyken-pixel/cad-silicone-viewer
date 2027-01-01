@@ -238,6 +238,7 @@ interface FloorPlanTabProps {
   apiSecret?: string;
   triggerCategoryAuditNonce?: number;
   hotspotConfig?: FloorPlanHotspotConfig;
+  previewOnly?: boolean;
   standardFloorRef?: FloorPlanData;
   outdatedSubStandardCount?: number;
   onResyncAllSubStandard?: () => void;
@@ -276,6 +277,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
   apiSecret,
   triggerCategoryAuditNonce,
   hotspotConfig,
+  previewOnly = false,
   standardFloorRef,
   outdatedSubStandardCount = 0,
   onResyncAllSubStandard,
@@ -3000,7 +3002,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
     (m) => {
       openMarkerSpeechBubble(m, undefined, false);
     },
-    { enabled: !isHotspotMode && toolMode === 'browse' && !stampCategory && !layoffMode }
+    { enabled: !isHotspotMode && !previewOnly && toolMode === 'browse' && !stampCategory && !layoffMode }
   );
 
   // =========================================================================
@@ -3602,11 +3604,13 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
       className={
         fullscreen
           ? 'fixed inset-0 z-40 bg-slate-950 flex flex-col p-2 sm:p-3 overflow-hidden gap-2'
-          : 'space-y-3 pb-6'
+          : previewOnly
+            ? ''
+            : 'space-y-3 pb-6'
       }
     >
       {/* MINIMAL TOP HEADER BAR (Standard / Non-Standard / Fullscreen — ONLY Floor Title, Plan Name, Floor Multiplier, & Code/Category Mode Toggle) */}
-      {!isHotspotMode && (
+      {!isHotspotMode && !previewOnly && (
       <div className="rounded-2xl bg-slate-900/95 border border-slate-800 px-3 py-2 sm:px-3.5 sm:py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
         {/* Left: Floor Title + Plan Name */}
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -3894,7 +3898,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           )}
 
           {/* Non-blocking Compact PDF Basemap Fine-Tune Strip */}
-          {!isHotspotMode && pdfOverlayRecord && pdfAdjustOpen && (() => {
+          {!isHotspotMode && !previewOnly && pdfOverlayRecord && pdfAdjustOpen && (() => {
             const adj = pdfOverlayRecord.adjust ?? DEFAULT_PDF_OVERLAY_ADJUST;
             const span = Math.max(vbWidth, vbHeight, 100);
             const xyStep = pdfAdjustStepMode === 'coarse' ? span * 0.005 : span * 0.0005;
@@ -4150,9 +4154,11 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             className={`no-select-touch relative rounded-2xl bg-[#070d19] border border-slate-800 overflow-hidden select-none ${
               fullscreen
                 ? 'flex-1 min-h-0'
-                : isHotspotMode
-                  ? 'h-[56vh] sm:h-[62vh] min-h-[340px]'
-                  : 'h-[430px] sm:h-[520px] lg:h-[600px]'
+                : previewOnly
+                  ? 'h-[74vh] sm:h-[78vh] min-h-[360px] rounded-none border-0'
+                  : isHotspotMode
+                    ? 'h-[56vh] sm:h-[62vh] min-h-[340px]'
+                    : 'h-[430px] sm:h-[520px] lg:h-[600px]'
             }`}
           >
             <div ref={viewportTransformRef} className="relative w-full h-full">
@@ -4586,7 +4592,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                     const strokeCol = isBeingDragged ? '#fef08a' : ub.isPublic ? '#ddd6fe' : '#fde68a';
                     const labelLen = Array.from(ub.unit).length;
                     const canDragBadge =
-                      toolMode === 'browse' && !stampCategory && !layoffMode && !isHotspotMode;
+                      toolMode === 'browse' && !stampCategory && !layoffMode && !isHotspotMode && !previewOnly;
                     return (
                       <React.Fragment key={`ub_${ub.unit}_${idx}`}>
                         {isBeingDragged && (
@@ -4793,7 +4799,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
 
                 const isStamping = !isHotspotMode && Boolean(stampCategory) && toolMode === 'browse';
                 const lpHandlers =
-                  !isHotspotMode && toolMode === 'browse' && !isStamping && !layoffMode
+                  !isHotspotMode && !previewOnly && toolMode === 'browse' && !isStamping && !layoffMode
                     ? bindMarkerLongPress(m.id, m, () => {
                         if (gestureRef.current.moved) return;
                         setHighlightedCode((prev) =>
@@ -5095,6 +5101,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             {/* LEFT VERTICAL FLOATING RAIL — Layer & View Controls           */}
             {/* 4 Layer Buttons: Short-Tap Toggle-All w/ Memory; Long-Press 450ms (or Right-Click) Individual Popover */}
             {/* ============================================================= */}
+            {!previewOnly && (
             <div
               ref={leftRailRef}
               onContextMenu={(e) => e.preventDefault()}
@@ -5965,11 +5972,12 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
                 )}
               </div>
             </div>
+            )}
 
             {/* ============================================================= */}
             {/* RIGHT VERTICAL FLOATING COLUMN — Operation Modes + Category Stamp Palette */}
             {/* ============================================================= */}
-            {!isHotspotMode && (
+            {!isHotspotMode && !previewOnly && (
             <div
               className={`absolute right-2 top-3 bottom-3 z-20 flex pointer-events-none ${
                 fullscreen
@@ -6286,7 +6294,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
             )}
 
             {/* Compact Top-Center Mode Helper Pill OR Active Stamp Mode Status Bar */}
-            {!isHotspotMode && (
+            {!isHotspotMode && !previewOnly && (
             <div
               className={`absolute top-2.5 left-16 ${
                 displayMode === 'category'
@@ -6607,7 +6615,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         </div>
 
         {/* 1.歸戶確認 / 2.分類確認 / 3.計算確認 Toggle Strip (between 2D map and bath parity bar) */}
-        {!fullscreen && (() => {
+        {!fullscreen && !previewOnly && (() => {
           const cp = floor.checklist_progress || {};
           const items: Array<{
             key: 'unit_assigned' | 'category_checked' | 'calc_checked';
@@ -6704,7 +6712,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         })()}
 
         {/* MIDDLE: Relocated Bath Space vs. Toilet Door Parity Bar (Single-line compact by default; click to expand per-unit breakdown) */}
-        {!fullscreen && (
+        {!fullscreen && !previewOnly && (
           <div
             aria-label="浴廁與廁所木門核對列"
             className="rounded-2xl bg-slate-900/90 border border-slate-800 px-3 py-2 space-y-2"
@@ -6942,7 +6950,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
         )}
 
         {/* BOTTOM: Full-width Door & Window Summary (Matrix Table Only; top Hide-All moved to Left Rail 👁️ 門窗顯示) */}
-        {!fullscreen && !isHotspotMode && (
+        {!fullscreen && !isHotspotMode && !previewOnly && (
           <div
             style={{ overflowAnchor: 'none' }}
             className="min-w-0 rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3"

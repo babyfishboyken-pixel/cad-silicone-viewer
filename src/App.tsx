@@ -6650,6 +6650,7 @@ export function App() {
             standardFloors={standardFloors}
             nonStandardFloors={workspace.non_standard_floors}
             spaceBases={computed.space_bases}
+            unitsList={workspace.units_list}
             customCategories={customCategories}
             allCategories={allCategories}
             usedCategories={usedCategories}

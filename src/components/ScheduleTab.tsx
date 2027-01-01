@@ -25,6 +25,7 @@ import {
 import type { DimensionCheckResponse } from '../types/audit';
 import { AuditCropPreview, resolveCropImageSrc } from './AuditCropPreview';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
+import { FloorPlanTab } from './FloorPlanTab';
 import { QuoteAllocationsEditor } from './QuoteAllocationsEditor';
 import type {
   AiAuditDecision,
@@ -74,6 +75,7 @@ interface ScheduleTabProps {
   standardFloors?: FloorPlanData[];
   nonStandardFloors: FloorPlanData[];
   spaceBases: ComputedSpaceBases;
+  unitsList?: string[];
   customCategories: string[];
   allCategories: DoorCategory[];
   usedCategories: Set<string>;
@@ -83,7 +85,7 @@ interface ScheduleTabProps {
   onAddCustomCategory: (name: string) => DoorCategory | null;
   onDeleteCustomCategory: (name: string) => void;
   onToggleMarkerIgnored: (floorId: string, markerId: string, ignored: boolean) => void;
-  onJumpToFloor2D: (floorId: string, code: string) => void;
+  onJumpToFloor2D?: (floorId: string, code: string) => void;
   onOpenAuditCenter?: () => void;
   dimensionAuditResult?: DimensionCheckResponse | null;
   aiAuditDecisions?: Record<string, AiAuditDecision>;
@@ -187,6 +189,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   standardFloors,
   nonStandardFloors,
   spaceBases,
+  unitsList = [],
   customCategories,
   allCategories,
   usedCategories,
@@ -196,7 +199,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onAddCustomCategory,
   onDeleteCustomCategory,
   onToggleMarkerIgnored,
-  onJumpToFloor2D,
   onOpenAuditCenter,
   dimensionAuditResult,
   aiAuditDecisions,
@@ -248,6 +250,19 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   } | null>(null);
   const [batchCatModalOpen, setBatchCatModalOpen] = useState(false);
   const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
+  const [preview2DModal, setPreview2DModal] = useState<{
+    floorId: string;
+    code: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!preview2DModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreview2DModal(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [preview2DModal]);
   const [aiAuditPopover, setAiAuditPopover] = useState<{
     code: string;
     top: number;
@@ -2354,12 +2369,12 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            const targetFloorId = occ.floorId;
-                            const targetCode = detailModal.code;
-                            setDetailModal(null);
-                            onJumpToFloor2D(targetFloorId, targetCode);
+                            setPreview2DModal({
+                              floorId: occ.floorId,
+                              code: detailModal.code,
+                            });
                           }}
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-bold inline-flex items-center gap-1 transition cursor-pointer"
                         >
                           <MapPin className="w-3.5 h-3.5" />
                           2D 檢視
@@ -3265,6 +3280,68 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           </div>,
           document.body
         )}
+
+      {/* Modal: 純 2D 平面圖高亮預覽（不跳轉頁面、不顯示工具列與下方表） */}
+      {preview2DModal &&
+        typeof document !== 'undefined' &&
+        (() => {
+          const allFls = [
+            ...(standardFloors && standardFloors.length > 0
+              ? standardFloors
+              : [standardFloor]),
+            ...nonStandardFloors,
+          ];
+          const targetFloor = allFls.find((f) => f.id === preview2DModal.floorId);
+          if (!targetFloor) return null;
+          return createPortal(
+            <div
+              className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-2 sm:p-4"
+              onClick={() => setPreview2DModal(null)}
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-6xl rounded-2xl bg-slate-950 border border-slate-700/90 shadow-2xl overflow-hidden flex flex-col"
+              >
+                <div className="px-4 py-2.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                    <span className="text-sm font-extrabold text-white truncate">
+                      {targetFloor.name}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-700/80 font-mono text-[11px] font-bold text-sky-300 whitespace-nowrap">
+                      ×{targetFloor.multiplier} 層
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 font-mono text-[11px] font-extrabold text-amber-200 whitespace-nowrap">
+                      高亮：{preview2DModal.code}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreview2DModal(null)}
+                    aria-label="關閉 2D 平面圖預覽"
+                    className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white shrink-0 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <FloorPlanTab
+                  key={`${targetFloor.id}_${preview2DModal.code}`}
+                  floor={targetFloor}
+                  unitsList={unitsList}
+                  scheduleDict={scheduleDict}
+                  billingItems={billingItems}
+                  customCategories={customCategories}
+                  allCategories={allCategories}
+                  spaceBases={spaceBases}
+                  initialHighlightCode={preview2DModal.code}
+                  onUpdateFloor={() => {}}
+                  onAddUnit={() => {}}
+                  previewOnly
+                />
+              </div>
+            </div>,
+            document.body
+          );
+        })()}
     </div>
   );
 };
