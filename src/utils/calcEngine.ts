@@ -15,6 +15,7 @@ import type {
   FloorMarker,
   FloorPlanData,
   MatrixRow,
+  MergedEquipmentRow,
   ScheduleEntry,
   WorkspaceState,
 } from '../types/project';
@@ -608,8 +609,33 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   const item_sheets: Record<string, BillingItemSheetData> = {};
   const billing_items: ComputedBillingRow[] = [];
 
+  // Pre-collect enabled equipment items set to 'merge' into target Step 6 billing items
+  const mergedEquipmentByTarget = new Map<string, MergedEquipmentRow[]>();
+  for (const item of state.billing_items) {
+    if (!item.enabled || item.kind.startsWith('cad_') || item.equipment_mode !== 'merge') {
+      continue;
+    }
+    const evalRow = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+    const mergedRow: MergedEquipmentRow = {
+      id: item.id,
+      name: item.name,
+      formulaLabel: describeEquipmentFormula(item, space_bases, formula_scope),
+      totalQty: evalRow.raw_qty,
+      unit: item.unit,
+    };
+    const uniqueTargets = new Set(
+      (item.target_billing_item_ids || []).map((id) => String(id || '').trim()).filter(Boolean)
+    );
+    for (const targetId of uniqueTargets) {
+      const list = mergedEquipmentByTarget.get(targetId) || [];
+      list.push(mergedRow);
+      mergedEquipmentByTarget.set(targetId, list);
+    }
+  }
+
   for (const item of state.billing_items) {
     if (!item.enabled) continue;
+    if (!item.kind.startsWith('cad_') && item.equipment_mode === 'merge') continue;
 
     if (item.kind.startsWith('cad_')) {
       const isMultiStd = enabledStdFloors.length > 1;
@@ -783,14 +809,17 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         cadRows.reduce((s, r) => s + r.totalMeasure, 0),
         2
       );
+      const mergedEq = mergedEquipmentByTarget.get(item.id) || [];
+      const mergedEqSum = roundTo(mergedEq.reduce((s, r) => s + r.totalQty, 0), 2);
 
       let evaluated: ComputedBillingRow;
       if (item.manual_qty_override != null && Number.isFinite(item.manual_qty_override)) {
         evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics);
-      } else if (hasAnyAllocations) {
+      } else if (hasAnyAllocations || mergedEq.length > 0) {
         const lossFactor =
           Number.isFinite(item.loss_factor) && item.loss_factor > 0 ? item.loss_factor : 1;
-        const effectiveQty = roundTo(sheetTotalMeasure * lossFactor, 2);
+        const combinedRaw = roundTo(sheetTotalMeasure + mergedEqSum, 2);
+        const effectiveQty = roundTo(combinedRaw * lossFactor, 2);
         const amount = Math.round(effectiveQty * (item.unit_price || 0));
         evaluated = {
           id: item.id,
@@ -799,7 +828,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
           kind: item.kind,
           unit: item.unit,
           formula: item.formula,
-          raw_qty: sheetTotalMeasure,
+          raw_qty: combinedRaw,
           loss_factor: lossFactor,
           effective_qty: effectiveQty,
           unit_price: item.unit_price || 0,
@@ -819,6 +848,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         isEquipment: false,
         residentialUnits,
         cadRows,
+        ...(mergedEq.length > 0 ? { mergedEquipmentRows: mergedEq } : {}),
         totalQty: sheetTotalQty,
         totalMeasure: evaluated.raw_qty,
         lossFactor: evaluated.loss_factor,
@@ -827,7 +857,20 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         amount: evaluated.amount,
       };
     } else {
-      const evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+      let evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+      const mergedEq = mergedEquipmentByTarget.get(item.id) || [];
+      const mergedEqSum = roundTo(mergedEq.reduce((s, r) => s + r.totalQty, 0), 2);
+      if (mergedEq.length > 0 && item.manual_qty_override == null) {
+        const combinedRaw = roundTo(evaluated.raw_qty + mergedEqSum, 2);
+        const effectiveQty = roundTo(combinedRaw * evaluated.loss_factor, 2);
+        const amount = Math.round(effectiveQty * evaluated.unit_price);
+        evaluated = {
+          ...evaluated,
+          raw_qty: combinedRaw,
+          effective_qty: effectiveQty,
+          amount,
+        };
+      }
       billing_items.push(evaluated);
 
       const unitCounts: Record<string, number> = {};
@@ -901,8 +944,20 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
           unitCounts[u] = mult;
           perFloorCount = roundTo(perFloorCount + mult, 2);
         }
-      } else if (item.link_mode === 'per_floor') {
-        description = `依總樓層數 × ${item.base_multiplier ?? 1}`;
+      } else if (item.link_mode === 'per_floor' || item.link_mode === 'per_all_floors') {
+        const delta = item.base_delta || 0;
+        const mult = item.base_multiplier ?? 1;
+        description =
+          delta !== 0
+            ? `依全案樓層數 (${formula_scope.total_floors} ${delta > 0 ? `+ ${delta}` : `- ${Math.abs(delta)}`}) × ${mult}`
+            : `依全案樓層數 × ${mult}`;
+      } else if (item.link_mode === 'per_std_floors') {
+        const delta = item.base_delta || 0;
+        const mult = item.base_multiplier ?? 1;
+        description =
+          delta !== 0
+            ? `依標準層數 (${standard_floors} ${delta > 0 ? `+ ${delta}` : `- ${Math.abs(delta)}`}) × ${mult}`
+            : `依標準層數 × ${mult}`;
       }
 
       const stdTotal = roundTo(perFloorCount * standard_floors, 2);
@@ -929,6 +984,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         residentialUnits,
         cadRows: [],
         equipmentRow,
+        ...(mergedEq.length > 0 ? { mergedEquipmentRows: mergedEq } : {}),
         totalQty: evaluated.raw_qty,
         totalMeasure: evaluated.raw_qty,
         lossFactor: evaluated.loss_factor,
@@ -1015,6 +1071,69 @@ export function computeSanitaryQty(
   return Math.max(0, roundTo(qty, 2));
 }
 
+export function describeEquipmentFormula(
+  item: BillingItemConfig,
+  bases: ComputedSpaceBases,
+  scope: Record<string, number>
+): string {
+  if (item.manual_qty_override != null && Number.isFinite(item.manual_qty_override)) {
+    return `手動覆寫 ${item.manual_qty_override}`;
+  }
+  if (item.kind === 'exhaust_hood' && item.exhaust_config) {
+    const parts: string[] = [];
+    if (item.exhaust_config.toilet_exhaust) parts.push('廁所排氣');
+    if (item.exhaust_config.range_hood) parts.push('抽油煙機');
+    if (item.exhaust_config.water_heater) parts.push('熱水器強排');
+    return parts.length > 0 ? `排煙罩（${parts.join('＋')}）` : '排煙罩';
+  }
+  if (
+    (item.kind === 'toilet_base' || item.kind === 'undermount_basin') &&
+    item.sanitary_config
+  ) {
+    const m = item.sanitary_config.mode;
+    return m === 'all_dry'
+      ? `總浴廁 ${bases.total_baths}`
+      : m === 'master_only'
+        ? `總戶數 ${bases.total_units}`
+        : m === 'per_unit'
+          ? '各戶自訂'
+          : `手動固定 ${item.sanitary_config.manual_qty ?? 0}`;
+  }
+  const mode = item.link_mode || 'manual';
+  if (mode === 'manual') {
+    return `手動固定 ${item.manual_qty ?? 0}`;
+  }
+  if (mode === 'formula') {
+    return item.formula || '自訂公式';
+  }
+
+  let baseLabel = '總浴廁';
+  let baseVal = bases.total_baths;
+  if (mode === 'per_unit') {
+    baseLabel = '總戶數';
+    baseVal = bases.total_units;
+  } else if (mode === 'per_kitchen') {
+    baseLabel = '總廚房';
+    baseVal = bases.total_kitchens;
+  } else if (mode === 'per_all_floors' || mode === 'per_floor') {
+    baseLabel = '全案樓層';
+    baseVal = scope.total_floors ?? 0;
+  } else if (mode === 'per_std_floors') {
+    baseLabel = '標準層';
+    baseVal = bases.standard_floors;
+  }
+
+  const delta = Number.isFinite(item.base_delta) ? (item.base_delta as number) : 0;
+  const mult = item.base_multiplier ?? 1;
+  if (delta !== 0) {
+    const signStr = delta > 0 ? `+ ${delta}` : `- ${Math.abs(delta)}`;
+    return mult !== 1
+      ? `(${baseLabel} ${baseVal} ${signStr}) × ${mult}`
+      : `${baseLabel} ${baseVal} ${signStr}`;
+  }
+  return mult !== 1 ? `${baseLabel} ${baseVal} × ${mult}` : `${baseLabel} ${baseVal}`;
+}
+
 export function evaluateBillingItem(
   item: BillingItemConfig,
   bases: ComputedSpaceBases,
@@ -1041,22 +1160,27 @@ export function evaluateBillingItem(
     rawQty = computeSanitaryQty(item, bases);
   } else if (item.kind === 'block' && item.link_mode && item.link_mode !== 'formula') {
     const mult = item.base_multiplier ?? 1;
+    const delta = Number.isFinite(item.base_delta) ? (item.base_delta as number) : 0;
     switch (item.link_mode) {
       case 'per_unit':
-        rawQty = bases.total_units * mult;
+        rawQty = Math.max(0, bases.total_units + delta) * mult;
         break;
       case 'per_bath':
-        rawQty = bases.total_baths * mult;
+        rawQty = Math.max(0, bases.total_baths + delta) * mult;
         break;
       case 'per_kitchen':
-        rawQty = bases.total_kitchens * mult;
+        rawQty = Math.max(0, bases.total_kitchens + delta) * mult;
         break;
       case 'per_floor':
-        rawQty = scope.total_floors * mult;
+      case 'per_all_floors':
+        rawQty = Math.max(0, (scope.total_floors ?? 0) + delta) * mult;
+        break;
+      case 'per_std_floors':
+        rawQty = Math.max(0, bases.standard_floors + delta) * mult;
         break;
       case 'manual':
       default:
-        rawQty = item.manual_qty ?? 0;
+        rawQty = Math.max(0, item.manual_qty ?? 0);
         break;
     }
   } else {

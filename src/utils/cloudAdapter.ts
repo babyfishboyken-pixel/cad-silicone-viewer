@@ -1624,6 +1624,9 @@ export function adaptCloudPayloadToWorkspace(
     ...(typeof ws.last_edited_schedule_row === 'string' && ws.last_edited_schedule_row.trim()
       ? { last_edited_schedule_row: ws.last_edited_schedule_row.trim() }
       : {}),
+    ...(typeof ws.last_edited_equipment_id === 'string' && ws.last_edited_equipment_id.trim()
+      ? { last_edited_equipment_id: ws.last_edited_equipment_id.trim() }
+      : {}),
     units_list,
     schedule_dict,
     standard_floor: standardFloor,
@@ -2038,6 +2041,9 @@ export function buildGasSavePayload(
       : {}),
     ...(state.last_edited_schedule_row
       ? { last_edited_schedule_row: state.last_edited_schedule_row }
+      : {}),
+    ...(state.last_edited_equipment_id
+      ? { last_edited_equipment_id: state.last_edited_equipment_id }
       : {}),
     ...(state.floor_order && state.floor_order.length > 0
       ? { floor_order: state.floor_order }

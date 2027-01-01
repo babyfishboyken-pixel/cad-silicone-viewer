@@ -86,8 +86,10 @@ function buildCadDetailWorksheet(sheet: BillingItemSheetData): {
   ];
 
   const dataStartRow = 3; // 1-based Excel row index
+  const mergedEqRows = sheet.mergedEquipmentRows || [];
+  const totalDataRows = sheet.cadRows.length + mergedEqRows.length;
 
-  if (sheet.cadRows.length === 0) {
+  if (totalDataRows === 0) {
     aoa.push([
       '—',
       '目前無門窗掛載此品項',
@@ -127,15 +129,35 @@ function buildCadDetailWorksheet(sheet: BillingItemSheetData): {
         r.totalMeasure,
       ]);
     }
+    for (const eq of mergedEqRows) {
+      aoa.push([
+        '設備',
+        eq.name,
+        '',
+        '',
+        eq.formulaLabel,
+        '',
+        '',
+        ...units.map(() => 0),
+        0,
+        0,
+        0,
+        '',
+        0,
+        eq.totalQty,
+      ]);
+    }
   }
 
-  const dataEndRow = dataStartRow + Math.max(1, sheet.cadRows.length) - 1;
+  const dataEndRow = dataStartRow + Math.max(1, totalDataRows) - 1;
   const totalRowIdx = dataEndRow + 1;
 
   // Placeholder total row
   aoa.push([
     '合計',
-    `共 ${sheet.cadRows.length} 筆`,
+    mergedEqRows.length > 0
+      ? `共 ${sheet.cadRows.length} 門窗 + ${mergedEqRows.length} 設備`
+      : `共 ${sheet.cadRows.length} 筆`,
     '',
     '',
     '',

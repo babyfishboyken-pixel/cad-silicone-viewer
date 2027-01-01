@@ -252,6 +252,8 @@ export type BlockLinkMode =
   | 'per_bath'
   | 'per_kitchen'
   | 'per_floor'
+  | 'per_all_floors'
+  | 'per_std_floors'
   | 'formula';
 
 export interface BillingItemConfig {
@@ -269,10 +271,15 @@ export interface BillingItemConfig {
   // Special configurators
   exhaust_config?: ExhaustHoodConfig;
   sanitary_config?: SanitaryConfig;
-  // Block settings
+  // Block / Equipment settings
+  equipment_mode?: 'merge' | 'standalone';
+  target_billing_item_ids?: string[];
   link_mode?: BlockLinkMode;
+  base_delta?: number;
   base_multiplier?: number;
   manual_qty?: number;
+  reviewed?: boolean;
+  edited_at?: string;
   // Custom category CAD billing linkage
   custom_category_name?: string;
   // Chinese source checkboxes & optional manual override (replaces raw mathjs input)
@@ -417,6 +424,7 @@ export interface WorkspaceState {
   ai_pre_review_report?: AiPreReviewReport;
   hidden_schedule_codes?: string[];
   last_edited_schedule_row?: string;
+  last_edited_equipment_id?: string;
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;
   standard_floor: FloorPlanData;
@@ -580,6 +588,14 @@ export interface EquipmentMatrixRow {
   unit: string;
 }
 
+export interface MergedEquipmentRow {
+  id: string;
+  name: string;
+  formulaLabel: string;
+  totalQty: number;
+  unit: string;
+}
+
 export interface BillingItemSheetData {
   itemId: string;
   itemName: string;
@@ -588,6 +604,7 @@ export interface BillingItemSheetData {
   residentialUnits: string[];
   cadRows: AllocationMatrixRow[];
   equipmentRow?: EquipmentMatrixRow;
+  mergedEquipmentRows?: MergedEquipmentRow[];
   totalQty: number;
   totalMeasure: number;
   lossFactor: number;

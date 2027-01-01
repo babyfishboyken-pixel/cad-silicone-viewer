@@ -6192,18 +6192,42 @@ export function App() {
     saveCloudImmediately = false
   ) => {
     const prevItem = workspace.billing_items.find((i) => i.id === updatedItem.id);
-    const sourceKeysChanged =
-      Boolean(updatedItem.kind.startsWith('cad_')) &&
+    const isNonCad = !updatedItem.kind.startsWith('cad_');
+    const onlyUnreview =
+      isNonCad &&
       prevItem !== undefined &&
-      (prevItem.enabled !== updatedItem.enabled ||
+      prevItem.reviewed === true &&
+      updatedItem.reviewed === false &&
+      prevItem.name === updatedItem.name &&
+      prevItem.unit === updatedItem.unit &&
+      prevItem.enabled === updatedItem.enabled &&
+      prevItem.equipment_mode === updatedItem.equipment_mode &&
+      prevItem.link_mode === updatedItem.link_mode &&
+      prevItem.base_delta === updatedItem.base_delta &&
+      prevItem.base_multiplier === updatedItem.base_multiplier &&
+      prevItem.manual_qty === updatedItem.manual_qty &&
+      prevItem.manual_qty_override === updatedItem.manual_qty_override &&
+      JSON.stringify(prevItem.target_billing_item_ids || []) ===
+        JSON.stringify(updatedItem.target_billing_item_ids || []);
+
+    const stampedItem: BillingItemConfig =
+      isNonCad && !onlyUnreview
+        ? { ...updatedItem, edited_at: new Date().toISOString() }
+        : updatedItem;
+
+    const sourceKeysChanged =
+      Boolean(stampedItem.kind.startsWith('cad_')) &&
+      prevItem !== undefined &&
+      (prevItem.enabled !== stampedItem.enabled ||
         JSON.stringify([...(prevItem.source_keys || [])].sort()) !==
-          JSON.stringify([...(updatedItem.source_keys || [])].sort()));
+          JSON.stringify([...(stampedItem.source_keys || [])].sort()));
 
     let nextWorkspace: WorkspaceState = {
       ...workspace,
       updated_at: new Date().toISOString(),
+      ...(isNonCad ? { last_edited_equipment_id: stampedItem.id } : {}),
       billing_items: workspace.billing_items.map((item) =>
-        item.id === updatedItem.id ? updatedItem : item
+        item.id === stampedItem.id ? stampedItem : item
       ),
     };
 
@@ -6222,11 +6246,16 @@ export function App() {
   };
 
   const handleAddBillingItem = (newItem: BillingItemConfig) => {
+    const isNonCad = !newItem.kind.startsWith('cad_');
+    const stamped: BillingItemConfig = isNonCad
+      ? { ...newItem, edited_at: newItem.edited_at || new Date().toISOString() }
+      : newItem;
     mutateWorkspace((prev) => ({
       ...prev,
-      billing_items: [...prev.billing_items, newItem],
+      ...(isNonCad ? { last_edited_equipment_id: stamped.id } : {}),
+      billing_items: [...prev.billing_items, stamped],
     }));
-    showToast('success', `已加入積木工項：${newItem.name}`);
+    showToast('success', `已新增${isNonCad ? '設備' : '工項'}：${stamped.name}`);
   };
 
   const handleDeleteBillingItem = (itemId: string) => {
@@ -7133,6 +7162,7 @@ export function App() {
             unitsList={workspace.units_list}
             spaceBaseOverrides={workspace.space_base_overrides}
             customBlocks={customBlocks}
+            lastEditedEquipmentId={workspace.last_edited_equipment_id}
             onUpdateSpaceBaseOverrides={handleUpdateSpaceBaseOverrides}
             onUpdateBillingItem={handleUpdateBillingItem}
             onAddBillingItem={handleAddBillingItem}

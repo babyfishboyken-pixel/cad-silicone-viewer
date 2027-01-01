@@ -179,12 +179,18 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   }, [computed.billing_items]);
 
   const enabledItems = useMemo(
-    () => billingItems.filter((item) => item.enabled),
+    () =>
+      billingItems.filter(
+        (item) => item.enabled && (item.kind.startsWith('cad_') || item.equipment_mode !== 'merge')
+      ),
     [billingItems]
   );
 
   const disabledItems = useMemo(
-    () => billingItems.filter((item) => !item.enabled),
+    () =>
+      billingItems.filter(
+        (item) => !item.enabled && (item.kind.startsWith('cad_') || item.equipment_mode !== 'merge')
+      ),
     [billingItems]
   );
 
@@ -525,6 +531,12 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                                     設備
                                   </span>
                                 )}
+                                {sheet?.mergedEquipmentRows &&
+                                  sheet.mergedEquipmentRows.length > 0 && (
+                                    <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded-full bg-violet-500/15 text-violet-300 border border-violet-500/30 whitespace-nowrap">
+                                      +{sheet.mergedEquipmentRows.length} 設備
+                                    </span>
+                                  )}
                                 {item.manual_qty_override != null && (
                                   <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 whitespace-nowrap">
                                     手動
@@ -791,38 +803,41 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             </div>
           </div>
 
-          {/* CAD Door/Window Allocation Matrix Table */}
+          {/* CAD Door/Window Allocation Matrix Table + Merged Equipment Sources */}
           {!activeDetailSheet.isEquipment ? (
-            activeDetailSheet.cadRows.length > 0 ? (
-              <div
-                ref={detailTableWrapRef}
-                onContextMenu={(e) => e.preventDefault()}
-                className="no-select-touch space-y-2"
-              >
-                <div className="text-[11px] text-slate-400 px-1">
-                  💡 <strong className="text-sky-300">長按任一列 0.45 秒（或電腦雙擊）</strong>展開訊息泡泡調整「施作次數」與「計算公式」
-                </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
-                  <div className="overflow-x-auto">
-                    <table className="w-full border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
-                          <th className="sticky left-0 z-20 bg-slate-900 py-2.5 pl-3 pr-2 text-left font-bold text-slate-200 border-r border-slate-800/80 w-[84px] min-w-[84px] max-w-[84px]">
-                            圖面編號
-                          </th>
-                          <th className="sticky left-[84px] z-20 bg-slate-900 py-2.5 px-2.5 text-left font-bold text-slate-200 border-r border-slate-700/90 whitespace-nowrap">
-                            分類
-                          </th>
-                          <th className="py-2.5 px-2 text-right font-semibold">高</th>
-                          <th className="py-2.5 px-2 text-right font-semibold">寬</th>
-                          <th className="py-2.5 px-2 text-right font-semibold text-sky-300">
-                            單次尺寸
-                          </th>
-                          <th className="py-2.5 px-2 text-center font-semibold text-amber-300">
-                            次數
-                          </th>
-                          {activeDetailSheet.residentialUnits.map((u) => (
-                            <th
+            activeDetailSheet.cadRows.length > 0 ||
+            (activeDetailSheet.mergedEquipmentRows?.length ?? 0) > 0 ? (
+              <div className="space-y-3">
+                {activeDetailSheet.cadRows.length > 0 && (
+                  <div
+                    ref={detailTableWrapRef}
+                    onContextMenu={(e) => e.preventDefault()}
+                    className="no-select-touch space-y-2"
+                  >
+                    <div className="text-[11px] text-slate-400 px-1">
+                      💡 <strong className="text-sky-300">長按任一列 0.45 秒（或電腦雙擊）</strong>展開訊息泡泡調整「施作次數」與「計算公式」
+                    </div>
+                    <div className="rounded-2xl border border-slate-800 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
+                              <th className="sticky left-0 z-20 bg-slate-900 py-2.5 pl-3 pr-2 text-left font-bold text-slate-200 border-r border-slate-800/80 w-[84px] min-w-[84px] max-w-[84px]">
+                                圖面編號
+                              </th>
+                              <th className="sticky left-[84px] z-20 bg-slate-900 py-2.5 px-2.5 text-left font-bold text-slate-200 border-r border-slate-700/90 whitespace-nowrap">
+                                分類
+                              </th>
+                              <th className="py-2.5 px-2 text-right font-semibold">高</th>
+                              <th className="py-2.5 px-2 text-right font-semibold">寬</th>
+                              <th className="py-2.5 px-2 text-right font-semibold text-sky-300">
+                                單次尺寸
+                              </th>
+                              <th className="py-2.5 px-2 text-center font-semibold text-amber-300">
+                                次數
+                              </th>
+                              {activeDetailSheet.residentialUnits.map((u) => (
+                                <th
                               key={u}
                               className="py-2.5 px-2 text-center font-mono font-bold text-slate-200 bg-slate-900/70"
                             >
@@ -1002,6 +1017,70 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                     </table>
                   </div>
                 </div>
+                  </div>
+                )}
+
+                {activeDetailSheet.mergedEquipmentRows &&
+                  activeDetailSheet.mergedEquipmentRows.length > 0 && (
+                    <div className="rounded-2xl border border-violet-500/35 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
+                      <div className="px-3.5 py-2.5 bg-violet-950/25 border-b border-violet-500/25 flex items-center justify-between gap-2">
+                        <div className="text-xs font-extrabold text-violet-200 flex items-center gap-1.5">
+                          <Wrench className="w-3.5 h-3.5 text-violet-400" />
+                          併入的設備與其他來源（{activeDetailSheet.mergedEquipmentRows.length} 項）
+                        </div>
+                        <button
+                          type="button"
+                          onClick={onOpenEquipmentTab}
+                          className="text-[11px] font-bold text-violet-300 hover:text-violet-200 hover:underline cursor-pointer"
+                        >
+                          前往步驟 5 調整 →
+                        </button>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-slate-900/90 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
+                              <th className="py-2 px-3 text-left font-bold text-slate-200">
+                                設備品項名稱
+                              </th>
+                              <th className="py-2 px-3 text-left font-semibold text-slate-300">
+                                計算公式
+                              </th>
+                              <th className="py-2 px-3 text-right font-bold text-emerald-300">
+                                數量
+                              </th>
+                              <th className="py-2 px-3 text-center font-semibold text-slate-300 w-16">
+                                單位
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/70">
+                            {activeDetailSheet.mergedEquipmentRows.map((eq) => (
+                              <tr key={eq.id} className="hover:bg-slate-900/60">
+                                <td className="py-2 px-3 font-bold text-white">
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/35">
+                                      設備
+                                    </span>
+                                    <span>{eq.name}</span>
+                                  </span>
+                                </td>
+                                <td className="py-2 px-3 font-mono text-[11px] text-slate-300">
+                                  {eq.formulaLabel}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono font-extrabold text-emerald-300">
+                                  {eq.totalQty.toLocaleString()}
+                                </td>
+                                <td className="py-2 px-3 text-center text-slate-300">
+                                  {eq.unit}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
               </div>
             ) : (
               <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-950/60 p-8 text-center space-y-2">
@@ -1016,6 +1095,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
           ) : (
             /* Equipment & Other Matrix Table */
             activeDetailSheet.equipmentRow && (
+              <div className="space-y-3">
               <div className="rounded-2xl border border-slate-800 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
                 <div className="overflow-x-auto">
                   <table className="w-full border-collapse text-xs">
@@ -1117,6 +1197,31 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                     </tfoot>
                   </table>
                 </div>
+              </div>
+              {activeDetailSheet.mergedEquipmentRows &&
+                activeDetailSheet.mergedEquipmentRows.length > 0 && (
+                  <div className="rounded-2xl border border-violet-500/35 bg-slate-950/85 overflow-hidden">
+                    <div className="px-3.5 py-2 bg-violet-950/25 border-b border-violet-500/25 text-xs font-extrabold text-violet-200">
+                      另含併入之設備來源（{activeDetailSheet.mergedEquipmentRows.length} 項）
+                    </div>
+                    <div className="divide-y divide-slate-800/70">
+                      {activeDetailSheet.mergedEquipmentRows.map((eq) => (
+                        <div
+                          key={eq.id}
+                          className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <span className="font-bold text-white">{eq.name}</span>
+                          <span className="font-mono text-slate-400 text-[11px]">
+                            {eq.formulaLabel}
+                          </span>
+                          <span className="font-mono font-extrabold text-emerald-300">
+                            {eq.totalQty.toLocaleString()} {eq.unit}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )
           )}
