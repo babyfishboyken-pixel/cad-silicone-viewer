@@ -658,12 +658,63 @@ export function applyDefaultAllocationsToWorkspace(
 }
 
 /**
- * Re-syncs ONLY quote allocations (`quoteAllocations` & `override_quote_allocations`) after a
- * billing item's `source_keys` or `enabled` flag is edited, leaving units, categories, zones,
- * dimensions, bathrooms, and ignored flags 100% untouched.
+ * Re-syncs ONLY quote allocations after a CAD billing item is toggled or its `source_keys` change.
+ * - When an item is disabled, removes ONLY references to that disabled item while preserving all
+ *   other user-configured allocations, multipliers, and floor groups.
+ * - When enabled or `source_keys` are edited, NEVER overwrites existing multipliers or floor groups;
+ *   only fills entries/groups that currently have no allocations.
  */
-export function syncAllocationsAfterBillingItemsUpdate(state: WorkspaceState): WorkspaceState {
-  return applyDefaultAllocationsToWorkspace(state, { overwriteExisting: true });
+export function syncAllocationsAfterBillingItemsUpdate(
+  state: WorkspaceState,
+  changedItem?: { id: string; enabled: boolean }
+): WorkspaceState {
+  if (changedItem && changedItem.enabled === false) {
+    const targetId = changedItem.id;
+    let changed = false;
+    const filterAllocs = (allocs?: QuoteAllocation[]) => {
+      if (!Array.isArray(allocs)) return allocs;
+      const next = allocs.filter((a) => a.quoteItemId !== targetId);
+      if (next.length !== allocs.length) changed = true;
+      return next;
+    };
+
+    const nextSchedule: Record<string, ScheduleEntry> = {};
+    for (const [code, entry] of Object.entries(state.schedule_dict)) {
+      const nextAllocs = filterAllocs(entry.quoteAllocations);
+      const nextGroups = Array.isArray(entry.floorGroups)
+        ? entry.floorGroups.map((g) => ({
+            ...g,
+            quoteAllocations: filterAllocs(g.quoteAllocations) ?? [],
+          }))
+        : undefined;
+      nextSchedule[code] = {
+        ...entry,
+        ...(nextAllocs !== undefined ? { quoteAllocations: nextAllocs } : {}),
+        ...(nextGroups ? { floorGroups: nextGroups } : {}),
+      };
+    }
+
+    const cleanFloor = (fl: FloorPlanData): FloorPlanData => ({
+      ...fl,
+      markers: fl.markers.map((m) => {
+        if (!Array.isArray(m.override_quote_allocations)) return m;
+        const next = filterAllocs(m.override_quote_allocations);
+        if (next && next.length === 0) {
+          const copy = { ...m };
+          delete copy.override_quote_allocations;
+          return copy;
+        }
+        return { ...m, override_quote_allocations: next };
+      }),
+    });
+
+    const nextStd = getStandardFloors(state).map(cleanFloor);
+    const nextNonStd = state.non_standard_floors.map(cleanFloor);
+    if (!changed) return state;
+    return withSyncedFloors({ ...state, schedule_dict: nextSchedule }, nextStd, nextNonStd);
+  }
+
+  return applyDefaultAllocationsToWorkspace(state, { overwriteExisting: false });
 }
 
 /**

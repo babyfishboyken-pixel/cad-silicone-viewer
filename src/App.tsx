@@ -6275,9 +6275,12 @@ export function App() {
       ),
     };
 
-    // Single source of truth: re-sync ONLY quote allocations when CAD billing source_keys or enabled changes
+    // Single source of truth: update ONLY affected allocations without wiping user multipliers or floor groups
     if (sourceKeysChanged) {
-      nextWorkspace = syncAllocationsAfterBillingItemsUpdate(nextWorkspace);
+      nextWorkspace = syncAllocationsAfterBillingItemsUpdate(nextWorkspace, {
+        id: stampedItem.id,
+        enabled: stampedItem.enabled,
+      });
     }
 
     setWorkspace(nextWorkspace);
