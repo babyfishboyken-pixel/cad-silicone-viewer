@@ -98,6 +98,7 @@ import type {
   ScheduleEntry,
   ScheduleFloorGroup,
   SpaceBaseOverrides,
+  TableSortPref,
   WorkflowStepKey,
   WorkspaceState,
   ZoneShape,
@@ -6326,6 +6327,19 @@ export function App() {
     });
   };
 
+  const handleUpdateTableSort = useCallback(
+    (tableKey: 'schedule' | 'billing_detail', sort: TableSortPref) => {
+      mutateWorkspace((prev) => ({
+        ...prev,
+        table_sorts: {
+          ...(prev.table_sorts || {}),
+          [tableKey]: sort,
+        },
+      }));
+    },
+    [mutateWorkspace]
+  );
+
   const handleSaveQuoteTemplates = useCallback(
     async (nextQuoteTemplates: QuoteTemplate[], toastMsg?: string) => {
       setQuoteTemplates(nextQuoteTemplates);
@@ -7247,6 +7261,8 @@ export function App() {
             onBatchDeleteEntries={handleBatchDeleteScheduleEntries}
             onCleanupSuffixedCodes={handleCleanupSuffixedCodes}
             lastEditedRowId={workspace.last_edited_schedule_row}
+            savedSort={workspace.table_sorts?.schedule}
+            onChangeSort={(s) => handleUpdateTableSort('schedule', s)}
             engineBaseUrl={engineInfo.activeUrl || gasConfig.engineUrl || ''}
           />
         )}
@@ -7294,6 +7310,8 @@ export function App() {
             allCategories={allCategories}
             onUpdateFloor={(floorId, updater) => handleUpdateFloorById(floorId, updater)}
             onToggleHotspotAllocation={handleToggleHotspotAllocation}
+            savedDetailSort={workspace.table_sorts?.billing_detail}
+            onChangeDetailSort={(s) => handleUpdateTableSort('billing_detail', s)}
           />
         )}
         </>

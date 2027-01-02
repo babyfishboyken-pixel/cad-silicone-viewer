@@ -1627,6 +1627,27 @@ export function adaptCloudPayloadToWorkspace(
     ...(typeof ws.last_edited_equipment_id === 'string' && ws.last_edited_equipment_id.trim()
       ? { last_edited_equipment_id: ws.last_edited_equipment_id.trim() }
       : {}),
+    ...(() => {
+      const rawSorts = asObj(ws.table_sorts);
+      if (!rawSorts) return {};
+      const sanitizePref = (v: unknown): { col: string; dir: 'asc' | 'desc' } | undefined => {
+        const o = asObj(v);
+        if (!o) return undefined;
+        const col = typeof o.col === 'string' ? o.col.trim() : '';
+        const dir = o.dir === 'asc' || o.dir === 'desc' ? o.dir : undefined;
+        if (!col || !dir) return undefined;
+        return { col, dir };
+      };
+      const schedule = sanitizePref(rawSorts.schedule);
+      const billing_detail = sanitizePref(rawSorts.billing_detail);
+      if (!schedule && !billing_detail) return {};
+      return {
+        table_sorts: {
+          ...(schedule ? { schedule } : {}),
+          ...(billing_detail ? { billing_detail } : {}),
+        },
+      };
+    })(),
     units_list,
     schedule_dict,
     standard_floor: standardFloor,
@@ -2044,6 +2065,9 @@ export function buildGasSavePayload(
       : {}),
     ...(state.last_edited_equipment_id
       ? { last_edited_equipment_id: state.last_edited_equipment_id }
+      : {}),
+    ...(state.table_sorts && (state.table_sorts.schedule || state.table_sorts.billing_detail)
+      ? { table_sorts: state.table_sorts }
       : {}),
     ...(state.floor_order && state.floor_order.length > 0
       ? { floor_order: state.floor_order }

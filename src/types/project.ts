@@ -419,6 +419,16 @@ export interface AiPreReviewReport {
   pending_items: AiPreReviewPendingItem[];
 }
 
+export interface TableSortPref {
+  col: string;
+  dir: 'asc' | 'desc';
+}
+
+export interface WorkspaceTableSorts {
+  schedule?: TableSortPref;
+  billing_detail?: TableSortPref;
+}
+
 export interface WorkspaceState {
   project_id: string;
   project_name: string;
@@ -433,6 +443,7 @@ export interface WorkspaceState {
   hidden_schedule_codes?: string[];
   last_edited_schedule_row?: string;
   last_edited_equipment_id?: string;
+  table_sorts?: WorkspaceTableSorts;
   units_list: string[]; // e.g. ['A1', 'A2', ..., 'A7', '公設']
   schedule_dict: Record<string, ScheduleEntry>;
   standard_floor: FloorPlanData;
@@ -582,6 +593,9 @@ export interface AllocationMatrixRow {
   overrideMarkerIds?: string[];
   floorGroupId?: string;
   floorGroupLabel?: string;
+  floorIds?: string[];
+  floorNames?: string[];
+  isMultiFloorSplit?: boolean;
 }
 
 export interface EquipmentMatrixRow {

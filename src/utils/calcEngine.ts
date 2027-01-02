@@ -640,14 +640,23 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
 
     if (item.kind.startsWith('cad_')) {
       const isMultiStd = enabledStdFloors.length > 1;
-      const rowMap = new Map<
-        string,
-        AllocationMatrixRow & { _overrideMarkerIds: Set<string> }
-      >();
-      const firstRowByBaseKey = new Map<
-        string,
-        AllocationMatrixRow & { _overrideMarkerIds: Set<string> }
-      >();
+      type InternalAllocationRow = AllocationMatrixRow & {
+        _baseKey: string;
+        _baseLabel: string;
+        _isStdRow: boolean;
+        _overrideMarkerIds: Set<string>;
+        _floorIds: Set<string>;
+        _floorNames: string[];
+      };
+      const rowMap = new Map<string, InternalAllocationRow>();
+      const firstRowByBaseKey = new Map<string, InternalAllocationRow>();
+
+      const recordFloor = (row: InternalAllocationRow, floor: FloorPlanData) => {
+        if (!row._floorIds.has(floor.id)) {
+          row._floorIds.add(floor.id);
+          row._floorNames.push(floor.name);
+        }
+      };
 
       for (const floor of activeFloors) {
         const floorMult = getEffectiveFloorMult(floor);
@@ -708,13 +717,19 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
                   isPerMarkerOverride: isOverride,
                   floorGroupId: floorGroup?.id,
                   floorGroupLabel: floorGroup?.label,
+                  _baseKey: baseKey,
+                  _baseLabel: baseLabel,
+                  _isStdRow: true,
                   _overrideMarkerIds: new Set<string>(),
+                  _floorIds: new Set<string>(),
+                  _floorNames: [],
                 };
                 rowMap.set(rowKey, row);
                 if (!firstRowByBaseKey.has(baseKey)) {
                   firstRowByBaseKey.set(baseKey, row);
                 }
               }
+              recordFloor(row, floor);
               if (isOverride) {
                 row._overrideMarkerIds.add(marker.id);
               }
@@ -732,10 +747,11 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
                 if (!row) {
                   const initUnits: Record<string, number> = {};
                   for (const u of residentialUnits) initUnits[u] = 0;
+                  const baseLabel = entry?.label || spec.category;
                   row = {
                     key: rowKey,
                     code: normCode,
-                    label: entry?.label || spec.category,
+                    label: baseLabel,
                     category: spec.category,
                     height: spec.height,
                     width: spec.width,
@@ -752,11 +768,17 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
                     isPerMarkerOverride: isOverride,
                     floorGroupId: floorGroup?.id,
                     floorGroupLabel: floorGroup?.label,
+                    _baseKey: baseKey,
+                    _baseLabel: baseLabel,
+                    _isStdRow: false,
                     _overrideMarkerIds: new Set<string>(),
+                    _floorIds: new Set<string>(),
+                    _floorNames: [],
                   };
                   rowMap.set(rowKey, row);
                 }
               }
+              recordFloor(row, floor);
               if (isOverride) {
                 row._overrideMarkerIds.add(marker.id);
               }
@@ -766,10 +788,56 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         }
       }
 
-      const cadRows: AllocationMatrixRow[] = Array.from(rowMap.values())
+      // Smart merge: when multiple standard floors share the exact same per-floor unit/public distribution
+      // for the same (code, floorGroup, category, size, formula, multiplier, override), collapse them into 1 row.
+      const finalInternalRows: InternalAllocationRow[] = [];
+      if (isMultiStd) {
+        const mergedStdBySig = new Map<string, InternalAllocationRow>();
+        for (const r of rowMap.values()) {
+          if (!r._isStdRow) {
+            finalInternalRows.push(r);
+            continue;
+          }
+          const distSig = `${r.publicCount}|${residentialUnits.map((u) => r.unitCounts[u] || 0).join(',')}`;
+          const mergeKey = `${r._baseKey}__${distSig}`;
+          const existing = mergedStdBySig.get(mergeKey);
+          if (!existing) {
+            mergedStdBySig.set(mergeKey, {
+              ...r,
+              _overrideMarkerIds: new Set(r._overrideMarkerIds),
+              _floorIds: new Set(r._floorIds),
+              _floorNames: [...r._floorNames],
+            });
+            finalInternalRows.push(mergedStdBySig.get(mergeKey)!);
+          } else {
+            existing.floors += r.floors;
+            existing.nonStandardCount += r.nonStandardCount;
+            for (const mid of r._overrideMarkerIds) existing._overrideMarkerIds.add(mid);
+            for (const fid of r._floorIds) existing._floorIds.add(fid);
+            for (const fname of r._floorNames) {
+              if (!existing._floorNames.includes(fname)) existing._floorNames.push(fname);
+            }
+            existing.label = existing._baseLabel;
+          }
+        }
+      } else {
+        for (const r of rowMap.values()) finalInternalRows.push(r);
+      }
+
+      // Count resulting rows per (code, floorGroupId) to flag genuine multi-floor splits clearly
+      const splitCountByCodeGroup = new Map<string, number>();
+      for (const r of finalInternalRows) {
+        const gk = `${r.code}__${r.floorGroupId || ''}`;
+        splitCountByCodeGroup.set(gk, (splitCountByCodeGroup.get(gk) || 0) + 1);
+      }
+
+      const cadRows: AllocationMatrixRow[] = finalInternalRows
         .map((r) => {
           const totalQty = r.perFloorCount * r.floors + r.nonStandardCount;
           const totalMeasure = roundTo(r.singleSize * r.multiplier * totalQty, 2);
+          const gk = `${r.code}__${r.floorGroupId || ''}`;
+          const isMultiFloorSplit =
+            (splitCountByCodeGroup.get(gk) || 0) > 1 && r._floorNames.length > 0;
           return {
             key: r.key,
             code: r.code,
@@ -790,6 +858,9 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
             isPerMarkerOverride: r.isPerMarkerOverride,
             floorGroupId: r.floorGroupId,
             floorGroupLabel: r.floorGroupLabel,
+            floorIds: r._floorIds.size > 0 ? Array.from(r._floorIds) : undefined,
+            floorNames: r._floorNames.length > 0 ? r._floorNames : undefined,
+            isMultiFloorSplit,
             overrideMarkerIds:
               r._overrideMarkerIds.size > 0 ? Array.from(r._overrideMarkerIds) : undefined,
           };
@@ -802,6 +873,10 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
           if (Boolean(a.isPerMarkerOverride) !== Boolean(b.isPerMarkerOverride)) {
             return a.isPerMarkerOverride ? 1 : -1;
           }
+          const fnCmp = (a.floorNames?.[0] || '').localeCompare(b.floorNames?.[0] || '', 'zh-Hant', {
+            numeric: true,
+          });
+          if (fnCmp !== 0) return fnCmp;
           return a.multiplier - b.multiplier;
         });
 

@@ -1,7 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { NumericInput } from './NumericInput';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
+  ArrowUpDown,
   Calculator,
   Check,
   ChevronRight,
@@ -22,7 +25,6 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
-  AllocationMatrixRow,
   BillingItemConfig,
   BlockLinkMode,
   ComputedBillingRow,
@@ -33,6 +35,7 @@ import type {
   QuoteTemplate,
   SanitaryMode,
   ScheduleEntry,
+  TableSortPref,
 } from '../types/project';
 import {
   formatBillingDisplayName,
@@ -41,26 +44,17 @@ import {
   getBillingSourceValue,
   inferSourceKeysFromItem,
 } from '../utils/billingSources';
-import { evaluateBillingItem, roundTo } from '../utils/calcEngine';
+import { evaluateBillingItem } from '../utils/calcEngine';
 import { getCategoryBadgeClass } from '../utils/categories';
 import { isPublicUnit } from '../utils/geometry';
-import {
-  computeSingleAllocationMeasure,
-  PERIMETER_MODE_LABELS,
-  PERIMETER_MODE_SHORT_LABELS,
-} from '../utils/quoteAllocations';
+import { PERIMETER_MODE_SHORT_LABELS } from '../utils/quoteAllocations';
 import { isMergedEquipmentItem } from '../utils/quoteTemplates';
-import { AnchoredSpeechBubble } from './AnchoredSpeechBubble';
+import { CodeDistributionModal } from './CodeDistributionModal';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import {
   BillingHotspotDrawer,
   type HotspotAllocationToggleParams,
 } from './BillingHotspotDrawer';
-import {
-  clearBrowserSelection,
-  useLongPressManager,
-  type LongPressAnchor,
-} from '../utils/useLongPress';
 
 export interface AllocationRuleUpdateParams {
   billingItemId: string;
@@ -86,7 +80,7 @@ interface BillingTabProps {
   isSavingCloud: boolean;
   onUpdateBillingItem: (item: BillingItemConfig, saveCloudImmediately?: boolean) => void;
   onAddBillingItem?: (item: BillingItemConfig) => void;
-  onUpdateAllocationRule: (params: AllocationRuleUpdateParams) => void;
+  onUpdateAllocationRule?: (params: AllocationRuleUpdateParams) => void;
   onDeleteBillingItem: (itemId: string) => void;
   onApplyQuoteTemplate: (template: QuoteTemplate) => void;
   onOpenQuoteManager: () => void;
@@ -101,6 +95,51 @@ interface BillingTabProps {
   allCategories?: DoorCategory[];
   onUpdateFloor?: (floorId: string, updater: (prev: FloorPlanData) => FloorPlanData) => void;
   onToggleHotspotAllocation?: (params: HotspotAllocationToggleParams) => void;
+  savedDetailSort?: TableSortPref;
+  onChangeDetailSort?: (sort: TableSortPref) => void;
+}
+
+type BillingDetailSortCol =
+  | 'code'
+  | 'category'
+  | 'height'
+  | 'width'
+  | 'singleSize'
+  | 'multiplier'
+  | 'perFloorCount'
+  | 'floors'
+  | 'totalQty'
+  | 'totalMeasure';
+
+const BILLING_DETAIL_SORT_OPTIONS: Array<[BillingDetailSortCol, string]> = [
+  ['code', '圖面編號'],
+  ['category', '分類'],
+  ['height', '高'],
+  ['width', '寬'],
+  ['singleSize', '單次尺寸'],
+  ['multiplier', '次數'],
+  ['perFloorCount', '每層數'],
+  ['floors', '樓層數'],
+  ['totalQty', '總數'],
+  ['totalMeasure', '總量'],
+];
+
+const VALID_BILLING_SORT_COLS = new Set<BillingDetailSortCol>(
+  BILLING_DETAIL_SORT_OPTIONS.map(([k]) => k)
+);
+
+function normalizeBillingDetailSort(pref?: TableSortPref): {
+  col: BillingDetailSortCol;
+  dir: 'asc' | 'desc';
+} {
+  if (
+    pref &&
+    VALID_BILLING_SORT_COLS.has(pref.col as BillingDetailSortCol) &&
+    (pref.dir === 'asc' || pref.dir === 'desc')
+  ) {
+    return { col: pref.col as BillingDetailSortCol, dir: pref.dir };
+  }
+  return { col: 'code', dir: 'asc' };
 }
 
 export const BillingTab: React.FC<BillingTabProps> = ({
@@ -113,7 +152,6 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   isSavingCloud,
   onUpdateBillingItem,
   onAddBillingItem,
-  onUpdateAllocationRule,
   onDeleteBillingItem,
   onApplyQuoteTemplate,
   onOpenQuoteManager,
@@ -128,6 +166,8 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   allCategories = [],
   onUpdateFloor,
   onToggleHotspotAllocation,
+  savedDetailSort,
+  onChangeDetailSort,
 }) => {
   const [activeSheetTab, setActiveSheetTab] = useState<'summary' | string>('summary');
   const [hotspotOpen, setHotspotOpen] = useState(false);
@@ -142,34 +182,38 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   const [newBillPrice, setNewBillPrice] = useState(50);
   const [newBillNote, setNewBillNote] = useState('');
 
-  // Long-press Multiplier & Formula Anchored Speech-Bubble State (for CAD detail sheet rows)
-  const [ruleModal, setRuleModal] = useState<{
-    billingItemId: string;
-    billingItemName: string;
-    billingItemUnit: string;
-    row: AllocationMatrixRow;
-    nextPerimeterMode: PerimeterMode;
-    nextMultiplier: number;
-    anchorX: number;
-    anchorY: number;
-  } | null>(null);
-  const detailTableWrapRef = useRef<HTMLDivElement | null>(null);
+  // Persistent per-project detail sheet sort preference
+  const [detailSort, setDetailSort] = useState<{
+    col: BillingDetailSortCol;
+    dir: 'asc' | 'desc';
+  }>(() => normalizeBillingDetailSort(savedDetailSort));
 
   useEffect(() => {
-    const el = detailTableWrapRef.current;
-    if (!el) return;
-    const block = (e: Event) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      e.preventDefault();
-    };
-    el.addEventListener('selectstart', block);
-    el.addEventListener('contextmenu', block);
-    return () => {
-      el.removeEventListener('selectstart', block);
-      el.removeEventListener('contextmenu', block);
-    };
-  }, [activeSheetTab]);
+    const next = normalizeBillingDetailSort(savedDetailSort);
+    setDetailSort((prev) =>
+      prev.col === next.col && prev.dir === next.dir ? prev : next
+    );
+  }, [savedDetailSort?.col, savedDetailSort?.dir]);
+
+  const applyDetailSort = (next: { col: BillingDetailSortCol; dir: 'asc' | 'desc' }) => {
+    setDetailSort(next);
+    onChangeDetailSort?.(next);
+  };
+
+  const toggleDetailSortCol = (col: BillingDetailSortCol) => {
+    if (detailSort.col === col) {
+      applyDetailSort({ col, dir: detailSort.dir === 'asc' ? 'desc' : 'asc' });
+    } else {
+      applyDetailSort({ col, dir: col === 'totalQty' || col === 'totalMeasure' ? 'desc' : 'asc' });
+    }
+  };
+
+  // Single-click code -> read-only distribution detail + 2D preview modal
+  const [detailDistModal, setDetailDistModal] = useState<{
+    code: string;
+    floorIds?: string[];
+    groupLabel?: string;
+  } | null>(null);
 
   const activeQuoteTemplate = useMemo(
     () => quoteTemplates.find((t) => t.id === activeQuoteTemplateId) || null,
@@ -210,38 +254,32 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   const activeDetailSheet =
     activeDetailItem ? computed.item_sheets[activeDetailItem.id] || null : null;
 
-  const { pressingKey: pressingRuleRowKey, bindLongPress: bindRuleLongPress } =
-    useLongPressManager<AllocationMatrixRow>((row, anchor: LongPressAnchor) => {
-      if (!activeDetailItem || !activeDetailSheet) return;
-      clearBrowserSelection();
-      const fallbackX =
-        anchor.rect != null
-          ? anchor.rect.left + Math.min(anchor.rect.width * 0.5, 190)
-          : typeof window !== 'undefined'
-            ? window.innerWidth / 2
-            : 200;
-      const fallbackY =
-        anchor.rect != null ? anchor.rect.top + anchor.rect.height / 2 : 300;
-      const anchorX =
-        Number.isFinite(anchor.clientX) && anchor.clientX > 0 ? anchor.clientX : fallbackX;
-      const anchorY =
-        anchor.rect != null
-          ? anchor.rect.top + anchor.rect.height / 2
-          : Number.isFinite(anchor.clientY) && anchor.clientY > 0
-            ? anchor.clientY
-            : fallbackY;
-
-      setRuleModal({
-        billingItemId: activeDetailItem.id,
-        billingItemName: activeDetailItem.name,
-        billingItemUnit: activeDetailItem.unit,
-        row,
-        nextPerimeterMode: row.perimeterMode,
-        nextMultiplier: row.multiplier,
-        anchorX,
-        anchorY,
+  const sortedDetailCadRows = useMemo(() => {
+    const rows = activeDetailSheet?.cadRows || [];
+    if (rows.length <= 1) return rows;
+    const dirMul = detailSort.dir === 'asc' ? 1 : -1;
+    const col = detailSort.col;
+    return [...rows].sort((a, b) => {
+      let cmp = 0;
+      if (col === 'code') {
+        cmp = a.code.localeCompare(b.code, 'zh-Hant', { numeric: true });
+      } else if (col === 'category') {
+        cmp = a.category.localeCompare(b.category, 'zh-Hant');
+      } else {
+        cmp = Number(a[col] ?? 0) - Number(b[col] ?? 0);
+      }
+      if (cmp !== 0) return cmp * dirMul;
+      const codeCmp = a.code.localeCompare(b.code, 'zh-Hant', { numeric: true });
+      if (codeCmp !== 0) return codeCmp;
+      const grpCmp = (a.floorGroupLabel || '').localeCompare(b.floorGroupLabel || '', 'zh-Hant');
+      if (grpCmp !== 0) return grpCmp;
+      const fnCmp = (a.floorNames?.[0] || '').localeCompare(b.floorNames?.[0] || '', 'zh-Hant', {
+        numeric: true,
       });
+      if (fnCmp !== 0) return fnCmp;
+      return a.multiplier - b.multiplier;
     });
+  }, [activeDetailSheet?.cadRows, detailSort]);
 
   const allSourceOptions = useMemo(
     () =>
@@ -961,85 +999,227 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             (activeDetailSheet.mergedEquipmentRows?.length ?? 0) > 0 ? (
               <div className="space-y-3">
                 {activeDetailSheet.cadRows.length > 0 && (
-                  <div
-                    ref={detailTableWrapRef}
-                    onContextMenu={(e) => e.preventDefault()}
-                    className="no-select-touch space-y-2"
-                  >
-                    <div className="text-[11px] text-slate-400 px-1">
-                      💡 <strong className="text-sky-300">長按任一列 0.45 秒（或電腦雙擊）</strong>展開訊息泡泡調整「施作次數」與「計算公式」
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400">
+                      <span>
+                        點擊<strong className="text-sky-300">圖面編號</strong>可檢視分布位置與 2D 平面圖（點欄位標題可排序，依案場永久記憶）
+                      </span>
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-slate-500">排序：</span>
+                        <select
+                          aria-label="選擇明細排序欄位"
+                          value={detailSort.col}
+                          onChange={(e) =>
+                            applyDetailSort({
+                              col: e.target.value as BillingDetailSortCol,
+                              dir: detailSort.dir,
+                            })
+                          }
+                          className="rounded-lg bg-slate-900 border border-slate-700/80 px-2 py-1 text-[11px] font-bold text-slate-200 focus:outline-none focus:border-sky-400 cursor-pointer"
+                        >
+                          {BILLING_DETAIL_SORT_OPTIONS.map(([k, label]) => (
+                            <option key={k} value={k}>
+                              {k === 'totalMeasure' ? `總${activeDetailSheet.unit}` : label}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            applyDetailSort({
+                              col: detailSort.col,
+                              dir: detailSort.dir === 'asc' ? 'desc' : 'asc',
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-[11px] font-bold text-cyan-300 inline-flex items-center gap-1 cursor-pointer transition"
+                          title="切換升冪 / 降冪"
+                        >
+                          {detailSort.dir === 'asc' ? (
+                            <>
+                              <ArrowUp className="w-3 h-3" />
+                              升冪
+                            </>
+                          ) : (
+                            <>
+                              <ArrowDown className="w-3 h-3" />
+                              降冪
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
                     <div className="rounded-2xl border border-slate-800 bg-slate-950/85 overflow-hidden shadow-lg shadow-slate-950/30">
-                      <div className="overflow-x-auto">
+                      <div className="overflow-auto max-h-[72vh]">
                         <table className="w-full border-collapse text-xs">
                           <thead>
-                            <tr className="bg-slate-900/95 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
-                              <th className="sticky left-0 z-20 bg-slate-900 py-2.5 pl-3 pr-2 text-left font-bold text-slate-200 border-r border-slate-800/80 w-[84px] min-w-[84px] max-w-[84px]">
-                                圖面編號
-                              </th>
-                              <th className="sticky left-[84px] z-20 bg-slate-900 py-2.5 px-2.5 text-left font-bold text-slate-200 border-r border-slate-700/90 whitespace-nowrap">
-                                分類
-                              </th>
-                              <th className="py-2.5 px-2 text-right font-semibold">高</th>
-                              <th className="py-2.5 px-2 text-right font-semibold">寬</th>
-                              <th className="py-2.5 px-2 text-right font-semibold text-sky-300">
-                                單次尺寸
-                              </th>
-                              <th className="py-2.5 px-2 text-center font-semibold text-amber-300">
-                                次數
-                              </th>
-                              {activeDetailSheet.residentialUnits.map((u) => (
-                                <th
-                              key={u}
-                              className="py-2.5 px-2 text-center font-mono font-bold text-slate-200 bg-slate-900/70"
-                            >
-                              {u}
-                            </th>
-                          ))}
-                          <th className="py-2.5 px-2 text-center font-semibold text-slate-400">
-                            公設
-                          </th>
-                          <th className="py-2.5 px-2 text-center font-semibold text-violet-300">
-                            非標準層
-                          </th>
-                          <th className="py-2.5 px-2 text-right font-semibold text-slate-300">
-                            每層數
-                          </th>
-                          <th className="py-2.5 px-2 text-right font-semibold text-slate-400">
-                            樓層數
-                          </th>
-                          <th className="py-2.5 px-2 text-right font-bold text-slate-100">
-                            總數
-                          </th>
-                          <th className="py-2.5 pl-2 pr-3 text-right font-bold text-emerald-300">
-                            總{activeDetailSheet.unit}
-                          </th>
-                        </tr>
-                      </thead>
+                            <tr className="bg-slate-900 text-[11px] text-slate-400 border-b border-slate-800 whitespace-nowrap">
+                              {(() => {
+                                const renderSortIcon = (col: BillingDetailSortCol) => {
+                                  if (detailSort.col !== col) {
+                                    return <ArrowUpDown className="w-3 h-3 text-slate-600 shrink-0" />;
+                                  }
+                                  return detailSort.dir === 'asc' ? (
+                                    <ArrowUp className="w-3 h-3 text-cyan-300 shrink-0" />
+                                  ) : (
+                                    <ArrowDown className="w-3 h-3 text-cyan-300 shrink-0" />
+                                  );
+                                };
+                                return (
+                                  <>
+                                    <th className="sticky top-0 left-0 z-30 bg-slate-900 py-2.5 pl-3 pr-2 text-left font-bold text-slate-200 border-r border-slate-800/80 border-b border-slate-800 w-[104px] min-w-[104px] max-w-[104px]">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('code')}
+                                        className="inline-flex items-center gap-1 hover:text-cyan-200 cursor-pointer"
+                                      >
+                                        <span>圖面編號</span>
+                                        {renderSortIcon('code')}
+                                      </button>
+                                    </th>
+                                    <th className="sticky top-0 left-[104px] z-30 bg-slate-900 py-2.5 px-2.5 text-left font-bold text-slate-200 border-r border-slate-700/90 border-b border-slate-800 whitespace-nowrap">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('category')}
+                                        className="inline-flex items-center gap-1 hover:text-cyan-200 cursor-pointer"
+                                      >
+                                        <span>分類</span>
+                                        {renderSortIcon('category')}
+                                      </button>
+                                    </th>
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-right font-semibold border-b border-slate-800">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('height')}
+                                        className="inline-flex items-center gap-0.5 hover:text-cyan-200 cursor-pointer"
+                                      >
+                                        <span>高</span>
+                                        {renderSortIcon('height')}
+                                      </button>
+                                    </th>
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-right font-semibold border-b border-slate-800">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('width')}
+                                        className="inline-flex items-center gap-0.5 hover:text-cyan-200 cursor-pointer"
+                                      >
+                                        <span>寬</span>
+                                        {renderSortIcon('width')}
+                                      </button>
+                                    </th>
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-right font-semibold text-sky-300 border-b border-slate-800">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('singleSize')}
+                                        className="inline-flex items-center gap-0.5 hover:text-sky-200 cursor-pointer"
+                                      >
+                                        <span>單次尺寸</span>
+                                        {renderSortIcon('singleSize')}
+                                      </button>
+                                    </th>
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-center font-semibold text-amber-300 border-b border-slate-800">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('multiplier')}
+                                        className="inline-flex items-center gap-0.5 hover:text-amber-200 cursor-pointer"
+                                      >
+                                        <span>次數</span>
+                                        {renderSortIcon('multiplier')}
+                                      </button>
+                                    </th>
+                                    {activeDetailSheet.residentialUnits.map((u) => (
+                                      <th
+                                        key={u}
+                                        className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-center font-mono font-bold text-slate-200 border-b border-slate-800"
+                                      >
+                                        {u}
+                                      </th>
+                                    ))}
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-center font-semibold text-slate-400 border-b border-slate-800">
+                                      公設
+                                    </th>
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-center font-semibold text-violet-300 border-b border-slate-800">
+                                      非標準層
+                                    </th>
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-right font-semibold text-slate-300 border-b border-slate-800">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('perFloorCount')}
+                                        className="inline-flex items-center gap-0.5 hover:text-white cursor-pointer"
+                                      >
+                                        <span>每層數</span>
+                                        {renderSortIcon('perFloorCount')}
+                                      </button>
+                                    </th>
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-right font-semibold text-slate-400 border-b border-slate-800">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('floors')}
+                                        className="inline-flex items-center gap-0.5 hover:text-white cursor-pointer"
+                                      >
+                                        <span>樓層數</span>
+                                        {renderSortIcon('floors')}
+                                      </button>
+                                    </th>
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 px-2 text-right font-bold text-slate-100 border-b border-slate-800">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('totalQty')}
+                                        className="inline-flex items-center gap-0.5 hover:text-cyan-200 cursor-pointer"
+                                      >
+                                        <span>總數</span>
+                                        {renderSortIcon('totalQty')}
+                                      </button>
+                                    </th>
+                                    <th className="sticky top-0 z-20 bg-slate-900 py-2.5 pl-2 pr-3 text-right font-bold text-emerald-300 border-b border-slate-800">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleDetailSortCol('totalMeasure')}
+                                        className="inline-flex items-center gap-0.5 hover:text-emerald-200 cursor-pointer"
+                                      >
+                                        <span>總{activeDetailSheet.unit}</span>
+                                        {renderSortIcon('totalMeasure')}
+                                      </button>
+                                    </th>
+                                  </>
+                                );
+                              })()}
+                            </tr>
+                          </thead>
                       <tbody className="divide-y divide-slate-800/75">
-                        {activeDetailSheet.cadRows.map((r) => {
-                          const isPressing = pressingRuleRowKey === r.key;
-                          const lpHandlers = bindRuleLongPress(r.key, r);
+                        {sortedDetailCadRows.map((r) => {
+                          const floorLabel =
+                            r.isMultiFloorSplit && r.floorNames?.length
+                              ? r.floorNames.join('、')
+                              : '';
+                          const modalGroupLabel = r.floorGroupLabel
+                            ? floorLabel
+                              ? `${r.floorGroupLabel} · ${floorLabel}`
+                              : r.floorGroupLabel
+                            : floorLabel || undefined;
                           return (
                             <tr
                               key={r.key}
-                              {...lpHandlers}
-                              className={`no-select-touch cursor-pointer transition whitespace-nowrap ${
-                                isPressing
-                                  ? 'long-press-ring bg-sky-500/20'
-                                  : 'hover:bg-slate-900/65'
-                              }`}
+                              className="transition hover:bg-slate-900/65 whitespace-nowrap"
                             >
-                              <td
-                                className={`sticky left-0 z-10 py-2 pl-3 pr-2 border-r border-slate-800/80 font-mono font-extrabold text-white w-[84px] min-w-[84px] max-w-[84px] ${
-                                  isPressing ? 'bg-[#0e2238]' : 'bg-slate-950'
-                                }`}
-                              >
-                                <div className="flex flex-col leading-tight">
-                                  <span>{r.code}</span>
+                              <td className="sticky left-0 z-10 py-2 pl-3 pr-2 border-r border-slate-800/80 bg-slate-950 w-[104px] min-w-[104px] max-w-[104px]">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDetailDistModal({
+                                      code: r.code,
+                                      floorIds: r.floorIds,
+                                      groupLabel: modalGroupLabel,
+                                    })
+                                  }
+                                  title="點擊檢視分布位置明細與 2D 平面圖"
+                                  className="flex flex-col items-start leading-tight text-left cursor-pointer group max-w-full"
+                                >
+                                  <span className="font-mono font-extrabold text-white group-hover:text-cyan-300 group-hover:underline transition">
+                                    {r.code}
+                                  </span>
                                   {r.floorGroupLabel ? (
                                     <span
-                                      className="text-[9px] font-sans font-bold text-cyan-300 truncate max-w-[76px]"
+                                      className="text-[9px] font-sans font-bold text-cyan-300 truncate max-w-[88px]"
                                       title={r.floorGroupLabel}
                                     >
                                       ({r.floorGroupLabel})
@@ -1049,13 +1229,17 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                                       (局部客製)
                                     </span>
                                   ) : null}
-                                </div>
+                                  {floorLabel && (
+                                    <span
+                                      className="text-[9px] font-sans text-slate-400 truncate max-w-[88px]"
+                                      title={floorLabel}
+                                    >
+                                      {floorLabel}
+                                    </span>
+                                  )}
+                                </button>
                               </td>
-                              <td
-                                className={`sticky left-[84px] z-10 py-2 px-2.5 border-r border-slate-700/90 whitespace-nowrap ${
-                                  isPressing ? 'bg-[#0e2238]' : 'bg-slate-950'
-                                }`}
-                              >
+                              <td className="sticky left-[104px] z-10 py-2 px-2.5 border-r border-slate-700/90 bg-slate-950 whitespace-nowrap">
                                 <span
                                   className={`text-[10.5px] font-semibold px-2 py-0.5 rounded-full border whitespace-nowrap ${getCategoryBadgeClass(
                                     r.category,
@@ -2034,188 +2218,25 @@ export const BillingTab: React.FC<BillingTabProps> = ({
       )}
 
       {/* ================================================================ */}
-      {/* LONG-PRESS ANCHORED SPEECH-BUBBLE: MULTIPLIER & FORMULA          */}
+      {/* READ-ONLY DISTRIBUTION DETAIL + 2D HIGHLIGHT PREVIEW MODAL       */}
       {/* ================================================================ */}
-      {ruleModal && (() => {
-        const previewSingle = computeSingleAllocationMeasure(
-          ruleModal.row.width,
-          ruleModal.row.height,
-          ruleModal.nextPerimeterMode
-        );
-        const previewTotal = roundTo(
-          previewSingle * ruleModal.nextMultiplier * ruleModal.row.totalQty,
-          2
-        );
-        const modes: PerimeterMode[] = ['four_sides', 'three_sides', 'area_cai', 'count'];
-
-        return (
-          <AnchoredSpeechBubble
-            anchorX={ruleModal.anchorX}
-            anchorY={ruleModal.anchorY}
-            offsetY={16}
-            preferredWidth={320}
-            accent={ruleModal.row.isPerMarkerOverride ? 'amber' : 'sky'}
-            onClose={() => setRuleModal(null)}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0 space-y-0.5">
-                <div className="text-[10.5px] font-bold text-sky-400 truncate">
-                  調整次數與計算公式 · {ruleModal.billingItemName}
-                </div>
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="font-mono text-sm font-extrabold text-white">
-                    {ruleModal.row.code}
-                  </span>
-                  {ruleModal.row.floorGroupLabel && (
-                    <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-400/40">
-                      {ruleModal.row.floorGroupLabel}
-                    </span>
-                  )}
-                  {ruleModal.row.isPerMarkerOverride && (
-                    <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                      局部客製
-                    </span>
-                  )}
-                  <span
-                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
-                      ruleModal.row.category,
-                      customCategories
-                    )}`}
-                  >
-                    {ruleModal.row.category}
-                  </span>
-                </div>
-                <div className="text-[10.5px] text-slate-400 font-mono">
-                  寬 {ruleModal.row.width.toFixed(2)}m × 高 {ruleModal.row.height.toFixed(2)}m ·{' '}
-                  {ruleModal.row.totalQty} 處
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setRuleModal(null)}
-                aria-label="關閉次數與公式泡泡"
-                className="p-1 rounded-lg bg-slate-800 text-slate-400 hover:text-white shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            {/* 1. Multiplier Selector */}
-            <div className="space-y-1">
-              <label className="text-[11px] font-bold text-slate-200">施作次數</label>
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setRuleModal({ ...ruleModal, nextMultiplier: 1 })}
-                  className={`py-2 px-1.5 rounded-xl border text-[11px] font-extrabold transition ${
-                    ruleModal.nextMultiplier === 1
-                      ? 'bg-sky-500 text-slate-950 border-sky-400 shadow'
-                      : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
-                  }`}
-                >
-                  ×1（單面）
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRuleModal({ ...ruleModal, nextMultiplier: 2 })}
-                  className={`py-2 px-1.5 rounded-xl border text-[11px] font-extrabold transition ${
-                    ruleModal.nextMultiplier === 2
-                      ? 'bg-amber-400 text-slate-950 border-amber-300 shadow'
-                      : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
-                  }`}
-                >
-                  ×2（雙面）
-                </button>
-                <div className="flex items-center rounded-xl bg-slate-950 border border-slate-700 px-2">
-                  <span className="text-[11px] text-slate-400 mr-1">×</span>
-                  <NumericInput
-                    min={0}
-                    aria-label="自訂施作次數"
-                    value={ruleModal.nextMultiplier}
-                    onValueChange={(v) =>
-                      setRuleModal({ ...ruleModal, nextMultiplier: v })
-                    }
-                    className="w-full bg-transparent text-center font-mono text-xs font-bold text-white focus:outline-none"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* 2. Perimeter Formula Selector */}
-            <div className="space-y-1">
-              <label className="text-[11px] font-bold text-slate-200">計算公式</label>
-              <div className="grid grid-cols-1 gap-1">
-                {modes.map((m) => {
-                  const active = ruleModal.nextPerimeterMode === m;
-                  const singleVal = computeSingleAllocationMeasure(
-                    ruleModal.row.width,
-                    ruleModal.row.height,
-                    m
-                  );
-                  return (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setRuleModal({ ...ruleModal, nextPerimeterMode: m })}
-                      className={`px-2.5 py-2 rounded-lg border text-[11px] font-bold flex items-center justify-between transition ${
-                        active
-                          ? 'bg-sky-500/20 border-sky-400 text-sky-100'
-                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
-                      }`}
-                    >
-                      <span>{PERIMETER_MODE_LABELS[m]}</span>
-                      <span className="font-mono text-sky-300">單次 {singleVal}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Live Formula Subtotal Preview */}
-            <div className="rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 flex items-center justify-between text-[11px]">
-              <span className="text-slate-400 font-mono">
-                {previewSingle} × {ruleModal.nextMultiplier}次 × {ruleModal.row.totalQty}處
-              </span>
-              <span className="font-mono text-xs font-extrabold text-emerald-300">
-                ＝ {previewTotal.toLocaleString()} {ruleModal.billingItemUnit}
-              </span>
-            </div>
-
-            {/* Actions */}
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setRuleModal(null)}
-                className="py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onUpdateAllocationRule({
-                    billingItemId: ruleModal.billingItemId,
-                    billingItemName: ruleModal.billingItemName,
-                    code: ruleModal.row.code,
-                    isPerMarkerOverride: Boolean(ruleModal.row.isPerMarkerOverride),
-                    overrideMarkerIds: ruleModal.row.overrideMarkerIds,
-                    floorGroupId: ruleModal.row.floorGroupId,
-                    floorGroupLabel: ruleModal.row.floorGroupLabel,
-                    oldPerimeterMode: ruleModal.row.perimeterMode,
-                    oldMultiplier: ruleModal.row.multiplier,
-                    nextPerimeterMode: ruleModal.nextPerimeterMode,
-                    nextMultiplier: ruleModal.nextMultiplier,
-                  });
-                  setRuleModal(null);
-                }}
-                className="py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold"
-              >
-                套用並即時重算
-              </button>
-            </div>
-          </AnchoredSpeechBubble>
-        );
-      })()}
+      {detailDistModal && (
+        <CodeDistributionModal
+          code={detailDistModal.code}
+          floorIds={detailDistModal.floorIds}
+          groupLabel={detailDistModal.groupLabel}
+          standardFloor={standardFloor}
+          standardFloors={standardFloors}
+          nonStandardFloors={nonStandardFloors}
+          scheduleDict={scheduleDict}
+          billingItems={billingItems}
+          unitsList={unitsList}
+          customCategories={customCategories}
+          allCategories={allCategories}
+          spaceBases={computed.space_bases}
+          onClose={() => setDetailDistModal(null)}
+        />
+      )}
 
       {/* ================================================================ */}
       {/* CONFIRMATION MODAL FOR SWITCHING BUILDER QUOTE TEMPLATE          */}

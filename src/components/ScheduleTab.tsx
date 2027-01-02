@@ -26,8 +26,8 @@ import {
 } from 'lucide-react';
 import type { DimensionCheckResponse } from '../types/audit';
 import { AuditCropPreview, resolveCropImageSrc } from './AuditCropPreview';
+import { CodeDistributionModal, type DetailFilterMode } from './CodeDistributionModal';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
-import { FloorPlanTab } from './FloorPlanTab';
 import { QuoteAllocationsEditor } from './QuoteAllocationsEditor';
 import type {
   AiAuditDecision,
@@ -40,11 +40,12 @@ import type {
   MatrixRow,
   ScheduleEntry,
   ScheduleFloorGroup,
+  TableSortPref,
 } from '../types/project';
 import { formatBillingDisplayName } from '../utils/billingSources';
 import { getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
 import { findScheduleEntry, normalizeCode, splitSuffixedCode } from '../utils/codeUtils';
-import { clearBrowserSelection, useLongPressManager } from '../utils/useLongPress';
+import { clearBrowserSelection } from '../utils/useLongPress';
 import {
   buildDefaultAllocationsForCategory,
   computeSingleAllocationMeasure,
@@ -57,8 +58,6 @@ import {
   getCategoryBadgeClass,
   isDefaultCategory,
 } from '../utils/categories';
-
-type DetailFilterMode = 'all' | 'ignored' | 'active';
 
 interface MarkerOccurrence {
   floorId: string;
@@ -140,6 +139,8 @@ interface ScheduleTabProps {
     plan: Array<{ fromCode: string; toCode: string; action: 'merge' | 'rename' }>
   ) => void;
   lastEditedRowId?: string;
+  savedSort?: TableSortPref;
+  onChangeSort?: (sort: TableSortPref) => void;
   engineBaseUrl?: string;
 }
 
@@ -205,6 +206,31 @@ interface AiAuditCellInfo {
   cropImageUrl?: string | null;
 }
 
+const VALID_SCHEDULE_SORT_COLS = new Set<ScheduleColKey>([
+  'code',
+  'category',
+  'allocItems',
+  'dimensions',
+  'aiAudit',
+  'singleMeasure',
+  'counts',
+  'totalMeasure',
+]);
+
+function normalizeScheduleSort(pref?: TableSortPref): {
+  col: ScheduleColKey;
+  dir: 'asc' | 'desc';
+} {
+  if (
+    pref &&
+    VALID_SCHEDULE_SORT_COLS.has(pref.col as ScheduleColKey) &&
+    (pref.dir === 'asc' || pref.dir === 'desc')
+  ) {
+    return { col: pref.col as ScheduleColKey, dir: pref.dir };
+  }
+  return { col: 'code', dir: 'asc' };
+}
+
 export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   scheduleDict,
   matrixRows,
@@ -239,6 +265,8 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   onBatchDeleteEntries,
   onCleanupSuffixedCodes,
   lastEditedRowId,
+  savedSort,
+  onChangeSort,
   engineBaseUrl = '',
 }) => {
   const [search, setSearch] = useState('');
@@ -247,7 +275,19 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   const [sortConfig, setSortConfig] = useState<{
     col: ScheduleColKey;
     dir: 'asc' | 'desc';
-  }>({ col: 'code', dir: 'asc' });
+  }>(() => normalizeScheduleSort(savedSort));
+
+  useEffect(() => {
+    const next = normalizeScheduleSort(savedSort);
+    setSortConfig((prev) =>
+      prev.col === next.col && prev.dir === next.dir ? prev : next
+    );
+  }, [savedSort?.col, savedSort?.dir]);
+
+  const applySortConfig = (next: { col: ScheduleColKey; dir: 'asc' | 'desc' }) => {
+    setSortConfig(next);
+    onChangeSort?.(next);
+  };
   const [selectedCodes, setSelectedCodes] = useState<Set<string> | null>(null);
   const [selectedCategories, setSelectedCategories] = useState<Set<string> | null>(null);
   const [selectedAllocItems, setSelectedAllocItems] = useState<Set<string> | null>(null);
@@ -308,19 +348,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     isEditingExisting: boolean;
     showAllFloors: boolean;
   } | null>(null);
-  const [preview2DModal, setPreview2DModal] = useState<{
-    floorId: string;
-    code: string;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!preview2DModal) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPreview2DModal(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [preview2DModal]);
   const [aiAuditPopover, setAiAuditPopover] = useState<{
     code: string;
     top: number;
@@ -329,28 +356,10 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     height: number;
     info: AiAuditCellInfo;
   } | null>(null);
-  const [codeMenu, setCodeMenu] = useState<{
-    entry: ScheduleEntry;
-    top: number;
-    left: number;
-  } | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<{
     entry: ScheduleEntry;
     markerCount: number;
   } | null>(null);
-  const { pressingKey: pressingCodeKey, bindLongPress: bindCodeLongPress } =
-    useLongPressManager<ScheduleEntry>(
-      (entry, anchor) => {
-        const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
-        const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-        const menuW = 148;
-        const menuH = 96;
-        const left = Math.max(8, Math.min(anchor.clientX, vw - menuW - 8));
-        const top = Math.max(8, Math.min(anchor.clientY + 6, vh - menuH - 8));
-        setCodeMenu({ entry, top, left });
-      },
-      { durationMs: 450, moveTolerancePx: 9 }
-    );
   const frozenThRefs = useRef<
     Partial<Record<'code' | 'category' | 'allocItems', HTMLTableCellElement | null>>
   >({});
@@ -742,16 +751,15 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   }, [dimensionAuditResult, scheduleDict, engineBaseUrl]);
 
   useEffect(() => {
-    if (!aiAuditPopover && !codeMenu) return;
+    if (!aiAuditPopover) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setAiAuditPopover(null);
-        setCodeMenu(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [aiAuditPopover, codeMenu]);
+  }, [aiAuditPopover]);
 
   // Unique filter option lists derived from scheduleDict
   const { codeOptions, categoryOptions, allocItemOptions } = useMemo(() => {
@@ -1904,24 +1912,27 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                 </td>
               )}
 
-              {/* 1. 編號 (dynamic sticky freeze + review toggle + floor-group badge + 0.45s long-press menu) */}
+              {/* 1. 編號 (dynamic sticky freeze + review toggle + floor-group badge + single-click distribution/2D modal) */}
               {visibleCols.code && (
                 <td
-                  {...bindCodeLongPress(entry.code, entry)}
                   style={{
-                    ...NO_SELECT_STYLE,
                     left: frozenLeftMap.code,
                   }}
-                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top select-none cursor-pointer ${
-                    pressingCodeKey === entry.code ? 'bg-amber-500/25' : stickyBg
-                  } ${
+                  onClick={() => {
+                    setDetailModal({
+                      code: entry.code,
+                      filter: 'all',
+                      ...(group ? { floorIds: group.floorIds, groupLabel: group.label } : {}),
+                    });
+                  }}
+                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top cursor-pointer hover:bg-slate-900/75 transition-colors ${stickyBg} ${
                     row.reviewed ? 'border-l-2 border-l-emerald-400/80' : ''
                   } ${
                     lastFrozenCol === 'code'
                       ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
                       : 'border-r border-slate-800/70'
                   }`}
-                  title="長按編號可隱藏或刪除"
+                  title="點擊編號檢視分布位置明細與 2D 平面圖"
                 >
                   <div className="min-h-6 flex items-start gap-1 max-w-[162px]">
                     <button
@@ -2602,7 +2613,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setSortConfig({ col: headerMenu.col, dir: 'asc' });
+                    applySortConfig({ col: headerMenu.col, dir: 'asc' });
                     setHeaderMenu(null);
                   }}
                   className={`w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 transition ${
@@ -2617,7 +2628,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setSortConfig({ col: headerMenu.col, dir: 'desc' });
+                    applySortConfig({ col: headerMenu.col, dir: 'desc' });
                     setHeaderMenu(null);
                   }}
                   className={`w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 transition ${
@@ -2713,202 +2724,26 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           document.body
         )}
 
-      {/* Modal: Per-Code Distribution Detail (全案 / 忽略 / 實際總數) */}
-      {detailModal && (() => {
-        const normModalCode = normalizeCode(detailModal.code) || detailModal.code;
-        const entry = findScheduleEntry(scheduleDict, detailModal.code)?.entry;
-        const floorFilterSet = detailModal.floorIds ? new Set(detailModal.floorIds) : null;
-        const occs = (occurrencesByCode[normModalCode] || []).filter(
-          (o) => !floorFilterSet || floorFilterSet.has(o.floorId)
-        );
-        const usage = floorFilterSet
-          ? occs.reduce(
-              (acc, o) => {
-                acc.totalQty += o.multiplier;
-                if (o.ignored) acc.ignoredQty += o.multiplier;
-                else acc.activeQty += o.multiplier;
-                return acc;
-              },
-              { totalQty: 0, ignoredQty: 0, activeQty: 0, totalM: 0, cai: 0 }
-            )
-          : usageByCode[normModalCode] || {
-              totalQty: 0,
-              ignoredQty: 0,
-              activeQty: 0,
-              totalM: 0,
-              cai: 0,
-            };
-        const filteredOccs = occs.filter((o) => {
-          if (detailModal.filter === 'ignored') return o.ignored;
-          if (detailModal.filter === 'active') return !o.ignored;
-          return true;
-        });
-
-        return (
-          <div
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-            onClick={() => setDetailModal(null)}
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full sm:max-w-xl rounded-t-3xl sm:rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl max-h-[88vh] flex flex-col overflow-hidden"
-            >
-              {/* Modal Header */}
-              <div className="px-5 py-4 border-b border-slate-800 flex items-start justify-between gap-3">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono text-base font-extrabold text-white">
-                      {detailModal.code}
-                    </span>
-                    {detailModal.groupLabel && (
-                      <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/45 text-[10px] font-bold text-cyan-200">
-                        {detailModal.groupLabel}
-                      </span>
-                    )}
-                    <span className="text-sm font-bold text-slate-300">分布位置明細</span>
-                    {entry && (
-                      <span
-                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getCategoryBadgeClass(
-                          entry.category,
-                          customCategories
-                        )}`}
-                      >
-                        {entry.category}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-slate-400">
-                    {entry?.label || '門窗項目'} · 全案 {usage.totalQty} 樘（忽略{' '}
-                    {usage.ignoredQty} / 實際計入 {usage.activeQty}）
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setDetailModal(null)}
-                  className="p-2 rounded-xl bg-slate-800 text-slate-400 hover:text-white shrink-0"
-                  aria-label="關閉分布位置明細"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Filter Tabs */}
-              <div className="px-5 py-2.5 border-b border-slate-800 bg-slate-950/60 flex items-center gap-1.5">
-                {(
-                  [
-                    { id: 'all', label: `全部 (${usage.totalQty})` },
-                    { id: 'ignored', label: `僅看忽略 (${usage.ignoredQty})` },
-                    { id: 'active', label: `實際計入 (${usage.activeQty})` },
-                  ] as const
-                ).map((tab) => {
-                  const active = detailModal.filter === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setDetailModal({ ...detailModal, filter: tab.id })}
-                      className={`px-3 py-1.5 rounded-full text-xs font-bold border transition ${
-                        active
-                          ? 'bg-sky-500 text-slate-950 border-sky-400'
-                          : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Occurrences List */}
-              <div className="p-4 space-y-2 overflow-y-auto flex-1 safe-bottom">
-                {filteredOccs.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-slate-800 py-10 text-center text-xs text-slate-500">
-                    {detailModal.filter === 'ignored'
-                      ? '目前沒有被忽略的位置'
-                      : '此篩選條件下無分布位置'}
-                  </div>
-                ) : (
-                  filteredOccs.map((occ) => (
-                    <div
-                      key={`${occ.floorId}_${occ.markerId}`}
-                      className={`rounded-xl border p-3 flex flex-wrap items-center justify-between gap-2.5 transition ${
-                        occ.ignored
-                          ? 'bg-rose-950/15 border-rose-500/35'
-                          : 'bg-slate-950/80 border-slate-800'
-                      }`}
-                    >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-xs font-bold text-slate-100">
-                            {occ.floorName}
-                          </span>
-                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 font-bold">
-                            ×{occ.multiplier} 層
-                          </span>
-                          <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-white">
-                            {occ.unit}
-                          </span>
-                          <span
-                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                              occ.ignored
-                                ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                                : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                            }`}
-                          >
-                            {occ.ignored ? '已忽略' : '實際計入'}
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-slate-500 font-mono">
-                          座標 ({Math.round(occ.x)}, {Math.round(occ.y)}) · 折合 {occ.multiplier} 樘
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onToggleMarkerIgnored(occ.floorId, occ.markerId, !occ.ignored)
-                          }
-                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border inline-flex items-center gap-1 transition ${
-                            occ.ignored
-                              ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-500/45 text-emerald-200'
-                              : 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-200'
-                          }`}
-                        >
-                          {occ.ignored ? (
-                            <>
-                              <Eye className="w-3.5 h-3.5" />
-                              還原
-                            </>
-                          ) : (
-                            <>
-                              <EyeOff className="w-3.5 h-3.5" />
-                              忽略
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPreview2DModal({
-                              floorId: occ.floorId,
-                              code: detailModal.code,
-                            });
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-bold inline-flex items-center gap-1 transition cursor-pointer"
-                        >
-                          <MapPin className="w-3.5 h-3.5" />
-                          2D 檢視
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          </div>
-        );
-      })()}
+      {/* Modal: Per-Code Distribution Detail (全案 / 忽略 / 實際總數) + pure 2D preview */}
+      {detailModal && (
+        <CodeDistributionModal
+          code={detailModal.code}
+          initialFilter={detailModal.filter}
+          floorIds={detailModal.floorIds}
+          groupLabel={detailModal.groupLabel}
+          standardFloor={standardFloor}
+          standardFloors={standardFloors}
+          nonStandardFloors={nonStandardFloors}
+          scheduleDict={scheduleDict}
+          billingItems={billingItems}
+          unitsList={unitsList}
+          customCategories={customCategories}
+          allCategories={allCategories}
+          spaceBases={spaceBases}
+          onToggleMarkerIgnored={onToggleMarkerIgnored}
+          onClose={() => setDetailModal(null)}
+        />
+      )}
 
       {/* Modal: Quick Switch Category for a Schedule Code (or specific FloorGroup) */}
       {catPickerTarget &&
@@ -3349,62 +3184,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
             document.body
           );
         })()}
-
-      {/* Portal Menu: 編號欄長按選單（隱藏 / 刪除） */}
-      {codeMenu &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <>
-            <div
-              className="fixed inset-0 z-[70]"
-              onClick={() => setCodeMenu(null)}
-            />
-            <div
-              style={{ top: codeMenu.top, left: codeMenu.left }}
-              onClick={(e) => e.stopPropagation()}
-              className="fixed z-[80] w-[148px] rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-1.5 space-y-1 text-xs"
-            >
-              <div className="px-2 py-1 text-[10.5px] font-mono font-bold text-slate-400 border-b border-slate-800">
-                {codeMenu.entry.code}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = codeMenu.entry;
-                  setCodeMenu(null);
-                  onToggleHideCode?.(target.code, true);
-                }}
-                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-slate-800 text-slate-200 font-semibold flex items-center gap-2 transition text-left"
-              >
-                <EyeOff className="w-3.5 h-3.5 text-slate-400" />
-                隱藏
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = codeMenu.entry;
-                  const targetNorm = normalizeCode(target.code) || target.code;
-                  const allFls = [standardFloor, ...nonStandardFloors];
-                  let count = 0;
-                  for (const fl of allFls) {
-                    for (const m of fl.markers) {
-                      if ((normalizeCode(m.code) || m.code) === targetNorm) {
-                        count += 1;
-                      }
-                    }
-                  }
-                  setCodeMenu(null);
-                  setDeleteConfirm({ entry: target, markerCount: count });
-                }}
-                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-rose-500/20 text-rose-300 font-bold flex items-center gap-2 transition text-left"
-              >
-                <Trash2 className="w-3.5 h-3.5 text-rose-400" />
-                刪除
-              </button>
-            </div>
-          </>,
-          document.body
-        )}
 
       {/* Modal: 刪除編號二次確認與平面圖殘留標點檢查 */}
       <ConfirmDeleteModal
@@ -4618,67 +4397,6 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           document.body
         )}
 
-      {/* Modal: 純 2D 平面圖高亮預覽（不跳轉頁面、不顯示工具列與下方表） */}
-      {preview2DModal &&
-        typeof document !== 'undefined' &&
-        (() => {
-          const allFls = [
-            ...(standardFloors && standardFloors.length > 0
-              ? standardFloors
-              : [standardFloor]),
-            ...nonStandardFloors,
-          ];
-          const targetFloor = allFls.find((f) => f.id === preview2DModal.floorId);
-          if (!targetFloor) return null;
-          return createPortal(
-            <div
-              className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 backdrop-blur-sm p-2 sm:p-4"
-              onClick={() => setPreview2DModal(null)}
-            >
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="w-full max-w-6xl rounded-2xl bg-slate-950 border border-slate-700/90 shadow-2xl overflow-hidden flex flex-col"
-              >
-                <div className="px-4 py-2.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
-                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                    <span className="text-sm font-extrabold text-white truncate">
-                      {targetFloor.name}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-700/80 font-mono text-[11px] font-bold text-sky-300 whitespace-nowrap">
-                      ×{targetFloor.multiplier} 層
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 font-mono text-[11px] font-extrabold text-amber-200 whitespace-nowrap">
-                      高亮：{preview2DModal.code}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setPreview2DModal(null)}
-                    aria-label="關閉 2D 平面圖預覽"
-                    className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white shrink-0 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-                <FloorPlanTab
-                  key={`${targetFloor.id}_${preview2DModal.code}`}
-                  floor={targetFloor}
-                  unitsList={unitsList}
-                  scheduleDict={scheduleDict}
-                  billingItems={billingItems}
-                  customCategories={customCategories}
-                  allCategories={allCategories}
-                  spaceBases={spaceBases}
-                  initialHighlightCode={preview2DModal.code}
-                  onUpdateFloor={() => {}}
-                  onAddUnit={() => {}}
-                  previewOnly
-                />
-              </div>
-            </div>,
-            document.body
-          );
-        })()}
     </div>
   );
 };
