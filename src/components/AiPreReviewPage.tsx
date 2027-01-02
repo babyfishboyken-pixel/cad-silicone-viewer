@@ -404,7 +404,7 @@ export const AiPreReviewPage: React.FC<AiPreReviewPageProps> = ({
   };
 
   const handleCopyPrompt = async (modeId: string, prefix: string) => {
-    const text = `${prefix}${projectName}`;
+    const text = `${prefix}${projectName}（請全程用白話中文說明，不要出現程式英文代碼，保留門窗與樓層編號即可）`;
     try {
       await navigator.clipboard.writeText(text);
       setCopiedPromptId(modeId);

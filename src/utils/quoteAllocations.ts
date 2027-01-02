@@ -353,22 +353,12 @@ const SOURCE_KEY_ALLOCATION_RULES: Record<string, SourceKeyAllocationRule[]> = {
   ],
 };
 
-function hasSeparateDryWetWindowItems(billingItems: BillingItemConfig[]): boolean {
-  const dryItem = billingItems.find(
-    (b) =>
-      b.enabled &&
-      b.kind.startsWith('cad_') &&
-      Array.isArray(b.source_keys) &&
-      (b.source_keys.includes('room_win_ext_m') || b.source_keys.includes('room_win_int_m'))
+export function isAutoWetSpaceOverride(allocs?: QuoteAllocation[]): boolean {
+  return (
+    Array.isArray(allocs) &&
+    allocs.length > 0 &&
+    allocs.every((a) => typeof a?.id === 'string' && a.id.startsWith('wet_'))
   );
-  const wetItem = billingItems.find(
-    (b) =>
-      b.enabled &&
-      b.kind.startsWith('cad_') &&
-      Array.isArray(b.source_keys) &&
-      (b.source_keys.includes('toilet_win_ext_m') || b.source_keys.includes('toilet_win_int_m'))
-  );
-  return Boolean(dryItem && wetItem && dryItem.id !== wetItem.id);
 }
 
 /**
@@ -583,52 +573,38 @@ export function applyDefaultAllocationsToWorkspace(
   const updateFloorMarkers = (fl: FloorPlanData): FloorPlanData => ({
     ...fl,
     markers: fl.markers.map((m) => {
-      if (!overwrite && Array.isArray(m.override_quote_allocations)) {
-        return m;
+      let cleaned = m;
+      if (isAutoWetSpaceOverride(m.override_quote_allocations)) {
+        const copy = { ...m };
+        delete copy.override_quote_allocations;
+        cleaned = copy;
       }
-      const entry = findScheduleEntry(nextSchedule, m.code)?.entry;
+      if (!overwrite && Array.isArray(cleaned.override_quote_allocations)) {
+        return cleaned;
+      }
+      const entry = findScheduleEntry(nextSchedule, cleaned.code)?.entry;
       const fg = findScheduleFloorGroup(entry, fl.id);
       const baseCat = fg?.category ?? entry?.category ?? '落地窗、房間窗';
-      const effCat = m.override_category ?? baseCat;
-      if (m.override_category && entry && m.override_category !== baseCat) {
+      const effCat = cleaned.override_category ?? baseCat;
+      if (cleaned.override_category && entry && cleaned.override_category !== baseCat) {
         return {
-          ...m,
+          ...cleaned,
           override_quote_allocations: buildDefaultAllocationsForCategory(
             effCat,
             state.billing_items,
             {
-              isWetZone: isMarkerInWetSpace(m, fl),
-              codePrefix: `m_${m.id}`,
+              isWetZone: isScheduleEntryWetZone({ ...entry, category: effCat }),
+              codePrefix: `m_${cleaned.id}`,
             }
           ),
         };
       }
-      if (
-        !fg &&
-        !hasSeparateDryWetWindowItems(state.billing_items) &&
-        (effCat === '落地窗、房間窗' || effCat === '工作陽台二次窗') &&
-        entry &&
-        !isScheduleEntryWetZone(entry) &&
-        isMarkerInWetSpace(m, fl)
-      ) {
-        return {
-          ...m,
-          override_quote_allocations: buildDefaultAllocationsForCategory(
-            effCat,
-            state.billing_items,
-            {
-              isWetZone: true,
-              codePrefix: `wet_${m.id}`,
-            }
-          ),
-        };
-      }
-      if (overwrite && m.override_quote_allocations) {
-        const copy = { ...m };
+      if (overwrite && cleaned.override_quote_allocations) {
+        const copy = { ...cleaned };
         delete copy.override_quote_allocations;
         return copy;
       }
-      return m;
+      return cleaned;
     }),
   });
 
