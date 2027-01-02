@@ -4,6 +4,8 @@ import type {
   BathroomMarker,
   BillingItemConfig,
   BillingItemSheetData,
+  CadNonCadTargetWarning,
+  CadUnitMismatchWarning,
   ComputedBillingRow,
   ComputedCadMetrics,
   ComputedProjectResult,
@@ -16,7 +18,10 @@ import type {
   FloorPlanData,
   MatrixRow,
   MergedEquipmentRow,
+  MultiTargetMergeWarning,
   ScheduleEntry,
+  UnmountedCadCodeWarning,
+  UnmountedEquipmentWarning,
   WorkspaceState,
 } from '../types/project';
 import { getBillingSourceValue } from './billingSources';
@@ -29,6 +34,7 @@ import {
   computeSingleAllocationMeasure,
   findScheduleFloorGroup,
   getEffectiveMarkerAllocations,
+  isPerimeterModeCompatibleWithUnit,
 } from './quoteAllocations';
 import { isMergedEquipmentItem } from './quoteTemplates';
 
@@ -239,27 +245,45 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   let autoTotalUnits = 0;
   let autoTotalBaths = nonStdTotalBaths;
   let unitBathDistribution: Record<string, number> = {};
+  const unitBathTotals: Record<string, number> = {};
+  const unitPresenceTotals: Record<string, number> = {};
   let toiletDoorsPerStdFloor = 0;
 
   if (enabledStdFloors.length === 1) {
     const primaryStats = stdStatsMap.get(enabledStdFloors[0].id)!;
     bathsPerStdFloor = primaryStats.bathsPerFloor;
     unitBathDistribution = primaryStats.unitBathDistribution;
+    for (const [u, cnt] of Object.entries(primaryStats.unitBathDistribution)) {
+      unitBathTotals[u] = cnt * autoStdFloors;
+    }
+    for (const u of primaryStats.residentialUnitsSet) {
+      unitPresenceTotals[u] = autoStdFloors;
+    }
     toiletDoorsPerStdFloor = primaryStats.toiletDoorsPerFloor;
     autoUnitsPerFloor = Math.max(1, primaryStats.residentialUnitsSet.size);
     autoTotalUnits = autoUnitsPerFloor * autoStdFloors;
     autoTotalBaths = bathsPerStdFloor * autoStdFloors + nonStdTotalBaths;
   } else if (enabledStdFloors.length > 1) {
-    const primaryStats = stdStatsMap.get(enabledStdFloors[0].id)!;
-    unitBathDistribution = primaryStats.unitBathDistribution;
-    toiletDoorsPerStdFloor = primaryStats.toiletDoorsPerFloor;
+    // [Y7] Aggregate bath & unit distributions across ALL enabled standard floors weighted by multiplier
     let stdTotalBaths = 0;
+    let stdToiletDoors = 0;
     for (const fl of enabledStdFloors) {
       const st = stdStatsMap.get(fl.id)!;
       const mult = Math.max(0, fl.multiplier);
       autoTotalUnits += Math.max(1, st.residentialUnitsSet.size) * mult;
       stdTotalBaths += st.bathsPerFloor * mult;
+      stdToiletDoors += st.toiletDoorsPerFloor * mult;
+      for (const [u, cnt] of Object.entries(st.unitBathDistribution)) {
+        unitBathTotals[u] = (unitBathTotals[u] || 0) + (Number(cnt) || 0) * mult;
+      }
+      for (const u of st.residentialUnitsSet) {
+        unitPresenceTotals[u] = (unitPresenceTotals[u] || 0) + mult;
+      }
     }
+    for (const [u, total] of Object.entries(unitBathTotals)) {
+      unitBathDistribution[u] = autoStdFloors > 0 ? roundTo(total / autoStdFloors, 2) : 0;
+    }
+    toiletDoorsPerStdFloor = autoStdFloors > 0 ? roundTo(stdToiletDoors / autoStdFloors, 2) : 0;
     autoUnitsPerFloor = autoStdFloors > 0 ? roundTo(autoTotalUnits / autoStdFloors, 2) : 1;
     bathsPerStdFloor = autoStdFloors > 0 ? roundTo(stdTotalBaths / autoStdFloors, 2) : 0;
     autoTotalBaths = stdTotalBaths + nonStdTotalBaths;
@@ -421,6 +445,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         intEach = perim3;
         metrics.balcony_door_cnt += floorMult;
         metrics.alum_exterior_m += extEach * floorMult;
+        metrics.alum_interior_m += intEach * floorMult;
         metrics.balcony_door_ext_m += perim3 * floorMult;
         metrics.balcony_door_int_m += perim3 * floorMult;
         metrics.bath_kitchen_m += perim3 * floorMult;
@@ -648,8 +673,16 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   const billing_items: ComputedBillingRow[] = [];
 
   // Pre-collect enabled equipment items in merge mode (custom Step 5 equipment defaults to merge)
+  const knownBillingItemIds = new Set(state.billing_items.map((b) => b.id));
   const billingByIdMap = new Map(state.billing_items.map((b) => [b.id, b]));
   const mergedEquipmentByTarget = new Map<string, MergedEquipmentRow[]>();
+  const cad_unit_mismatches: CadUnitMismatchWarning[] = [];
+  const cadMismatchSeen = new Set<string>();
+  const cad_non_cad_target_warnings: CadNonCadTargetWarning[] = [];
+  const cadNonCadSeen = new Set<string>();
+  const multi_target_merge_warnings: MultiTargetMergeWarning[] = [];
+  const unmounted_equipment_warnings: UnmountedEquipmentWarning[] = [];
+
   for (const item of state.billing_items) {
     if (!item.enabled || !isMergedEquipmentItem(item)) {
       continue;
@@ -658,27 +691,80 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     const customNote = getCustomEquipmentNote(item.note);
     const baseFormulaLabel =
       customNote || describeEquipmentFormula(item, space_bases, formula_scope, matrix_rows);
-    const uniqueTargets = new Set(
-      (item.target_billing_item_ids || []).map((id) => String(id || '').trim()).filter(Boolean)
+    const uniqueTargetIds = Array.from(
+      new Set(
+        (item.target_billing_item_ids || []).map((id) => String(id || '').trim()).filter(Boolean)
+      )
     );
-    for (const targetId of uniqueTargets) {
-      const targetItem = billingByIdMap.get(targetId);
-      const mismatch = Boolean(
-        targetItem && !areBillingUnitsCompatible(item.unit, targetItem.unit)
-      );
-      const mergedRow: MergedEquipmentRow = {
-        id: item.id,
-        name: item.name,
-        formulaLabel: baseFormulaLabel,
-        totalQty: evalRow.raw_qty,
-        unit: item.unit,
-        ...(mismatch && targetItem
-          ? { unitMismatch: true, targetUnit: targetItem.unit }
-          : {}),
-      };
-      const list = mergedEquipmentByTarget.get(targetId) || [];
-      list.push(mergedRow);
-      mergedEquipmentByTarget.set(targetId, list);
+    const validEnabledTargets = uniqueTargetIds
+      .map((id) => billingByIdMap.get(id))
+      .filter((t): t is BillingItemConfig => Boolean(t && t.enabled));
+
+    if (validEnabledTargets.length === 0) {
+      if (evalRow.raw_qty > 0) {
+        unmounted_equipment_warnings.push({
+          equipmentId: item.id,
+          equipmentName: item.name,
+          qty: evalRow.raw_qty,
+          unit: item.unit,
+        });
+      }
+      continue;
+    }
+
+    // [Y7] Single-target merge enforcement: prevent double-billing even on legacy multi-select snapshots
+    if (validEnabledTargets.length > 1) {
+      multi_target_merge_warnings.push({
+        equipmentId: item.id,
+        equipmentName: item.name,
+        targetIds: validEnabledTargets.map((t) => t.id),
+        targetNames: validEnabledTargets.map((t) => t.name),
+      });
+    }
+    const targetItem = validEnabledTargets[0];
+    const mismatch = !areBillingUnitsCompatible(item.unit, targetItem.unit);
+    const mergedRow: MergedEquipmentRow = {
+      id: item.id,
+      name: item.name,
+      formulaLabel: baseFormulaLabel,
+      totalQty: evalRow.raw_qty,
+      unit: item.unit,
+      ...(mismatch ? { unitMismatch: true, targetUnit: targetItem.unit } : {}),
+    };
+    const list = mergedEquipmentByTarget.get(targetItem.id) || [];
+    list.push(mergedRow);
+    mergedEquipmentByTarget.set(targetItem.id, list);
+  }
+
+  // [R1] Detect any CAD allocations pointing to non-CAD enabled block items
+  for (const floor of activeFloors) {
+    const floorMult = getEffectiveFloorMult(floor);
+    if (floorMult <= 0) continue;
+    for (const marker of floor.markers) {
+      if (marker.ignored) continue;
+      const { allocations } = getEffectiveMarkerAllocations(marker, state.schedule_dict, floor.id);
+      if (allocations.length === 0) continue;
+      const normCode = normalizeCode(marker.code) || marker.code;
+      for (const alloc of allocations) {
+        const matchedNonCad = state.billing_items.find(
+          (b) =>
+            b.enabled &&
+            !b.kind.startsWith('cad_') &&
+            !isMergedEquipmentItem(b) &&
+            allocationMatchesBillingItem(alloc, b, knownBillingItemIds)
+        );
+        if (matchedNonCad) {
+          const wKey = `${normCode}__${matchedNonCad.id}`;
+          if (!cadNonCadSeen.has(wKey)) {
+            cadNonCadSeen.add(wKey);
+            cad_non_cad_target_warnings.push({
+              code: normCode,
+              itemId: matchedNonCad.id,
+              itemName: matchedNonCad.name,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -718,7 +804,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
             floor.id
           );
           const matchedAllocs = allocations.filter((a) =>
-            allocationMatchesBillingItem(a, item)
+            allocationMatchesBillingItem(a, item, knownBillingItemIds)
           );
           if (matchedAllocs.length === 0) continue;
 
@@ -729,6 +815,20 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
           const isPub = isPublicUnit(effUnit) || !validResidentialSet.has(effUnit);
 
           for (const alloc of matchedAllocs) {
+            // [R7] Record cross-unit mismatch warnings without silently zeroing legacy saved quotes
+            if (!isPerimeterModeCompatibleWithUnit(alloc.perimeterMode, item.unit)) {
+              const mk = `${normCode}__${item.id}__${alloc.perimeterMode}`;
+              if (!cadMismatchSeen.has(mk)) {
+                cadMismatchSeen.add(mk);
+                cad_unit_mismatches.push({
+                  code: normCode,
+                  itemId: item.id,
+                  itemName: item.name,
+                  perimeterMode: alloc.perimeterMode,
+                  targetUnit: item.unit,
+                });
+              }
+            }
             const singleSize = computeSingleAllocationMeasure(
               spec.width,
               spec.height,
@@ -1002,6 +1102,8 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
 
       let description = '手動指定數量';
       let perFloorCount = 0;
+      let sheetFloors = standard_floors;
+      const isMultiStdEquip = enabledStdFloors.length > 1;
 
       if (item.manual_qty_override != null) {
         description = '手動覆寫固定數量';
@@ -1027,16 +1129,34 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
       ) {
         const cfg = item.sanitary_config;
         if (cfg.mode === 'all_dry') {
-          description = '全乾式（依各戶浴廁數）';
-          for (const u of residentialUnits) {
-            unitCounts[u] = space_bases.unit_bath_distribution[u] || 0;
-            perFloorCount += unitCounts[u];
+          if (isMultiStdEquip) {
+            description = `全乾式（全部 ${standard_floors} 標準層浴廁加總）`;
+            sheetFloors = 1;
+            for (const u of residentialUnits) {
+              unitCounts[u] = roundTo(unitBathTotals[u] || 0, 2);
+              perFloorCount = roundTo(perFloorCount + unitCounts[u], 2);
+            }
+          } else {
+            description = '全乾式（依各戶浴廁數）';
+            for (const u of residentialUnits) {
+              unitCounts[u] = space_bases.unit_bath_distribution[u] || 0;
+              perFloorCount += unitCounts[u];
+            }
           }
         } else if (cfg.mode === 'master_only') {
-          description = '僅主浴（每戶 1 座）';
-          for (const u of residentialUnits) {
-            unitCounts[u] = 1;
-            perFloorCount += 1;
+          if (isMultiStdEquip) {
+            description = `僅主浴（全部 ${standard_floors} 標準層戶數加總）`;
+            sheetFloors = 1;
+            for (const u of residentialUnits) {
+              unitCounts[u] = roundTo(unitPresenceTotals[u] || 0, 2);
+              perFloorCount = roundTo(perFloorCount + unitCounts[u], 2);
+            }
+          } else {
+            description = '僅主浴（每戶 1 座）';
+            for (const u of residentialUnits) {
+              unitCounts[u] = 1;
+              perFloorCount += 1;
+            }
           }
         } else if (cfg.mode === 'per_unit') {
           description = '各戶自訂數量';
@@ -1049,24 +1169,60 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         }
       } else if (item.link_mode === 'per_bath') {
         const mult = item.base_multiplier ?? 1;
-        description = mult === 1 ? '依總浴廁數自動連動' : `依總浴廁數 × ${mult}`;
-        for (const u of residentialUnits) {
-          unitCounts[u] = roundTo((space_bases.unit_bath_distribution[u] || 0) * mult, 2);
-          perFloorCount = roundTo(perFloorCount + unitCounts[u], 2);
+        if (isMultiStdEquip) {
+          description =
+            mult === 1
+              ? `依總浴廁數自動連動（全部 ${standard_floors} 標準層加總）`
+              : `依總浴廁數 × ${mult}（全部 ${standard_floors} 標準層加總）`;
+          sheetFloors = 1;
+          for (const u of residentialUnits) {
+            unitCounts[u] = roundTo((unitBathTotals[u] || 0) * mult, 2);
+            perFloorCount = roundTo(perFloorCount + unitCounts[u], 2);
+          }
+        } else {
+          description = mult === 1 ? '依總浴廁數自動連動' : `依總浴廁數 × ${mult}`;
+          for (const u of residentialUnits) {
+            unitCounts[u] = roundTo((space_bases.unit_bath_distribution[u] || 0) * mult, 2);
+            perFloorCount = roundTo(perFloorCount + unitCounts[u], 2);
+          }
         }
       } else if (item.link_mode === 'per_kitchen') {
         const mult = item.base_multiplier ?? 1;
-        description = mult === 1 ? '依總廚房數自動連動（每戶 1 廚）' : `依總廚房數 × ${mult}`;
-        for (const u of residentialUnits) {
-          unitCounts[u] = mult;
-          perFloorCount = roundTo(perFloorCount + mult, 2);
+        if (isMultiStdEquip) {
+          description =
+            mult === 1
+              ? `依總廚房數自動連動（全部 ${standard_floors} 標準層加總）`
+              : `依總廚房數 × ${mult}（全部 ${standard_floors} 標準層加總）`;
+          sheetFloors = 1;
+          for (const u of residentialUnits) {
+            unitCounts[u] = roundTo((unitPresenceTotals[u] || 0) * mult, 2);
+            perFloorCount = roundTo(perFloorCount + unitCounts[u], 2);
+          }
+        } else {
+          description = mult === 1 ? '依總廚房數自動連動（每戶 1 廚）' : `依總廚房數 × ${mult}`;
+          for (const u of residentialUnits) {
+            unitCounts[u] = mult;
+            perFloorCount = roundTo(perFloorCount + mult, 2);
+          }
         }
       } else if (item.link_mode === 'per_unit') {
         const mult = item.base_multiplier ?? 1;
-        description = mult === 1 ? '依總戶數自動連動' : `依總戶數 × ${mult}`;
-        for (const u of residentialUnits) {
-          unitCounts[u] = mult;
-          perFloorCount = roundTo(perFloorCount + mult, 2);
+        if (isMultiStdEquip) {
+          description =
+            mult === 1
+              ? `依總戶數自動連動（全部 ${standard_floors} 標準層加總）`
+              : `依總戶數 × ${mult}（全部 ${standard_floors} 標準層加總）`;
+          sheetFloors = 1;
+          for (const u of residentialUnits) {
+            unitCounts[u] = roundTo((unitPresenceTotals[u] || 0) * mult, 2);
+            perFloorCount = roundTo(perFloorCount + unitCounts[u], 2);
+          }
+        } else {
+          description = mult === 1 ? '依總戶數自動連動' : `依總戶數 × ${mult}`;
+          for (const u of residentialUnits) {
+            unitCounts[u] = mult;
+            perFloorCount = roundTo(perFloorCount + mult, 2);
+          }
         }
       } else if (item.link_mode === 'per_floor' || item.link_mode === 'per_all_floors') {
         const delta = item.base_delta || 0;
@@ -1084,7 +1240,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
             : `依標準層數 × ${mult}`;
       }
 
-      const stdTotal = roundTo(perFloorCount * standard_floors, 2);
+      const stdTotal = roundTo(perFloorCount * sheetFloors, 2);
       const nonStandardCount =
         perFloorCount > 0 ? roundTo(evaluated.raw_qty - stdTotal, 2) : evaluated.raw_qty;
 
@@ -1095,7 +1251,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         publicCount: 0,
         nonStandardCount,
         perFloorCount,
-        floors: standard_floors,
+        floors: sheetFloors,
         totalQty: evaluated.raw_qty,
         unit: item.unit,
       };
@@ -1117,6 +1273,62 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         amount: evaluated.amount,
       };
     }
+  }
+
+  // [Y5] Collect unmounted active CAD codes (codes with activeQty > 0 but 0 billed qty in enabled item_sheets)
+  const billedMeasureByCode = new Map<string, number>();
+  for (const sheet of Object.values(item_sheets)) {
+    if (sheet.isEquipment) continue;
+    for (const r of sheet.cadRows) {
+      billedMeasureByCode.set(r.code, roundTo((billedMeasureByCode.get(r.code) || 0) + r.totalMeasure, 2));
+    }
+  }
+  const hiddenCodesSet = new Set(
+    (state.hidden_schedule_codes || []).map((c) => normalizeCode(c) || c)
+  );
+  const activeQtyByCode = new Map<
+    string,
+    { qty: number; category: DoorCategory; hasAnyAllocs: boolean; hasEmptyOv: boolean }
+  >();
+  for (const floor of activeFloors) {
+    const floorMult = getEffectiveFloorMult(floor);
+    if (floorMult <= 0) continue;
+    for (const marker of floor.markers) {
+      if (marker.ignored) continue;
+      const normCode = normalizeCode(marker.code) || marker.code;
+      if (hiddenCodesSet.has(normCode)) continue;
+      const { allocations, isOverride } = getEffectiveMarkerAllocations(
+        marker,
+        state.schedule_dict,
+        floor.id
+      );
+      const spec = getEffectiveMarkerSchedule(marker, state.schedule_dict, floor.id);
+      const prev = activeQtyByCode.get(normCode) || {
+        qty: 0,
+        category: spec.category,
+        hasAnyAllocs: false,
+        hasEmptyOv: false,
+      };
+      prev.qty += floorMult;
+      if (allocations.length > 0) prev.hasAnyAllocs = true;
+      if (isOverride && allocations.length === 0) prev.hasEmptyOv = true;
+      activeQtyByCode.set(normCode, prev);
+    }
+  }
+  const unmounted_cad_codes: UnmountedCadCodeWarning[] = [];
+  for (const [code, info] of activeQtyByCode.entries()) {
+    if ((billedMeasureByCode.get(code) || 0) > 0) continue;
+    const reason: UnmountedCadCodeWarning['reason'] = info.hasEmptyOv
+      ? 'overridden_empty'
+      : info.hasAnyAllocs
+        ? 'disabled_only'
+        : 'no_allocations';
+    unmounted_cad_codes.push({
+      code,
+      category: info.category,
+      activeQty: info.qty,
+      reason,
+    });
   }
 
   // 5. Compute Summary totals (all enabled billing items are included cleanly; responsibility split removed)
@@ -1149,6 +1361,11 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     item_sheets,
     summary,
     formula_scope,
+    ...(cad_unit_mismatches.length > 0 ? { cad_unit_mismatches } : {}),
+    ...(cad_non_cad_target_warnings.length > 0 ? { cad_non_cad_target_warnings } : {}),
+    ...(multi_target_merge_warnings.length > 0 ? { multi_target_merge_warnings } : {}),
+    ...(unmounted_equipment_warnings.length > 0 ? { unmounted_equipment_warnings } : {}),
+    ...(unmounted_cad_codes.length > 0 ? { unmounted_cad_codes } : {}),
   };
 }
 

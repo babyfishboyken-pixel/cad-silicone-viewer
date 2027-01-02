@@ -638,6 +638,41 @@ export interface BillingItemSheetData {
   amount: number;
 }
 
+export interface CadUnitMismatchWarning {
+  code: string;
+  itemId: string;
+  itemName: string;
+  perimeterMode: PerimeterMode;
+  targetUnit: string;
+}
+
+export interface CadNonCadTargetWarning {
+  code: string;
+  itemId: string;
+  itemName: string;
+}
+
+export interface MultiTargetMergeWarning {
+  equipmentId: string;
+  equipmentName: string;
+  targetIds: string[];
+  targetNames: string[];
+}
+
+export interface UnmountedEquipmentWarning {
+  equipmentId: string;
+  equipmentName: string;
+  qty: number;
+  unit: string;
+}
+
+export interface UnmountedCadCodeWarning {
+  code: string;
+  category: DoorCategory;
+  activeQty: number;
+  reason: 'no_allocations' | 'disabled_only' | 'overridden_empty';
+}
+
 export interface ComputedProjectResult {
   space_bases: ComputedSpaceBases;
   cad_metrics: ComputedCadMetrics;
@@ -646,6 +681,11 @@ export interface ComputedProjectResult {
   item_sheets: Record<string, BillingItemSheetData>;
   summary: ComputedSummary;
   formula_scope: Record<string, number>;
+  cad_unit_mismatches?: CadUnitMismatchWarning[];
+  cad_non_cad_target_warnings?: CadNonCadTargetWarning[];
+  multi_target_merge_warnings?: MultiTargetMergeWarning[];
+  unmounted_equipment_warnings?: UnmountedEquipmentWarning[];
+  unmounted_cad_codes?: UnmountedCadCodeWarning[];
 }
 
 export interface BlockDefinition {

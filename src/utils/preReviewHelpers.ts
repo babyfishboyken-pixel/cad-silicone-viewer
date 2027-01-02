@@ -661,7 +661,7 @@ export function simulatePendingItemDelta(
   }
 
   if (item.scope === 'marker' && item.floor_id && item.target_id) {
-    if (item.field === 'ignored' || item.field === 'override_category') {
+    if (item.field === 'ignored') {
       return simulateWorkspaceDeltaAmount(workspace, baseTotal, (ws) => {
         const patch = (fl: FloorPlanData): FloorPlanData =>
           fl.id !== item.floor_id
@@ -669,8 +669,45 @@ export function simulatePendingItemDelta(
             : {
                 ...fl,
                 markers: fl.markers.map((m) =>
-                  m.id === item.target_id ? { ...m, [item.field]: item.suggested_value } : m
+                  m.id === item.target_id ? { ...m, ignored: Boolean(item.suggested_value) } : m
                 ),
+              };
+        return withSyncedFloors(
+          ws,
+          getStandardFloors(ws).map(patch),
+          ws.non_standard_floors.map(patch)
+        );
+      });
+    }
+    if (item.field === 'override_category') {
+      return simulateWorkspaceDeltaAmount(workspace, baseTotal, (ws) => {
+        const nextCat = String(item.suggested_value) as DoorCategory;
+        const patch = (fl: FloorPlanData): FloorPlanData =>
+          fl.id !== item.floor_id
+            ? fl
+            : {
+                ...fl,
+                markers: fl.markers.map((m) => {
+                  if (m.id !== item.target_id) return m;
+                  const entry = findScheduleEntry(ws.schedule_dict, m.code)?.entry;
+                  // [Y8] Rebuild override_quote_allocations so simulated dollar delta reflects the new category
+                  const rebuiltAllocs = buildDefaultAllocationsForCategory(
+                    nextCat,
+                    ws.billing_items,
+                    {
+                      isWetZone: isScheduleEntryWetZone({
+                        ...(entry || { code: m.code, width: m.width_m ?? 1, height: m.height_m ?? 2.1, category: nextCat, need_interior_caulk: false }),
+                        category: nextCat,
+                      }),
+                      codePrefix: `sim_${m.id}`,
+                    }
+                  );
+                  return {
+                    ...m,
+                    override_category: nextCat,
+                    override_quote_allocations: rebuiltAllocs,
+                  };
+                }),
               };
         return withSyncedFloors(
           ws,

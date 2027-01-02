@@ -896,7 +896,8 @@ function recalcPayloadSummary(payload) {
     const qty = Number(it.quantity) || 0;
     const loss = (it.loss_factor !== undefined && it.loss_factor !== null) ? Number(it.loss_factor) : 1;
     const price = Number(it.unit_price) || 0;
-    const rawAmount = Math.round(qty * loss * price);
+    const effectiveQty = Math.round((qty * loss + Number.EPSILON) * 100) / 100;
+    const rawAmount = Math.round(effectiveQty * price);
     it.raw_amount = rawAmount;
     it.amount = rawAmount;
     confirmedTotal += rawAmount;

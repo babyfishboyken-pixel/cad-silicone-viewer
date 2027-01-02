@@ -13,9 +13,10 @@ import {
   computeSingleAllocationMeasure,
   getAllocationMeasureUnit,
   inferDefaultPerimeterModeForBillingItem,
+  isPerimeterModeCompatibleWithUnit,
   PERIMETER_MODE_LABELS,
 } from '../utils/quoteAllocations';
-import { getSelectableQuoteBillingItems } from '../utils/quoteTemplates';
+import { getSelectableCadQuoteBillingItems } from '../utils/quoteTemplates';
 
 interface QuoteAllocationsEditorProps {
   allocations: QuoteAllocation[];
@@ -54,17 +55,31 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
     return map;
   }, [billingItems]);
 
-  // Strictly prefer items from the active builder quote template + manual Step 6 items
+  // [R1] Strictly allow ONLY CAD-compatible quote billing items (`kind.startsWith('cad_')`)
   const availableToAdd = useMemo(() => {
     const attachedIds = new Set(allocations.map((a) => a.quoteItemId));
     const attachedNames = new Set(allocations.map((a) => a.quoteItemName.trim()));
-    return getSelectableQuoteBillingItems(billingItems).filter(
+    return getSelectableCadQuoteBillingItems(billingItems).filter(
       (b) => !attachedIds.has(b.id) && !attachedNames.has(b.name.trim())
     );
   }, [billingItems, allocations]);
 
   const handleUpdateRow = (id: string, patch: Partial<QuoteAllocation>) => {
-    onChange(allocations.map((a) => (a.id === id ? { ...a, ...patch } : a)));
+    onChange(
+      allocations.map((a) => {
+        if (a.id !== id) return a;
+        if (patch.perimeterMode !== undefined) {
+          const target =
+            billingById.get(a.quoteItemId) ||
+            billingItems.find((b) => b.name.trim() === a.quoteItemName.trim());
+          // [R7] Strictly block changing perimeterMode to an incompatible unit mode
+          if (target && !isPerimeterModeCompatibleWithUnit(patch.perimeterMode, target.unit)) {
+            return a;
+          }
+        }
+        return { ...a, ...patch };
+      })
+    );
   };
 
   const handleRemoveRow = (id: string) => {
@@ -105,6 +120,11 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
             const matchedItem =
               billingById.get(alloc.quoteItemId) ||
               billingItems.find((b) => b.name.trim() === alloc.quoteItemName.trim());
+            const isDisabledItem = Boolean(matchedItem && !matchedItem.enabled);
+            const isUnitMismatch = Boolean(
+              matchedItem &&
+                !isPerimeterModeCompatibleWithUnit(alloc.perimeterMode, matchedItem.unit)
+            );
             const rawDisplayName = matchedItem?.name || alloc.quoteItemName;
             const displayName = formatBillingDisplayName(rawDisplayName);
             const unitPrice = matchedItem?.unit_price;
@@ -122,20 +142,38 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
             return (
               <div
                 key={alloc.id}
-                className="rounded-xl bg-slate-950/90 border border-slate-800 px-2.5 py-2 space-y-2"
+                className={`rounded-xl border px-2.5 py-2 space-y-2 ${
+                  isUnitMismatch
+                    ? 'bg-rose-950/25 border-rose-500/70'
+                    : isDisabledItem
+                      ? 'bg-slate-950/50 border-slate-700/70 opacity-75'
+                      : 'bg-slate-950/90 border-slate-800'
+                }`}
               >
                 {/* Row 1: Item Name, Price & Remove */}
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
                     <span
-                      className="text-xs font-bold text-white truncate max-w-[200px] sm:max-w-[260px]"
+                      className={`text-xs font-bold truncate max-w-[200px] sm:max-w-[260px] ${
+                        isDisabledItem ? 'text-slate-400 line-through' : 'text-white'
+                      }`}
                       title={rawDisplayName}
                     >
                       {displayName}
                     </span>
+                    {isDisabledItem && (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 shrink-0">
+                        已停用（不計價）
+                      </span>
+                    )}
                     {unitPrice != null && (
                       <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
                         ${unitPrice}/{matchedItem?.unit || unitLabel}
+                      </span>
+                    )}
+                    {isUnitMismatch && matchedItem && (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200 border border-rose-500/50 shrink-0">
+                        ⚠️ 單位不相容（品項為 {matchedItem.unit}），請改選相容基準
                       </span>
                     )}
                   </div>
@@ -170,13 +208,20 @@ export const QuoteAllocationsEditor: React.FC<QuoteAllocationsEditorProps> = ({
                             perimeterMode: e.target.value as PerimeterMode,
                           })
                         }
-                        className="flex-1 min-w-0 h-8 rounded-lg bg-slate-900 border border-slate-700 px-2 text-[11px] text-slate-100 focus:border-sky-400 focus:outline-none"
+                        className={`flex-1 min-w-0 h-8 rounded-lg bg-slate-900 border px-2 text-[11px] text-slate-100 focus:border-sky-400 focus:outline-none ${
+                          isUnitMismatch ? 'border-rose-500' : 'border-slate-700'
+                        }`}
                       >
-                        {PERIMETER_MODES.map((m) => (
-                          <option key={m} value={m}>
-                            {PERIMETER_MODE_LABELS[m]}
-                          </option>
-                        ))}
+                        {PERIMETER_MODES.map((m) => {
+                          const compat =
+                            !matchedItem || isPerimeterModeCompatibleWithUnit(m, matchedItem.unit);
+                          return (
+                            <option key={m} value={m} disabled={!compat}>
+                              {PERIMETER_MODE_LABELS[m]}
+                              {!compat ? `（不相容 ${matchedItem?.unit}）` : ''}
+                            </option>
+                          );
+                        })}
                       </select>
                       <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap shrink-0">
                         單次 {singlePass}

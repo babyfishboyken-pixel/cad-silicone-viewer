@@ -3118,8 +3118,12 @@ export function App() {
         ...(patch.category !== undefined ? { raw_category: undefined } : {}),
       };
 
-      // When category changes without explicit quoteAllocations, auto-rebuild allocations from current quote template
-      // AND keep existing split floorGroups intact while syncing all groups to the new category
+      // [Y1] When category actually changes (regardless of whether patch.quoteAllocations is also passed),
+      // auto-sync all split floorGroups to the new category so Step 2/3 "套用全案同編號" never leaves stale groups.
+      const categoryActuallyChanged =
+        patch.category !== undefined &&
+        existing !== undefined &&
+        patch.category !== existing.category;
       if (patch.category !== undefined && patch.quoteAllocations === undefined) {
         nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
           nextEntry.category,
@@ -3129,25 +3133,26 @@ export function App() {
             codePrefix: `alloc_${entryKey}`,
           }
         );
-        if (
-          patch.floorGroups === undefined &&
-          Array.isArray(nextEntry.floorGroups) &&
-          nextEntry.floorGroups.length >= 2
-        ) {
-          nextEntry.floorGroups = nextEntry.floorGroups.map((g) => ({
-            ...g,
-            category: nextEntry.category,
-            edited_at: nowIso,
-            quoteAllocations: buildDefaultAllocationsForCategory(
-              nextEntry.category,
-              prev.billing_items,
-              {
-                isWetZone: isScheduleEntryWetZone({ ...nextEntry, category: nextEntry.category }),
-                codePrefix: `alloc_${entryKey}_${g.id}`,
-              }
-            ),
-          }));
-        }
+      }
+      if (
+        categoryActuallyChanged &&
+        patch.floorGroups === undefined &&
+        Array.isArray(nextEntry.floorGroups) &&
+        nextEntry.floorGroups.length >= 2
+      ) {
+        nextEntry.floorGroups = nextEntry.floorGroups.map((g) => ({
+          ...g,
+          category: nextEntry.category,
+          edited_at: nowIso,
+          quoteAllocations: buildDefaultAllocationsForCategory(
+            nextEntry.category,
+            prev.billing_items,
+            {
+              isWetZone: isScheduleEntryWetZone({ ...nextEntry, category: nextEntry.category }),
+              codePrefix: `alloc_${entryKey}_${g.id}`,
+            }
+          ),
+        }));
       }
 
       const shouldClearCategoryOv = patch.category !== undefined;
@@ -4288,16 +4293,40 @@ export function App() {
     mutateWorkspace((prev) => {
       const stdFls = getStandardFloors(prev);
       const nonStdFls = prev.non_standard_floors;
+
+      // [Y2] Join the cloned floor into every schedule floorGroup containing the source floor
+      let scheduleChanged = false;
+      const nextSchedule: Record<string, ScheduleEntry> = {};
+      for (const [k, entry] of Object.entries(prev.schedule_dict)) {
+        if (Array.isArray(entry.floorGroups) && entry.floorGroups.length > 0) {
+          let entryChanged = false;
+          const nextGroups = entry.floorGroups.map((g) => {
+            if (Array.isArray(g.floorIds) && g.floorIds.includes(floorId) && !g.floorIds.includes(cloned.id)) {
+              entryChanged = true;
+              return { ...g, floorIds: [...g.floorIds, cloned.id] };
+            }
+            return g;
+          });
+          if (entryChanged) {
+            scheduleChanged = true;
+            nextSchedule[k] = { ...entry, floorGroups: nextGroups };
+            continue;
+          }
+        }
+        nextSchedule[k] = entry;
+      }
+      const baseWs = scheduleChanged ? { ...prev, schedule_dict: nextSchedule } : prev;
+
       if (source.is_standard) {
         const idx = stdFls.findIndex((f) => f.id === floorId);
         const nextStd = [...stdFls];
         nextStd.splice(idx >= 0 ? idx + 1 : nextStd.length, 0, cloned);
-        return withSyncedFloors(prev, nextStd, nonStdFls);
+        return withSyncedFloors(baseWs, nextStd, nonStdFls);
       }
       const idx = nonStdFls.findIndex((f) => f.id === floorId);
       const nextNonStd = [...nonStdFls];
       nextNonStd.splice(idx >= 0 ? idx + 1 : nextNonStd.length, 0, cloned);
-      return withSyncedFloors(prev, stdFls, nextNonStd);
+      return withSyncedFloors(baseWs, stdFls, nextNonStd);
     });
 
     const effectiveProjectKey =
@@ -4589,6 +4618,22 @@ export function App() {
             ...(nextFloorGroups ? { floorGroups: nextFloorGroups } : {}),
           },
         };
+        // [Y8] Clear stale per-marker category/allocation overrides for this code so AI pre-review change takes effect cleanly
+        const targetNorm = normalizeCode(foundNext.key);
+        const clearStaleOverrides = (fl: FloorPlanData) => {
+          fl.markers = fl.markers.map((m) => {
+            if (normalizeCode(m.code) !== targetNorm) return m;
+            if (m.override_category === undefined && m.override_quote_allocations === undefined) {
+              return m;
+            }
+            const copy = { ...m };
+            delete copy.override_category;
+            delete copy.override_quote_allocations;
+            return copy;
+          });
+        };
+        nextStd.forEach(clearStaleOverrides);
+        nextNonStd.forEach(clearStaleOverrides);
         return {
           ...chg,
           needs_allocation_resync: true,
@@ -4837,11 +4882,35 @@ export function App() {
       } else {
         nextEntry = { ...nextEntry, [field]: value };
       }
-      return {
+      const nextWsBase = {
         ...prev,
         schedule_dict: { ...prev.schedule_dict, [found.key]: nextEntry },
         ...(nextDecisions !== prev.ai_audit_decisions ? { ai_audit_decisions: nextDecisions } : {}),
       };
+      // [Y8] Clear stale per-marker category/allocation overrides when AI pre-review changes schedule.category
+      if (field === 'category' && !options?.isRevert) {
+        const clearFloor = (fl: FloorPlanData): FloorPlanData => {
+          let changed = false;
+          const nextMarkers = fl.markers.map((m) => {
+            if (normalizeCode(m.code) !== norm) return m;
+            if (m.override_category === undefined && m.override_quote_allocations === undefined) {
+              return m;
+            }
+            changed = true;
+            const copy = { ...m };
+            delete copy.override_category;
+            delete copy.override_quote_allocations;
+            return copy;
+          });
+          return changed ? { ...fl, markers: nextMarkers } : fl;
+        };
+        return withSyncedFloors(
+          nextWsBase,
+          getStandardFloors(nextWsBase).map(clearFloor),
+          nextWsBase.non_standard_floors.map(clearFloor)
+        );
+      }
+      return nextWsBase;
     }
 
     if (scope === 'equipment') {
@@ -6264,7 +6333,11 @@ export function App() {
 
     mutateWorkspace((prev) => {
       const applyToMarker = (m: FloorPlanData['markers'][number]) => {
-        const baseAllocs = getEffectiveMarkerAllocations(m, prev.schedule_dict).allocations;
+        const baseAllocs = getEffectiveMarkerAllocations(
+          m,
+          prev.schedule_dict,
+          params.floorId
+        ).allocations;
         let nextAllocs = baseAllocs;
         if (params.action === 'mount') {
           if (!baseAllocs.some(matchesItem)) {
@@ -6371,6 +6444,18 @@ export function App() {
     saveCloudImmediately = false
   ) => {
     const prevItem = workspace.billing_items.find((i) => i.id === updatedItem.id);
+    // [Y6] Prevent renaming an enabled billing item to duplicate another enabled billing item
+    const normNewName = updatedItem.name.trim();
+    if (
+      updatedItem.enabled &&
+      normNewName &&
+      workspace.billing_items.some(
+        (b) => b.id !== updatedItem.id && b.enabled && b.name.trim() === normNewName
+      )
+    ) {
+      showToast('error', `已存在同名的啟用工項「${normNewName}」，請使用不重複的名稱`);
+      return;
+    }
     const isNonCad = !updatedItem.kind.startsWith('cad_');
     const onlyUnreview =
       isNonCad &&
@@ -6428,6 +6513,16 @@ export function App() {
   };
 
   const handleAddBillingItem = (newItem: BillingItemConfig) => {
+    // [Y6] Prevent adding duplicate-name enabled billing items
+    const normNewName = newItem.name.trim();
+    if (
+      newItem.enabled &&
+      normNewName &&
+      workspace.billing_items.some((b) => b.enabled && b.name.trim() === normNewName)
+    ) {
+      showToast('error', `已存在同名的啟用工項「${normNewName}」，請使用不重複的名稱`);
+      return;
+    }
     const isNonCad = !newItem.kind.startsWith('cad_');
     const stamped: BillingItemConfig = isNonCad
       ? { ...newItem, edited_at: newItem.edited_at || new Date().toISOString() }
@@ -6459,12 +6554,96 @@ export function App() {
     setWorkspace(nextWs);
   }, [isDemoMode, workspace, quoteTemplates]);
 
+  const handleClearCodeMarkerOverrides = (code: string) => {
+    const targetNorm = normalizeCode(code) || code;
+    let clearedCount = 0;
+    mutateWorkspace((prev) => {
+      const clearFloor = (fl: FloorPlanData): FloorPlanData => {
+        let changed = false;
+        const nextMarkers = fl.markers.map((m) => {
+          if ((normalizeCode(m.code) || m.code) !== targetNorm) return m;
+          if (
+            m.override_quote_allocations === undefined &&
+            m.override_category === undefined
+          ) {
+            return m;
+          }
+          changed = true;
+          clearedCount += 1;
+          const copy = { ...m };
+          delete copy.override_quote_allocations;
+          delete copy.override_category;
+          return copy;
+        });
+        return changed ? { ...fl, markers: nextMarkers } : fl;
+      };
+      return withSyncedFloors(
+        prev,
+        getStandardFloors(prev).map(clearFloor),
+        prev.non_standard_floors.map(clearFloor)
+      );
+    });
+    if (clearedCount > 0) {
+      showToast('success', `已清除「${code}」共 ${clearedCount} 處標點局部覆寫，恢復套用門窗表掛載`);
+    } else {
+      showToast('info', `「${code}」目前無標點局部覆寫`);
+    }
+  };
+
   const handleDeleteBillingItem = (itemId: string) => {
-    mutateWorkspace((prev) => ({
-      ...prev,
-      billing_items: prev.billing_items.filter((i) => i.id !== itemId),
-    }));
-    showToast('info', '已移除該積木工項');
+    // [Y6] Remove all dangling references in schedule_dict, floorGroups, marker overrides, and equipment merge targets
+    mutateWorkspace((prev) => {
+      const stripItemAllocs = (allocs?: QuoteAllocation[]) =>
+        Array.isArray(allocs) ? allocs.filter((a) => a.quoteItemId !== itemId) : allocs;
+
+      const nextSchedule: Record<string, ScheduleEntry> = {};
+      for (const [k, entry] of Object.entries(prev.schedule_dict)) {
+        const nextAllocs = stripItemAllocs(entry.quoteAllocations);
+        const nextGroups = Array.isArray(entry.floorGroups)
+          ? entry.floorGroups.map((g) => ({
+              ...g,
+              quoteAllocations: stripItemAllocs(g.quoteAllocations) ?? [],
+            }))
+          : undefined;
+        nextSchedule[k] = {
+          ...entry,
+          ...(nextAllocs !== undefined ? { quoteAllocations: nextAllocs } : {}),
+          ...(nextGroups ? { floorGroups: nextGroups } : {}),
+        };
+      }
+
+      const cleanFloor = (fl: FloorPlanData): FloorPlanData => {
+        let changed = false;
+        const nextMarkers = fl.markers.map((m) => {
+          if (!Array.isArray(m.override_quote_allocations)) return m;
+          const next = m.override_quote_allocations.filter((a) => a.quoteItemId !== itemId);
+          if (next.length === m.override_quote_allocations.length) return m;
+          changed = true;
+          return { ...m, override_quote_allocations: next };
+        });
+        return changed ? { ...fl, markers: nextMarkers } : fl;
+      };
+
+      const nextBillingItems = prev.billing_items
+        .filter((i) => i.id !== itemId)
+        .map((i) => {
+          if (!Array.isArray(i.target_billing_item_ids)) return i;
+          const filtered = i.target_billing_item_ids.filter((tid) => tid !== itemId);
+          if (filtered.length === i.target_billing_item_ids.length) return i;
+          return { ...i, target_billing_item_ids: filtered };
+        });
+
+      return withSyncedFloors(
+        {
+          ...prev,
+          schedule_dict: nextSchedule,
+          billing_items: nextBillingItems,
+        },
+        getStandardFloors(prev).map(cleanFloor),
+        prev.non_standard_floors.map(cleanFloor)
+      );
+    });
+    showToast('info', '已移除該工項並同步清理殘留掛載');
   };
 
   const handleReorderEquipmentItems = (orderedCustomIds: string[]) => {
@@ -7439,6 +7618,8 @@ export function App() {
           <ScheduleTab
             scheduleDict={workspace.schedule_dict}
             matrixRows={computed.matrix_rows}
+            itemSheets={computed.item_sheets}
+            cadUnitMismatches={computed.cad_unit_mismatches}
             standardFloor={activeStandardFloor ?? workspace.standard_floor}
             standardFloors={standardFloors}
             nonStandardFloors={workspace.non_standard_floors}
@@ -7449,6 +7630,7 @@ export function App() {
             usedCategories={usedCategories}
             billingItems={workspace.billing_items}
             onUpdateEntry={handleUpdateScheduleEntry}
+            onClearCodeMarkerOverrides={handleClearCodeMarkerOverrides}
             onAddEntry={handleAddScheduleEntry}
             onAddCustomCategory={handleAddCustomCategory}
             onDeleteCustomCategory={handleDeleteCustomCategory}
@@ -7484,6 +7666,7 @@ export function App() {
             unitsList={workspace.units_list}
             spaceBaseOverrides={workspace.space_base_overrides}
             customBlocks={customBlocks}
+            enabledStdFloorsCount={standardFloors.filter((f) => f.enabled && f.multiplier > 0).length}
             lastEditedEquipmentId={workspace.last_edited_equipment_id}
             onUpdateSpaceBaseOverrides={handleUpdateSpaceBaseOverrides}
             onUpdateBillingItem={handleUpdateBillingItem}
@@ -7511,6 +7694,7 @@ export function App() {
             onOpenQuoteManager={() => openModalWithHistory('quote_manager')}
             onSyncPriceToQuoteTemplate={handleSyncPriceToQuoteTemplate}
             onOpenEquipmentTab={() => handleSelectWorkspaceTab('equipment')}
+            onNavigateToSchedule={() => handleSelectWorkspaceTab('schedule')}
             onExportExcel={() => void handleExportExcel()}
             exportingExcel={exportingExcel}
             standardFloor={activeStandardFloor ?? workspace.standard_floor}

@@ -63,6 +63,44 @@ export function getAllocationMeasureUnit(mode: PerimeterMode, fallbackUnit = 'M'
 }
 
 /**
+ * [R7] Checks whether a CAD allocation `perimeterMode` is unit-compatible with the target billing item unit.
+ */
+export function isPerimeterModeCompatibleWithUnit(
+  mode: PerimeterMode,
+  unit?: string
+): boolean {
+  const clean = String(unit || '').trim().toLowerCase();
+  if (!clean) {
+    return mode === 'four_sides' || mode === 'three_sides';
+  }
+  if (clean === 'm' || clean === '米' || clean === '公尺') {
+    return mode === 'four_sides' || mode === 'three_sides';
+  }
+  if (clean === '才') {
+    return mode === 'area_cai';
+  }
+  if (
+    clean === '座' ||
+    clean === '個' ||
+    clean === '只' ||
+    clean === '樘' ||
+    clean === '處' ||
+    clean === '組' ||
+    clean === '套' ||
+    clean === '扇' ||
+    clean === '間' ||
+    clean === '戶' ||
+    clean === '式'
+  ) {
+    return mode === 'count';
+  }
+  if (clean === '工' || clean === '天' || clean === '日') {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Infers the most natural default PerimeterMode for a given billing item when user manually attaches it.
  */
 export function inferDefaultPerimeterModeForBillingItem(
@@ -76,38 +114,39 @@ export function inferDefaultPerimeterModeForBillingItem(
   }
   if (
     name.includes('底座') ||
-    unit === '樘' ||
-    unit === '個' ||
-    unit === '只' ||
-    unit === '座' ||
+    isPerimeterModeCompatibleWithUnit('count', unit) ||
     item.kind === 'cad_wood_door_base'
   ) {
-    return 'count';
+    if (isPerimeterModeCompatibleWithUnit('count', unit) && !isPerimeterModeCompatibleWithUnit('three_sides', unit)) {
+      return 'count';
+    }
+    if (name.includes('底座') || item.kind === 'cad_wood_door_base') {
+      return isPerimeterModeCompatibleWithUnit('count', unit) ? 'count' : 'three_sides';
+    }
   }
-  if (
+  const preferred: PerimeterMode =
     category === '落地窗、房間窗' ||
     category === '工作陽台二次窗' ||
     category === '廁所窗' ||
     category === '梯廳排煙窗'
-  ) {
-    return 'four_sides';
-  }
-  if (
-    category === '廁所木門' ||
-    category === '房間木門' ||
-    category === '廚房木門' ||
-    category === '玄關門' ||
-    category === '梯廳防火門' ||
-    category === '電梯門' ||
-    category === '鐵製門窗' ||
-    category === '工作陽台三合一門'
-  ) {
-    return 'three_sides';
-  }
-  if (name.includes('鋁門窗') || name.includes('窗框')) {
-    return 'four_sides';
-  }
-  return 'three_sides';
+      ? 'four_sides'
+      : category === '廁所木門' ||
+          category === '房間木門' ||
+          category === '廚房木門' ||
+          category === '玄關門' ||
+          category === '梯廳防火門' ||
+          category === '電梯門' ||
+          category === '鐵製門窗' ||
+          category === '工作陽台三合一門'
+        ? 'three_sides'
+        : name.includes('鋁門窗') || name.includes('窗框')
+          ? 'four_sides'
+          : 'three_sides';
+  if (isPerimeterModeCompatibleWithUnit(preferred, unit)) return preferred;
+  const fallback = (['four_sides', 'three_sides', 'area_cai', 'count'] as PerimeterMode[]).find(
+    (m) => isPerimeterModeCompatibleWithUnit(m, unit)
+  );
+  return fallback ?? preferred;
 }
 
 type QuoteItemRole =
@@ -363,21 +402,53 @@ export function isAutoWetSpaceOverride(allocs?: QuoteAllocation[]): boolean {
 
 /**
  * Strips any previously auto-generated wet-space `override_quote_allocations` (IDs prefixed `wet_`)
- * while preserving all user-manual overrides (whose IDs never start with `wet_`).
+ * AND [Y2] any dead legacy allocation references whose `quoteItemId` does not exist in `billing_items`
+ * (including disabled items, which are PRESERVED per [R2]) and does not match any existing item name.
+ * Intentional empty overrides `[]` and user-manual overrides pointing to enabled/disabled items are preserved!
  */
 export function stripAutoWetSpaceOverrides(
   state: WorkspaceState
 ): { workspace: WorkspaceState; removedCount: number } {
   let removedCount = 0;
+  const existingIds = new Set(state.billing_items.map((b) => b.id));
+  const existingNames = new Set(
+    state.billing_items.map((b) => (b.name || '').trim()).filter(Boolean)
+  );
+  const hasBillingItems = state.billing_items.length > 0;
+
+  const isDeadLegacyAlloc = (a: QuoteAllocation): boolean => {
+    if (!a) return true;
+    if (typeof a.id === 'string' && a.id.startsWith('wet_')) return true;
+    if (!hasBillingItems) return false;
+    const idExists = Boolean(a.quoteItemId && existingIds.has(a.quoteItemId));
+    if (idExists) return false;
+    const nameExists = Boolean(a.quoteItemName && existingNames.has(a.quoteItemName.trim()));
+    return !nameExists;
+  };
 
   const cleanFloor = (fl: FloorPlanData): FloorPlanData => {
     let changed = false;
     const nextMarkers = fl.markers.map((m) => {
+      if (!Array.isArray(m.override_quote_allocations) || m.override_quote_allocations.length === 0) {
+        return m;
+      }
       if (isAutoWetSpaceOverride(m.override_quote_allocations)) {
         changed = true;
         removedCount += 1;
         const copy = { ...m };
         delete copy.override_quote_allocations;
+        return copy;
+      }
+      const filtered = m.override_quote_allocations.filter((a) => !isDeadLegacyAlloc(a));
+      if (filtered.length !== m.override_quote_allocations.length) {
+        changed = true;
+        removedCount += m.override_quote_allocations.length - filtered.length;
+        const copy = { ...m };
+        if (filtered.length === 0) {
+          delete copy.override_quote_allocations;
+        } else {
+          copy.override_quote_allocations = filtered;
+        }
         return copy;
       }
       return m;
@@ -658,9 +729,10 @@ export function applyDefaultAllocationsToWorkspace(
 }
 
 /**
- * Re-syncs ONLY quote allocations after a CAD billing item is toggled or its `source_keys` change.
- * - When an item is disabled, removes ONLY references to that disabled item while preserving all
- *   other user-configured allocations, multipliers, and floor groups.
+ * [R2] Re-syncs ONLY quote allocations after a CAD billing item is enabled or its `source_keys` change.
+ * - When an item is disabled (`enabled === false`), NEVER strip its references from `schedule_dict`,
+ *   `floorGroups`, or marker overrides! `calcEngine` skips disabled items while preserving every
+ *   split, multiplier, and binding so re-enabling restores 100% identically ($0 diff).
  * - When enabled or `source_keys` are edited, NEVER overwrites existing multipliers or floor groups;
  *   only fills entries/groups that currently have no allocations.
  */
@@ -669,49 +741,7 @@ export function syncAllocationsAfterBillingItemsUpdate(
   changedItem?: { id: string; enabled: boolean }
 ): WorkspaceState {
   if (changedItem && changedItem.enabled === false) {
-    const targetId = changedItem.id;
-    let changed = false;
-    const filterAllocs = (allocs?: QuoteAllocation[]) => {
-      if (!Array.isArray(allocs)) return allocs;
-      const next = allocs.filter((a) => a.quoteItemId !== targetId);
-      if (next.length !== allocs.length) changed = true;
-      return next;
-    };
-
-    const nextSchedule: Record<string, ScheduleEntry> = {};
-    for (const [code, entry] of Object.entries(state.schedule_dict)) {
-      const nextAllocs = filterAllocs(entry.quoteAllocations);
-      const nextGroups = Array.isArray(entry.floorGroups)
-        ? entry.floorGroups.map((g) => ({
-            ...g,
-            quoteAllocations: filterAllocs(g.quoteAllocations) ?? [],
-          }))
-        : undefined;
-      nextSchedule[code] = {
-        ...entry,
-        ...(nextAllocs !== undefined ? { quoteAllocations: nextAllocs } : {}),
-        ...(nextGroups ? { floorGroups: nextGroups } : {}),
-      };
-    }
-
-    const cleanFloor = (fl: FloorPlanData): FloorPlanData => ({
-      ...fl,
-      markers: fl.markers.map((m) => {
-        if (!Array.isArray(m.override_quote_allocations)) return m;
-        const next = filterAllocs(m.override_quote_allocations);
-        if (next && next.length === 0) {
-          const copy = { ...m };
-          delete copy.override_quote_allocations;
-          return copy;
-        }
-        return { ...m, override_quote_allocations: next };
-      }),
-    });
-
-    const nextStd = getStandardFloors(state).map(cleanFloor);
-    const nextNonStd = state.non_standard_floors.map(cleanFloor);
-    if (!changed) return state;
-    return withSyncedFloors({ ...state, schedule_dict: nextSchedule }, nextStd, nextNonStd);
+    return state;
   }
 
   return applyDefaultAllocationsToWorkspace(state, { overwriteExisting: false });
@@ -758,14 +788,20 @@ export function getEffectiveMarkerAllocations(
 }
 
 /**
- * Resolves whether an allocation belongs to a specific BillingItemConfig (matching by id first,
- * then fallback by exact normalized name).
+ * [Y6] Resolves whether an allocation belongs to a specific BillingItemConfig.
+ * Matches by exact `quoteItemId` first. Fallback by exact normalized name ONLY when
+ * `alloc.quoteItemId` is empty or does NOT point to another known existing billing item
+ * (preventing double-counting when duplicate names exist).
  */
 export function allocationMatchesBillingItem(
   alloc: QuoteAllocation,
-  item: BillingItemConfig
+  item: BillingItemConfig,
+  knownBillingItemIds?: Set<string>
 ): boolean {
   if (alloc.quoteItemId === item.id) return true;
+  if (alloc.quoteItemId && knownBillingItemIds && knownBillingItemIds.has(alloc.quoteItemId)) {
+    return false;
+  }
   if (
     alloc.quoteItemName &&
     item.name &&

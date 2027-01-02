@@ -32,6 +32,8 @@ import { QuoteAllocationsEditor } from './QuoteAllocationsEditor';
 import type {
   AiAuditDecision,
   BillingItemConfig,
+  BillingItemSheetData,
+  CadUnitMismatchWarning,
   ComputedSpaceBases,
   DoorCategory,
   FloorPlanData,
@@ -47,11 +49,12 @@ import { getEffectiveMarkerUnit, roundTo } from '../utils/calcEngine';
 import { findScheduleEntry, normalizeCode, splitSuffixedCode } from '../utils/codeUtils';
 import { clearBrowserSelection } from '../utils/useLongPress';
 import {
+  allocationMatchesBillingItem,
   buildDefaultAllocationsForCategory,
   computeSingleAllocationMeasure,
   isScheduleEntryWetZone,
 } from '../utils/quoteAllocations';
-import { getSelectableQuoteBillingItems } from '../utils/quoteTemplates';
+import { getSelectableCadQuoteBillingItems } from '../utils/quoteTemplates';
 import {
   ADD_CUSTOM_CATEGORY_SENTINEL,
   DEFAULT_CATEGORY_BADGE_COLORS,
@@ -71,9 +74,60 @@ interface MarkerOccurrence {
   ignored: boolean;
 }
 
+export interface AggregatedCodeSheetMetric {
+  totalMeasure: number;
+  byItemId: Record<string, number>;
+  totalMeasureByGroup: Record<string, number>;
+  byItemIdByGroup: Record<string, Record<string, number>>;
+}
+
+/**
+ * [R5] Single source of truth helper: aggregates per-code (and per-floorGroup) billed measures
+ * directly from `computed.item_sheets[id].cadRows` so Step 4 always reconciles 0 M / $0 with Step 6.
+ */
+export function aggregateScheduleCodeMetricsFromItemSheets(
+  itemSheets?: Record<string, BillingItemSheetData>
+): Record<string, AggregatedCodeSheetMetric> {
+  const result: Record<string, AggregatedCodeSheetMetric> = {};
+  if (!itemSheets) return result;
+  for (const sheet of Object.values(itemSheets)) {
+    if (sheet.isEquipment) continue;
+    for (const r of sheet.cadRows) {
+      const code = normalizeCode(r.code) || r.code;
+      if (!result[code]) {
+        result[code] = {
+          totalMeasure: 0,
+          byItemId: {},
+          totalMeasureByGroup: {},
+          byItemIdByGroup: {},
+        };
+      }
+      const entry = result[code];
+      entry.totalMeasure = roundTo(entry.totalMeasure + r.totalMeasure, 2);
+      entry.byItemId[sheet.itemId] = roundTo(
+        (entry.byItemId[sheet.itemId] || 0) + r.totalMeasure,
+        2
+      );
+      const gk = r.floorGroupId || '__base__';
+      entry.totalMeasureByGroup[gk] = roundTo(
+        (entry.totalMeasureByGroup[gk] || 0) + r.totalMeasure,
+        2
+      );
+      if (!entry.byItemIdByGroup[gk]) entry.byItemIdByGroup[gk] = {};
+      entry.byItemIdByGroup[gk][sheet.itemId] = roundTo(
+        (entry.byItemIdByGroup[gk][sheet.itemId] || 0) + r.totalMeasure,
+        2
+      );
+    }
+  }
+  return result;
+}
+
 interface ScheduleTabProps {
   scheduleDict: Record<string, ScheduleEntry>;
   matrixRows: MatrixRow[];
+  itemSheets?: Record<string, BillingItemSheetData>;
+  cadUnitMismatches?: CadUnitMismatchWarning[];
   standardFloor: FloorPlanData;
   standardFloors?: FloorPlanData[];
   nonStandardFloors: FloorPlanData[];
@@ -84,6 +138,7 @@ interface ScheduleTabProps {
   usedCategories: Set<string>;
   billingItems?: BillingItemConfig[];
   onUpdateEntry: (code: string, patch: Partial<ScheduleEntry>) => void;
+  onClearCodeMarkerOverrides?: (code: string) => void;
   onAddEntry: (entry: ScheduleEntry) => void;
   onAddCustomCategory: (name: string) => DoorCategory | null;
   onDeleteCustomCategory: (name: string) => void;
@@ -234,6 +289,8 @@ function normalizeScheduleSort(pref?: TableSortPref): {
 export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   scheduleDict,
   matrixRows,
+  itemSheets,
+  cadUnitMismatches,
   standardFloor,
   standardFloors,
   nonStandardFloors,
@@ -244,6 +301,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   usedCategories,
   billingItems = [],
   onUpdateEntry,
+  onClearCodeMarkerOverrides,
   onAddEntry,
   onAddCustomCategory,
   onDeleteCustomCategory,
@@ -553,12 +611,16 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
   };
 
   // Aggregate usage metrics & per-marker occurrences (total / ignored / active) across all enabled floors
-  const { usageByCode, occurrencesByCode } = useMemo(() => {
+  const { usageByCode, occurrencesByCode, markerOverridesByCode } = useMemo(() => {
     const map: Record<
       string,
       { totalQty: number; ignoredQty: number; activeQty: number; totalM: number; cai: number }
     > = {};
     const occMap: Record<string, MarkerOccurrence[]> = {};
+    const ovMap: Record<
+      string,
+      { customCount: number; emptyCount: number; byFloor: Record<string, { custom: number; empty: number }> }
+    > = {};
 
     const stdList = standardFloors && standardFloors.length > 0 ? standardFloors : [standardFloor];
     const enabledStdFloors = stdList.filter((fl) => fl.enabled && fl.multiplier > 0);
@@ -586,6 +648,28 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           map[normCode].ignoredQty += mult;
         } else {
           map[normCode].activeQty += mult;
+          const hasEmptyAllocOv =
+            Array.isArray(m.override_quote_allocations) &&
+            m.override_quote_allocations.length === 0;
+          const hasCustomOv =
+            (Array.isArray(m.override_quote_allocations) &&
+              m.override_quote_allocations.length > 0) ||
+            m.override_category !== undefined;
+          if (hasEmptyAllocOv || hasCustomOv) {
+            if (!ovMap[normCode]) {
+              ovMap[normCode] = { customCount: 0, emptyCount: 0, byFloor: {} };
+            }
+            if (!ovMap[normCode].byFloor[fl.id]) {
+              ovMap[normCode].byFloor[fl.id] = { custom: 0, empty: 0 };
+            }
+            if (hasEmptyAllocOv) {
+              ovMap[normCode].emptyCount += mult;
+              ovMap[normCode].byFloor[fl.id].empty += mult;
+            } else {
+              ovMap[normCode].customCount += mult;
+              ovMap[normCode].byFloor[fl.id].custom += mult;
+            }
+          }
         }
         if (!occMap[normCode]) occMap[normCode] = [];
         occMap[normCode].push({
@@ -611,8 +695,18 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       map[normCode].cai = roundTo(map[normCode].cai + row.cai, 1);
     }
 
-    return { usageByCode: map, occurrencesByCode: occMap };
+    return { usageByCode: map, occurrencesByCode: occMap, markerOverridesByCode: ovMap };
   }, [standardFloor, standardFloors, nonStandardFloors, spaceBases.standard_floors, matrixRows]);
+
+  const itemSheetsByCode = useMemo(
+    () => aggregateScheduleCodeMetricsFromItemSheets(itemSheets),
+    [itemSheets]
+  );
+
+  const knownBillingIds = useMemo(
+    () => new Set(billingItems.map((b) => b.id)),
+    [billingItems]
+  );
 
   // Dynamic multi-column sticky freeze layout (content-adaptive widths via ResizeObserver)
   const visibleFrozenCols = useMemo(
@@ -1598,6 +1692,25 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
         )}
       </div>
 
+      {/* [R7] Cross-Unit Mismatch Warning Banner */}
+      {(cadUnitMismatches?.length || 0) > 0 && (
+        <div className="rounded-xl bg-rose-950/50 border border-rose-500/60 px-3 py-2.5 text-xs text-rose-100 space-y-1">
+          <div className="font-extrabold flex items-center gap-1.5 text-rose-200">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            偵測到 {cadUnitMismatches!.length} 筆舊案「跨單位掛載」異常（計算基準與請款品項單位不相容）
+          </div>
+          <p className="text-[11px] text-rose-200/90 leading-relaxed">
+            為避免誤改既有報價，舊案數值暫保留計算，請盡快開啟該編號掛載視窗改選相容基準：
+            {' '}
+            {cadUnitMismatches!
+              .slice(0, 6)
+              .map((w) => `${w.code} → ${formatBillingDisplayName(w.itemName)}(${w.targetUnit})`)
+              .join('、')}
+            {cadUnitMismatches!.length > 6 ? ` 等 ${cadUnitMismatches!.length} 筆` : ''}
+          </p>
+        </div>
+      )}
+
       {/* Active Filter Status Bar */}
       {hasActiveFilter && (
         <div className="rounded-xl bg-cyan-950/35 border border-cyan-500/40 px-3 py-2 flex items-center justify-between gap-2 text-xs">
@@ -1964,6 +2077,46 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           const isHot = editingDim?.code === entry.code;
           const isJumpHighlight = jumpHighlightRowId === row.rowId;
           const isBatchChecked = batchSelectedRowIds.has(row.rowId);
+          const ovStats = (() => {
+            const raw = markerOverridesByCode[normEntryCode];
+            if (!raw) return { customCount: 0, emptyCount: 0 };
+            if (!groupFloorIds) return { customCount: raw.customCount, emptyCount: raw.emptyCount };
+            let customCount = 0;
+            let emptyCount = 0;
+            for (const fid of groupFloorIds) {
+              const f = raw.byFloor[fid];
+              if (f) {
+                customCount += f.custom;
+                emptyCount += f.empty;
+              }
+            }
+            return { customCount, emptyCount };
+          })();
+          const sheetCodeMetric = itemSheetsByCode[normEntryCode];
+          const sheetRowTotalMeasure = itemSheets
+            ? group
+              ? (sheetCodeMetric?.totalMeasureByGroup[group.id] ?? 0)
+              : isFallbackUnassigned
+                ? (sheetCodeMetric?.totalMeasureByGroup['__base__'] ?? 0)
+                : (sheetCodeMetric?.totalMeasure ?? 0)
+            : null;
+          const resolveMatchedBilling = (a: QuoteAllocation) =>
+            billingItems.find((b) => allocationMatchesBillingItem(a, b, knownBillingIds));
+          const getAllocSheetMeasure = (a: QuoteAllocation): number => {
+            const matched = resolveMatchedBilling(a);
+            if (!matched || !matched.enabled) return 0;
+            if (!itemSheets) {
+              const single = computeSingleAllocationMeasure(entry.width, entry.height, a.perimeterMode);
+              return roundTo(single * a.multiplier * usage.activeQty, 2);
+            }
+            if (group) {
+              return sheetCodeMetric?.byItemIdByGroup[group.id]?.[matched.id] ?? 0;
+            }
+            if (isFallbackUnassigned) {
+              return sheetCodeMetric?.byItemIdByGroup['__base__']?.[matched.id] ?? 0;
+            }
+            return sheetCodeMetric?.byItemId[matched.id] ?? 0;
+          };
           const stickyBg =
             isJumpHighlight || isHot || isBatchChecked
               ? 'bg-cyan-950'
@@ -2002,10 +2155,19 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   <div className="h-6 flex items-center justify-center">
                     <input
                       type="checkbox"
-                      checked={isBatchChecked}
-                      onChange={() => toggleBatchRow(row.rowId)}
+                      disabled={Boolean(isFallbackUnassigned)}
+                      checked={!isFallbackUnassigned && isBatchChecked}
+                      onChange={() => {
+                        if (isFallbackUnassigned) return;
+                        toggleBatchRow(row.rowId);
+                      }}
+                      title={
+                        isFallbackUnassigned
+                          ? '未歸組樓層不支援批次修改，請先點開樓層拆分視窗將樓層加入分組'
+                          : undefined
+                      }
                       aria-label={`選取編號 ${entry.code}${group ? ` (${group.label})` : ''}`}
-                      className="rounded border-slate-600 bg-slate-900 text-cyan-400 cursor-pointer"
+                      className="rounded border-slate-600 bg-slate-900 text-cyan-400 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
                     />
                   </div>
                 </td>
@@ -2082,7 +2244,23 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                               )}
                               {isFallbackUnassigned && (
                                 <span className="px-1 py-0.2 rounded bg-amber-500/20 border border-amber-400/45 text-[9.5px] font-sans font-bold text-amber-200 leading-tight">
-                                  其他樓層
+                                  其他樓層（待歸組）
+                                </span>
+                              )}
+                              {ovStats.emptyCount > 0 && (
+                                <span
+                                  className="px-1 py-0.2 rounded bg-rose-500/20 border border-rose-400/50 text-[9px] font-sans font-bold text-rose-200 leading-tight"
+                                  title={`有 ${ovStats.emptyCount} 處標點被設為空覆寫（不計價）`}
+                                >
+                                  局部未計價
+                                </span>
+                              )}
+                              {ovStats.emptyCount === 0 && ovStats.customCount > 0 && (
+                                <span
+                                  className="px-1 py-0.2 rounded bg-amber-500/20 border border-amber-400/45 text-[9px] font-sans font-bold text-amber-200 leading-tight"
+                                  title={`有 ${ovStats.customCount} 處標點使用局部客製覆寫`}
+                                >
+                                  含局部客製
                                 </span>
                               )}
                               {!row.reviewed && row.editedAt && (
@@ -2136,21 +2314,27 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                   <div className="h-6 flex items-center">
                     <button
                       type="button"
-                      {...tapProps(() =>
+                      {...tapProps(() => {
+                        if (isFallbackUnassigned && onSetFloorGroups) {
+                          openSplitForCode(entry);
+                          return;
+                        }
                         setCatPickerTarget({
                           code: entry.code,
                           groupId: group?.id,
                           groupLabel: group?.label,
-                        })
-                      )}
+                        });
+                      })}
                       className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full border whitespace-nowrap cursor-pointer hover:ring-1 hover:ring-cyan-400/70 transition ${getCategoryBadgeClass(
                         category,
                         customCategories
                       )}`}
                       title={
-                        group
-                          ? `點擊切換「${entry.code}（${group.label}）」門窗分類`
-                          : `點擊切換「${entry.code}」門窗分類（自動同步請款品項）`
+                        isFallbackUnassigned
+                          ? '此列為未歸組樓層，請先開啟樓層拆分視窗歸入分組（避免覆蓋已拆好的分組）'
+                          : group
+                            ? `點擊切換「${entry.code}（${group.label}）」門窗分類`
+                            : `點擊切換「${entry.code}」門窗分類（自動同步請款品項）`
                       }
                     >
                       {category}
@@ -2169,7 +2353,18 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                       : 'border-r border-slate-800/70'
                   }`}
                 >
-                  {allocs.length === 0 ? (
+                  {isFallbackUnassigned ? (
+                    <button
+                      type="button"
+                      {...tapProps(() => {
+                        if (onSetFloorGroups) openSplitForCode(entry);
+                      })}
+                      className="h-6 leading-6 px-2 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-dashed border-amber-400/60 text-[10.5px] text-amber-200 flex items-center gap-1 transition cursor-pointer"
+                      title="請先將這些未歸組樓層加入既有分組或新分組，以免覆蓋已拆好的設定"
+                    >
+                      先歸入分組
+                    </button>
+                  ) : allocs.length === 0 ? (
                     <button
                       type="button"
                       {...tapProps(() =>
@@ -2187,32 +2382,51 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                     </button>
                   ) : (
                     <div className="space-y-1">
-                      {allocs.map((a) => (
-                        <button
-                          key={a.id}
-                          type="button"
-                          {...tapProps(() =>
-                            setAllocManagerTarget({
-                              code: entry.code,
-                              groupId: group?.id,
-                              groupLabel: group?.label,
-                              draft: structuredClone(allocs),
-                            })
-                          )}
-                          className="h-6 leading-6 px-2 rounded-md bg-slate-900/90 hover:bg-cyan-500/15 border border-slate-800 hover:border-cyan-400/50 font-mono text-[10.5px] text-cyan-200 flex items-center gap-1 transition select-none cursor-pointer"
-                          title={`點擊編輯「${entry.code}${group ? `（${group.label}）` : ''}」請款品項與公式`}
-                        >
-                          <span
-                            className="text-slate-200 font-sans font-semibold truncate max-w-[140px]"
-                            title={a.quoteItemName}
+                      {allocs.map((a) => {
+                        const matchedItem = resolveMatchedBilling(a);
+                        const isDisabledAlloc = Boolean(matchedItem && !matchedItem.enabled);
+                        return (
+                          <button
+                            key={a.id}
+                            type="button"
+                            {...tapProps(() =>
+                              setAllocManagerTarget({
+                                code: entry.code,
+                                groupId: group?.id,
+                                groupLabel: group?.label,
+                                draft: structuredClone(allocs),
+                              })
+                            )}
+                            className={`h-6 leading-6 px-2 rounded-md border font-mono text-[10.5px] flex items-center gap-1 transition select-none cursor-pointer ${
+                              isDisabledAlloc
+                                ? 'bg-slate-900/50 border-slate-700/70 text-slate-500 line-through opacity-75'
+                                : 'bg-slate-900/90 hover:bg-cyan-500/15 border-slate-800 hover:border-cyan-400/50 text-cyan-200'
+                            }`}
+                            title={
+                              isDisabledAlloc
+                                ? `該品項已停用（掛載已保留，重新啟用後自動恢復計價）`
+                                : `點擊編輯「${entry.code}${group ? `（${group.label}）` : ''}」請款品項與公式`
+                            }
                           >
-                            {formatBillingDisplayName(a.quoteItemName)}：
-                          </span>
-                          <span>
-                            {FORMULA_EXPR[a.perimeterMode]}×{a.multiplier}
-                          </span>
-                        </button>
-                      ))}
+                            <span
+                              className={`font-sans font-semibold truncate max-w-[140px] ${
+                                isDisabledAlloc ? 'text-slate-400' : 'text-slate-200'
+                              }`}
+                              title={a.quoteItemName}
+                            >
+                              {formatBillingDisplayName(a.quoteItemName)}：
+                            </span>
+                            <span>
+                              {FORMULA_EXPR[a.perimeterMode]}×{a.multiplier}
+                            </span>
+                            {isDisabledAlloc && (
+                              <span className="no-underline ml-0.5 px-1 rounded bg-slate-800 text-[9px] font-sans text-slate-400">
+                                已停用
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </td>
@@ -2494,47 +2708,76 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                         </td>
                       )}
 
-                      {/* 8. 總米數 / 才數 (line-by-line aligned) */}
+                      {/* 8. 總米數 / 才數 (single source of truth from item_sheets — 0 M / $0 vs Step 6) */}
                       {visibleCols.totalMeasure && (
                         <td className="px-2.5 py-2 text-right font-mono whitespace-nowrap align-top">
-                          {allocs.length === 0 ? (
-                            <div className="h-6 flex items-center justify-end gap-1.5 tabular-nums">
-                              <span className="font-bold text-sky-300">
-                                {usage.totalM.toLocaleString()} M
-                              </span>
-                              {showCai && (
-                                <span className="text-[10px] text-amber-300/90">
-                                  / {usage.cai.toLocaleString()} 才
+                          <div className="space-y-1">
+                            {allocs.length === 0 ? (
+                              <div className="h-6 flex items-center justify-end gap-1.5 tabular-nums">
+                                <span
+                                  className={`font-bold ${
+                                    (sheetRowTotalMeasure ?? 0) > 0
+                                      ? 'text-sky-300'
+                                      : 'text-rose-400'
+                                  }`}
+                                >
+                                  {(sheetRowTotalMeasure ?? 0) > 0
+                                    ? `${(sheetRowTotalMeasure ?? 0).toLocaleString()} M`
+                                    : '0 (未計價)'}
                                 </span>
-                              )}
-                            </div>
-                          ) : (
-                            <div className="space-y-1">
-                              {allocs.map((a) => {
-                                const single = computeSingleAllocationMeasure(
-                                  entry.width,
-                                  entry.height,
-                                  a.perimeterMode
-                                );
-                                const rowTotal = roundTo(
-                                  single * a.multiplier * usage.activeQty,
-                                  2
-                                );
+                              </div>
+                            ) : (
+                              allocs.map((a) => {
+                                const matchedItem = resolveMatchedBilling(a);
+                                const isDisabledAlloc = Boolean(matchedItem && !matchedItem.enabled);
+                                const rowTotal = getAllocSheetMeasure(a);
                                 return (
                                   <div
                                     key={a.id}
                                     className={`h-6 leading-6 flex items-center justify-end font-bold tabular-nums ${
-                                      a.perimeterMode === 'area_cai'
-                                        ? 'text-amber-300'
-                                        : 'text-sky-300'
+                                      isDisabledAlloc
+                                        ? 'text-slate-500'
+                                        : rowTotal <= 0 && usage.activeQty > 0
+                                          ? 'text-rose-400'
+                                          : a.perimeterMode === 'area_cai'
+                                            ? 'text-amber-300'
+                                            : 'text-sky-300'
                                     }`}
                                   >
-                                    {rowTotal.toLocaleString()} {ALLOC_UNIT[a.perimeterMode]}
+                                    {isDisabledAlloc
+                                      ? '0 (已停用)'
+                                      : `${rowTotal.toLocaleString()} ${ALLOC_UNIT[a.perimeterMode]}`}
                                   </div>
                                 );
-                              })}
-                            </div>
-                          )}
+                              })
+                            )}
+                            {itemSheets &&
+                              sheetRowTotalMeasure !== null &&
+                              (ovStats.emptyCount > 0 || ovStats.customCount > 0) && (
+                                <div className="flex items-center justify-end gap-1 text-[9.5px] font-sans">
+                                  <span
+                                    className={
+                                      ovStats.emptyCount > 0 ? 'text-rose-300' : 'text-amber-300'
+                                    }
+                                  >
+                                    實際計價 {sheetRowTotalMeasure.toLocaleString()}
+                                  </span>
+                                  {onClearCodeMarkerOverrides && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onClearCodeMarkerOverrides(entry.code);
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/45 text-rose-100 font-bold cursor-pointer"
+                                      title={`清除「${entry.code}」所有標點的局部覆寫，恢復套用門窗表掛載`}
+                                    >
+                                      清除局部覆寫
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                          </div>
                         </td>
                       )}
 
@@ -3471,7 +3714,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
             });
           };
 
-          const enabledSwapCandidates = getSelectableQuoteBillingItems(billingItems).filter(
+          const enabledSwapCandidates = getSelectableCadQuoteBillingItems(billingItems).filter(
             (b) => b.id !== batchAllocModal?.fromQuoteItemId
           );
 

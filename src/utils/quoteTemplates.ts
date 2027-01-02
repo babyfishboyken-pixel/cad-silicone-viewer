@@ -170,9 +170,9 @@ export function autoMatchQuoteItemSource(itemName: string, unit = ''): AutoMatch
     return makeCad(['toilet_door_m', 'kitchen_door_m', 'alum_interior_m']);
   }
 
-  // 4. Wood door base (木門框底座)
+  // 4. Wood door base (木門框底座 — 包含房間木門、廁所木門、廚房木門)
   if (normalized.includes('木門框底座') || (normalized.includes('木門') && normalized.includes('底座'))) {
-    return makeCad(['room_door_cnt', 'toilet_door_cnt']);
+    return makeCad(['room_door_cnt', 'toilet_door_cnt', 'kitchen_door_cnt']);
   }
 
   // 5. Space-linked equipment items
@@ -197,7 +197,6 @@ export function autoMatchQuoteItemSource(itemName: string, unit = ''): AutoMatch
     '浴缸',
     '維修孔',
     '消防箱',
-    '電梯門',
     '消防閘門',
     '排煙閘門',
     '浴室地板',
@@ -208,6 +207,10 @@ export function autoMatchQuoteItemSource(itemName: string, unit = ''): AutoMatch
   ];
   if (manualEquipKeywords.some((kw) => normalized.includes(kw))) {
     return makeEquip('manual_zero');
+  }
+
+  if (normalized.includes('電梯門')) {
+    return makeCad(['elevator_door_m']);
   }
 
   // 7. Specific door/window CAD categories
@@ -361,10 +364,8 @@ export const BUILTIN_QUOTE_TEMPLATES: QuoteTemplate[] = [
         unit: 'M',
         unit_price: 50,
         loss_factor: 1.0,
-        source_mode: 'equipment',
-        source_keys: [],
-        equipment_link: 'manual_zero',
-        default_manual_qty: 0,
+        source_mode: 'cad_sources',
+        source_keys: ['elevator_door_m'],
       },
       {
         id: 'bj_orig_11',
@@ -383,7 +384,7 @@ export const BUILTIN_QUOTE_TEMPLATES: QuoteTemplate[] = [
         unit_price: 70,
         loss_factor: 1.0,
         source_mode: 'cad_sources',
-        source_keys: ['room_door_cnt', 'toilet_door_cnt'],
+        source_keys: ['room_door_cnt', 'toilet_door_cnt', 'kitchen_door_cnt'],
       },
       {
         id: 'bj_orig_13',
@@ -553,7 +554,7 @@ export const BUILTIN_QUOTE_TEMPLATES: QuoteTemplate[] = [
         unit_price: 63,
         loss_factor: 1.0,
         source_mode: 'cad_sources',
-        source_keys: ['room_door_cnt', 'toilet_door_cnt'],
+        source_keys: ['room_door_cnt', 'toilet_door_cnt', 'kitchen_door_cnt'],
       },
       {
         id: 'bj_tc_12',
@@ -603,10 +604,8 @@ export const BUILTIN_QUOTE_TEMPLATES: QuoteTemplate[] = [
         unit: 'M',
         unit_price: 45,
         loss_factor: 1.0,
-        source_mode: 'equipment',
-        source_keys: [],
-        equipment_link: 'manual_zero',
-        default_manual_qty: 0,
+        source_mode: 'cad_sources',
+        source_keys: ['elevator_door_m'],
       },
       {
         id: 'bj_tc_17',
@@ -724,20 +723,63 @@ export function mergeWithBuiltinQuoteTemplates(
       }
     }
     if (existing && (builtin.id === 'qt_baojia_original' || builtin.id === 'qt_baojia_taichung')) {
-      const targetId = builtin.id === 'qt_baojia_original' ? 'bj_orig_02' : 'bj_tc_09';
-      const oldBk = existing.items.find((i) => i.id === targetId);
+      const targetBkId = builtin.id === 'qt_baojia_original' ? 'bj_orig_02' : 'bj_tc_09';
+      const elevId = builtin.id === 'qt_baojia_original' ? 'bj_orig_10' : 'bj_tc_16';
+      const woodBaseId = builtin.id === 'qt_baojia_original' ? 'bj_orig_12' : 'bj_tc_11';
+      let nextItems = existing.items;
+      let changed = false;
+
+      const oldBk = nextItems.find((i) => i.id === targetBkId);
       if (
         oldBk &&
         JSON.stringify([...(oldBk.source_keys || [])].sort()) ===
           JSON.stringify(['alum_interior_m', 'kitchen_door_m', 'toilet_door_m'])
       ) {
-        const newBk = builtin.items.find((i) => i.id === targetId)!;
-        existing = {
-          ...existing,
-          items: existing.items.map((it) =>
-            it.id === targetId ? { ...it, source_keys: [...newBk.source_keys] } : it
-          ),
-        };
+        const newBk = builtin.items.find((i) => i.id === targetBkId)!;
+        nextItems = nextItems.map((it) =>
+          it.id === targetBkId ? { ...it, source_keys: [...newBk.source_keys] } : it
+        );
+        changed = true;
+      }
+
+      // [R1] Upgrade cached Baojia elevator door item to CAD mode
+      const oldElev = nextItems.find((i) => i.id === elevId);
+      if (
+        oldElev &&
+        oldElev.source_mode === 'equipment' &&
+        (oldElev.name || '').includes('電梯門')
+      ) {
+        nextItems = nextItems.map((it) =>
+          it.id === elevId
+            ? {
+                ...it,
+                source_mode: 'cad_sources' as const,
+                source_keys: ['elevator_door_m'],
+                equipment_link: undefined,
+                default_manual_qty: undefined,
+              }
+            : it
+        );
+        changed = true;
+      }
+
+      // [R8] Upgrade cached Baojia wood door base item to include kitchen wood doors
+      const oldWoodBase = nextItems.find((i) => i.id === woodBaseId);
+      if (
+        oldWoodBase &&
+        JSON.stringify([...(oldWoodBase.source_keys || [])].sort()) ===
+          JSON.stringify(['room_door_cnt', 'toilet_door_cnt'])
+      ) {
+        nextItems = nextItems.map((it) =>
+          it.id === woodBaseId
+            ? { ...it, source_keys: ['room_door_cnt', 'toilet_door_cnt', 'kitchen_door_cnt'] }
+            : it
+        );
+        changed = true;
+      }
+
+      if (changed) {
+        existing = { ...existing, items: nextItems };
       }
     }
     result.push(existing || structuredClone(builtin));
@@ -806,6 +848,16 @@ export function getSelectableQuoteBillingItems(
     ...pool.filter((b) => b.kind.startsWith('cad_')),
     ...pool.filter((b) => !b.kind.startsWith('cad_')),
   ];
+}
+
+/**
+ * [R1] Returns ONLY CAD-compatible quote billing items (`kind.startsWith('cad_')`)
+ * for door/window allocation pickers (prevents mounting openings onto pure equipment blocks).
+ */
+export function getSelectableCadQuoteBillingItems(
+  billingItems: BillingItemConfig[]
+): BillingItemConfig[] {
+  return getSelectableQuoteBillingItems(billingItems).filter((b) => b.kind.startsWith('cad_'));
 }
 
 export function buildSingleTemplateBillingItem(

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { NumericInput } from './NumericInput';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -44,7 +45,7 @@ import {
   getBillingSourceValue,
   inferSourceKeysFromItem,
 } from '../utils/billingSources';
-import { evaluateBillingItem } from '../utils/calcEngine';
+import { evaluateBillingItem, roundTo } from '../utils/calcEngine';
 import { getCategoryBadgeClass } from '../utils/categories';
 import { isPublicUnit } from '../utils/geometry';
 import { PERIMETER_MODE_SHORT_LABELS } from '../utils/quoteAllocations';
@@ -86,6 +87,7 @@ interface BillingTabProps {
   onOpenQuoteManager: () => void;
   onSyncPriceToQuoteTemplate: (item: BillingItemConfig) => Promise<void>;
   onOpenEquipmentTab: () => void;
+  onNavigateToSchedule?: () => void;
   onExportExcel?: () => void;
   exportingExcel?: boolean;
   standardFloor?: FloorPlanData;
@@ -157,6 +159,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
   onOpenQuoteManager,
   onSyncPriceToQuoteTemplate,
   onOpenEquipmentTab,
+  onNavigateToSchedule,
   onExportExcel,
   exportingExcel = false,
   standardFloor,
@@ -307,22 +310,82 @@ export const BillingTab: React.FC<BillingTabProps> = ({
     return groups;
   }, [allSourceOptions]);
 
-  // Live preview for the currently edited item inside the bottom drawer.
-  // Always evaluate directly from editingItem.source_keys / manual_qty_override so preview === saved result!
+  // [Y3] Live preview for the currently edited item inside the bottom drawer.
+  // CAD items read directly from computed.item_sheets (Single Source of Truth with Step 4 & Step 6).
+  // Equipment / formula items pass computed.matrix_rows as 5th arg so door-width formulas preview accurately.
   const draftPreview = useMemo(() => {
     if (!editingItem) return null;
+    const isCad = editingItem.kind.startsWith('cad_');
+    const sheet = computed.item_sheets[editingItem.id];
+    if (isCad && sheet && !sheet.isEquipment) {
+      const cadSum = roundTo(
+        sheet.cadRows.reduce((s, r) => s + r.totalMeasure, 0),
+        2
+      );
+      const mergedSum = roundTo(
+        (sheet.mergedEquipmentRows || []).reduce((s, r) => s + r.totalQty, 0),
+        2
+      );
+      const autoRawQty = roundTo(cadSum + mergedSum, 2);
+      const rawQty =
+        editingItem.manual_qty_override != null &&
+        Number.isFinite(editingItem.manual_qty_override)
+          ? editingItem.manual_qty_override
+          : autoRawQty;
+      const lossFactor =
+        Number.isFinite(editingItem.loss_factor) && editingItem.loss_factor > 0
+          ? editingItem.loss_factor
+          : 1;
+      const effectiveQty = roundTo(rawQty * lossFactor, 2);
+      const unitPrice = editingItem.unit_price || 0;
+      const amount = Math.round(effectiveQty * unitPrice);
+      return {
+        id: editingItem.id,
+        name: editingItem.name,
+        category_group: editingItem.category_group,
+        kind: editingItem.kind,
+        unit: editingItem.unit,
+        formula: editingItem.formula,
+        raw_qty: rawQty,
+        loss_factor: lossFactor,
+        effective_qty: effectiveQty,
+        unit_price: unitPrice,
+        amount,
+        responsibility: editingItem.responsibility,
+        note: editingItem.note || '',
+      };
+    }
     return evaluateBillingItem(
       editingItem,
       computed.space_bases,
       computed.formula_scope,
-      computed.cad_metrics
+      computed.cad_metrics,
+      computed.matrix_rows
     );
   }, [
     editingItem,
+    computed.item_sheets,
     computed.space_bases,
     computed.formula_scope,
     computed.cad_metrics,
+    computed.matrix_rows,
   ]);
+
+  // [Y6] Duplicate enabled billing item name checks
+  const isNewBillNameDuplicate = useMemo(() => {
+    const clean = newBillName.trim();
+    if (!clean) return false;
+    return billingItems.some((b) => b.enabled && b.name.trim() === clean);
+  }, [billingItems, newBillName]);
+
+  const isEditingNameDuplicate = useMemo(() => {
+    if (!editingItem || !editingItem.enabled) return false;
+    const clean = editingItem.name.trim();
+    if (!clean) return false;
+    return billingItems.some(
+      (b) => b.id !== editingItem.id && b.enabled && b.name.trim() === clean
+    );
+  }, [billingItems, editingItem]);
 
   const { summary, space_bases } = computed;
 
@@ -414,13 +477,101 @@ export const BillingTab: React.FC<BillingTabProps> = ({
         </div>
       </div>
 
+      {/* [Y5 / R7 / R1] Audit Warning Banners */}
+      {(computed.unmounted_equipment_warnings?.length || 0) > 0 && (
+        <div className="rounded-2xl bg-amber-950/45 border border-amber-500/55 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100">
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-extrabold flex items-center gap-1.5 text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              有 {computed.unmounted_equipment_warnings!.length} 項啟用設備尚未掛載目標（未計入總價）
+            </div>
+            <p className="text-[11px] text-amber-200/90">
+              {computed.unmounted_equipment_warnings!
+                .map((w) => `「${w.equipmentName}」(${w.qty.toLocaleString()} ${w.unit})`)
+                .join('、')}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenEquipmentTab}
+            className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-100 font-bold text-[11px] whitespace-nowrap cursor-pointer"
+          >
+            前往步驟 5 掛載
+          </button>
+        </div>
+      )}
+
+      {(computed.unmounted_cad_codes?.length || 0) > 0 && (
+        <div className="rounded-2xl bg-amber-950/40 border border-amber-500/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100">
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-extrabold flex items-center gap-1.5 text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              有 {computed.unmounted_cad_codes!.length} 個啟用門窗編號目前為 0（未計價）
+            </div>
+            <p className="text-[11px] text-amber-200/90">
+              {computed.unmounted_cad_codes!
+                .slice(0, 8)
+                .map((w) => `${w.code}(${w.category})`)
+                .join('、')}
+              {computed.unmounted_cad_codes!.length > 8
+                ? ` 等 ${computed.unmounted_cad_codes!.length} 項`
+                : ''}
+            </p>
+          </div>
+          {onNavigateToSchedule && (
+            <button
+              type="button"
+              onClick={onNavigateToSchedule}
+              className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-100 font-bold text-[11px] whitespace-nowrap cursor-pointer"
+            >
+              前往步驟 4 檢查
+            </button>
+          )}
+        </div>
+      )}
+
+      {((computed.cad_unit_mismatches?.length || 0) > 0 ||
+        (computed.cad_non_cad_target_warnings?.length || 0) > 0) && (
+        <div className="rounded-2xl bg-rose-950/50 border border-rose-500/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-100">
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-extrabold flex items-center gap-1.5 text-rose-200">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              偵測到門窗掛載異常（
+              {(computed.cad_unit_mismatches?.length || 0) > 0
+                ? `${computed.cad_unit_mismatches!.length} 筆跨單位`
+                : ''}
+              {(computed.cad_unit_mismatches?.length || 0) > 0 &&
+              (computed.cad_non_cad_target_warnings?.length || 0) > 0
+                ? '、'
+                : ''}
+              {(computed.cad_non_cad_target_warnings?.length || 0) > 0
+                ? `${computed.cad_non_cad_target_warnings!.length} 筆誤掛純設備工項`
+                : ''}
+              ）
+            </div>
+            <p className="text-[11px] text-rose-200/90">
+              請至步驟 4 調整不相容計算基準或改掛至對應的門窗請款品項。
+            </p>
+          </div>
+          {onNavigateToSchedule && (
+            <button
+              type="button"
+              onClick={onNavigateToSchedule}
+              className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/50 text-rose-100 font-bold text-[11px] whitespace-nowrap cursor-pointer"
+            >
+              前往步驟 4 修正
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Inline Manual "+ 新增請款項目" Form (syncs immediately to Steps 2/3/4/5) */}
       {showAddBillingForm && onAddBillingItem && (
         <form
           onSubmit={(e) => {
             e.preventDefault();
             const cleanName = newBillName.trim();
-            if (!cleanName) return;
+            if (!cleanName || isNewBillNameDuplicate) return;
             const created: BillingItemConfig = {
               id: `bill_manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               name: cleanName,
@@ -473,8 +624,15 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                 value={newBillName}
                 onChange={(e) => setNewBillName(e.target.value)}
                 placeholder="例：玄關二次門矽利康、零星補工"
-                className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white focus:border-sky-400 focus:outline-none"
+                className={`w-full rounded-xl bg-slate-950 border px-3 py-2 text-xs text-white focus:outline-none ${
+                  isNewBillNameDuplicate ? 'border-rose-500' : 'border-slate-700 focus:border-sky-400'
+                }`}
               />
+              {isNewBillNameDuplicate && (
+                <p className="text-[10.5px] text-rose-300">
+                  ⚠️ 已存在同名的啟用工項，請改用不重複的名稱
+                </p>
+              )}
             </div>
 
             <div className="sm:col-span-3 space-y-1">
@@ -1618,8 +1776,15 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                     setEditingItem({ ...editingItem, name: e.target.value })
                   }
                   title={editingItem.name}
-                  className="mt-0.5 w-full bg-transparent text-base font-extrabold text-white focus:outline-none focus:border-b focus:border-sky-400"
+                  className={`mt-0.5 w-full bg-transparent text-base font-extrabold text-white focus:outline-none focus:border-b ${
+                    isEditingNameDuplicate ? 'border-b border-rose-500' : 'focus:border-sky-400'
+                  }`}
                 />
+                {isEditingNameDuplicate && (
+                  <p className="text-[11px] text-rose-300 mt-1">
+                    ⚠️ 已存在同名的啟用工項，請改用不重複的名稱以免混淆
+                  </p>
+                )}
               </div>
               <button
                 type="button"
@@ -1743,13 +1908,13 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                 />
               </div>
 
-              {/* 3A. Chinese Source Checkboxes + Manual Override (replaces English mathjs input) */}
+              {/* 3A. CAD items use Step 4 Single Source of Truth; non-CAD formula items keep Chinese source checkboxes */}
               {useChineseSourcesUI && (
                 <div className="rounded-2xl bg-slate-950 border border-slate-800 p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="text-xs font-bold text-sky-300 flex items-center gap-1.5">
                       <Calculator className="w-3.5 h-3.5" />
-                      資料來源勾選（中文）
+                      {editingItem.kind.startsWith('cad_') ? '數量來源（由步驟 4 統一控管）' : '資料來源勾選（中文）'}
                     </span>
                     <div className="inline-flex rounded-lg bg-slate-900 border border-slate-800 p-0.5 text-[11px]">
                       <button
@@ -1769,7 +1934,7 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                             : 'text-slate-400 hover:text-white'
                         }`}
                       >
-                        勾選來源加總
+                        {editingItem.kind.startsWith('cad_') ? '依步驟 4 門窗表' : '勾選來源加總'}
                       </button>
                       <button
                         type="button"
@@ -1806,6 +1971,30 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                         }
                         className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-sm font-mono font-bold text-white focus:border-amber-400 focus:outline-none"
                       />
+                    </div>
+                  ) : editingItem.kind.startsWith('cad_') ? (
+                    <div className="rounded-xl bg-slate-900/90 border border-sky-500/30 p-3.5 space-y-2.5 text-xs text-slate-300">
+                      <p className="leading-relaxed">
+                        門窗請款掛載由<strong className="text-sky-300">「步驟 4 門窗表」</strong>統一控管（單一真相來源）。此抽屜僅調整品項名稱、單位、單價、損耗、手動覆寫與啟用狀態，避免雙邊設定衝突。
+                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <span className="font-mono text-[11px] text-emerald-300">
+                          目前明細合計：{draftPreview.raw_qty.toLocaleString()} {editingItem.unit}
+                        </span>
+                        {onNavigateToSchedule && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingItem(null);
+                              onNavigateToSchedule();
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-200 font-bold text-[11px] cursor-pointer transition"
+                          >
+                            前往步驟 4 調整門窗掛載
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ) : (
                     <>
@@ -2221,19 +2410,22 @@ export const BillingTab: React.FC<BillingTabProps> = ({
             <div className="p-4 border-t border-slate-800 bg-slate-950/95 grid grid-cols-1 sm:grid-cols-2 gap-2.5 safe-bottom">
               <button
                 type="button"
+                disabled={isEditingNameDuplicate}
                 onClick={() => {
+                  if (isEditingNameDuplicate) return;
                   onUpdateBillingItem(editingItem, false);
                   setEditingItem(null);
                 }}
-                className="py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition"
+                className="py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-45 border border-slate-700 text-slate-100 font-bold text-xs flex items-center justify-center gap-1.5 transition"
               >
                 <Check className="w-4 h-4 text-sky-400" />
                 套用變更（暫存）
               </button>
               <button
                 type="button"
-                disabled={isSavingCloud}
+                disabled={isSavingCloud || isEditingNameDuplicate}
                 onClick={() => {
+                  if (isEditingNameDuplicate) return;
                   onUpdateBillingItem(editingItem, true);
                   setEditingItem(null);
                 }}

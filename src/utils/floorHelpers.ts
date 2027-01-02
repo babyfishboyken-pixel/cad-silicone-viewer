@@ -163,7 +163,11 @@ export function cloneFloorPlan(
     )
       ? m.override_quote_allocations.map((a, ai) => ({
           ...a,
-          id: `${newId}_m_${mi}_a_${ai}_${Date.now().toString(36)}`,
+          // Preserve `wet_` prefix so auto-wet cleanup continues to recognize cloned auto overrides
+          id:
+            typeof a.id === 'string' && a.id.startsWith('wet_')
+              ? `wet_${newId}_m_${mi}_a_${ai}`
+              : `${newId}_m_${mi}_a_${ai}_${Date.now().toString(36)}`,
         }))
       : undefined;
     return {

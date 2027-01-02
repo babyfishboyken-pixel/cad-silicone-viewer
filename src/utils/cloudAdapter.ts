@@ -45,7 +45,10 @@ import {
   makeEmptyDisabledStandardFloor,
   normalizeWorkflowProgress,
 } from './floorHelpers';
-import { applyDefaultAllocationsToWorkspace } from './quoteAllocations';
+import {
+  applyDefaultAllocationsToWorkspace,
+  stripAutoWetSpaceOverrides,
+} from './quoteAllocations';
 import { getDeviceIdentity } from './syncUtils';
 
 // =========================================================================
@@ -1659,8 +1662,40 @@ export function adaptCloudPayloadToWorkspace(
     workflowProgress,
   });
 
+  // [R1] Upgrade untouched legacy Baojia `電梯門矽膠` manual-zero blocks to CAD items
+  const upgradedBilling = synced.billing_items.map((b) => {
+    const normName = (b.name || '').replace(/\s+/g, '');
+    if (
+      b.kind === 'block' &&
+      b.link_mode === 'manual' &&
+      (b.manual_qty ?? 0) === 0 &&
+      b.manual_qty_override == null &&
+      normName.includes('電梯門') &&
+      (b.quote_template_item_id === 'bj_orig_10' ||
+        b.quote_template_item_id === 'bj_tc_16' ||
+        b.id.includes('bj_orig_10') ||
+        b.id.includes('bj_tc_16'))
+    ) {
+      return {
+        ...b,
+        kind: 'cad_quote_item' as const,
+        category_group: 'CAD主體工程' as const,
+        source_keys: ['elevator_door_m'],
+        formula: 'elevator_door_m',
+      };
+    }
+    return b;
+  });
+  const upgradedWs =
+    upgradedBilling.some((b, i) => b !== synced.billing_items[i])
+      ? { ...synced, billing_items: upgradedBilling }
+      : synced;
+
+  // [Y2] Strip auto wet overrides & dead legacy billing item IDs (preserving disabled items per [R2])
+  const { workspace: cleaned } = stripAutoWetSpaceOverrides(upgradedWs);
+
   // Auto-populate default quoteAllocations for legacy / freshly imported CAD projects
-  return applyDefaultAllocationsToWorkspace(synced, { overwriteExisting: false });
+  return applyDefaultAllocationsToWorkspace(cleaned, { overwriteExisting: false });
 }
 
 /**
@@ -1672,7 +1707,7 @@ export function buildGasSavePayload(
   state: WorkspaceState,
   computed: ComputedProjectResult
 ): Record<string, unknown> {
-  const { space_bases, billing_items, matrix_rows, summary } = computed;
+  const { space_bases, billing_items, item_sheets, matrix_rows, summary } = computed;
   const residentialUnits = state.units_list.filter((u) => !isPublicUnit(u));
 
   // 1. Desktop-compatible space_bases
@@ -1703,77 +1738,148 @@ export function buildGasSavePayload(
     detail_note: row.formula,
   }));
 
-  // 3. Desktop-compatible matrix_rows (human-readable sheet 2)
-  const groupedMatrix = new Map<
-    string,
-    {
-      floor_name: string;
-      category: string;
-      code: string;
-      description: string;
-      height_m: number;
-      width_m: number;
-      formula: string;
-      unit_size: number;
-      unit_counts: Record<string, number>;
-      per_floor_qty: number;
-      floors: number;
-      total_qty: number;
-      total_measure: number;
+  // 3. [R4] Sheet 3 (`3_標準層戶別明細`): expand directly from computed.item_sheets cadRows
+  //    so Sheet 3 totals match Step 6 / Sheet 2 CAD totals exactly (0 M / $0 diff).
+  //    Falls back to legacy matrix_rows ONLY when no quoteAllocations produced cadRows.
+  const formatFormula = (mode: PerimeterMode, mult: number): string => {
+    switch (mode) {
+      case 'four_sides':
+        return mult === 1 ? '(H + W) * 2' : `(H + W) * 2 * ${mult}`;
+      case 'three_sides':
+        return mult === 1 ? 'H * 2 + W' : `(H * 2 + W) * ${mult}`;
+      case 'area_cai':
+        return mult === 1 ? 'H * W * 10.89' : `H * W * 10.89 * ${mult}`;
+      case 'count':
+        return mult === 1 ? '1 樘' : `1 樘 * ${mult}`;
+      default:
+        return `(H + W) * 2 * ${mult}`;
     }
-  >();
+  };
 
-  for (const r of matrix_rows) {
-    const key = `${r.floor_name}||${r.category}||${r.code}||${r.width}||${r.height}`;
-    const entry = findScheduleEntry(state.schedule_dict, r.code)?.entry;
-    const singleMeasure =
-      r.total_qty > 0 ? roundTo(r.total_m / r.total_qty, 2) : roundTo(2 * (r.width + r.height), 2);
-    const existing = groupedMatrix.get(key);
-    if (!existing) {
-      groupedMatrix.set(key, {
-        floor_name: r.floor_name,
-        category: r.category,
+  const gasMatrixRows: Array<Record<string, unknown>> = [];
+  for (const bRow of billing_items) {
+    const sheet = item_sheets[bRow.id];
+    if (!sheet || sheet.isEquipment) continue;
+    for (const r of sheet.cadRows) {
+      const entry = findScheduleEntry(state.schedule_dict, r.code)?.entry;
+      const breakdownParts: string[] = [];
+      for (const [u, c] of Object.entries(r.unitCounts)) {
+        if (c > 0) breakdownParts.push(`${u}:${c}`);
+      }
+      if (r.publicCount > 0) breakdownParts.push(`公設:${r.publicCount}`);
+      if (r.nonStandardCount > 0) breakdownParts.push(`非標準層:${r.nonStandardCount}`);
+
+      gasMatrixRows.push({
+        floor_name:
+          r.floorGroupLabel ||
+          (r.isPerMarkerOverride
+            ? '局部客製'
+            : r.floorNames && r.floorNames.length > 0
+              ? r.floorNames.join('/')
+              : r.floors > 0
+                ? '標準層'
+                : '非標準層'),
+        category: `${sheet.itemName}｜${r.category}`,
         code: r.code,
-        description: entry?.label || `${r.category} ${Math.round(r.width * 100)}*${Math.round(r.height * 100)}`,
+        description:
+          entry?.label ||
+          `${r.category} ${Math.round(r.width * 100)}*${Math.round(r.height * 100)}`,
         height_m: r.height,
         width_m: r.width,
-        formula:
-          r.category === '落地窗、房間窗' ||
-          r.category === '工作陽台二次窗' ||
-          r.category === '廁所窗' ||
-          r.category === '梯廳排煙窗'
-            ? r.need_interior_caulk || r.category === '廁所窗'
-              ? '(H + W) * 2 * 2'
-              : '(H + W) * 2'
-            : r.category === '廁所木門' ||
-                r.category === '房間木門' ||
-                r.category === '廚房木門' ||
-                r.category === '工作陽台三合一門'
-              ? '(H * 2 + W) * 2'
-              : r.need_interior_caulk
-                ? '(H * 2 + W) * 2'
-                : 'H * 2 + W',
-        unit_size: singleMeasure,
-        unit_counts: { [r.unit]: r.qty_per_floor },
-        per_floor_qty: r.qty_per_floor,
-        floors: r.floor_multiplier,
-        total_qty: r.total_qty,
-        total_measure: r.total_m,
+        formula: formatFormula(r.perimeterMode, r.multiplier),
+        unit_size: roundTo(r.singleSize * r.multiplier, 2),
+        unit_breakdown_text: breakdownParts.join(', '),
+        per_floor_qty: r.perFloorCount,
+        floors: r.floors,
+        total_qty: r.totalQty,
+        total_measure: r.totalMeasure,
       });
-    } else {
-      existing.unit_counts[r.unit] = (existing.unit_counts[r.unit] || 0) + r.qty_per_floor;
-      existing.per_floor_qty += r.qty_per_floor;
-      existing.total_qty += r.total_qty;
-      existing.total_measure = roundTo(existing.total_measure + r.total_m, 2);
     }
   }
 
-  const gasMatrixRows = Array.from(groupedMatrix.values()).map((m) => ({
-    ...m,
-    unit_breakdown_text: Object.entries(m.unit_counts)
-      .map(([u, c]) => `${u}:${c}`)
-      .join(', '),
-  }));
+  const hasAnyAllocations =
+    Object.values(state.schedule_dict).some(
+      (e) =>
+        (Array.isArray(e.quoteAllocations) && e.quoteAllocations.length > 0) ||
+        (Array.isArray(e.floorGroups) && e.floorGroups.length > 0)
+    ) ||
+    [...getStandardFloors(state), ...state.non_standard_floors].some((fl) =>
+      fl.markers.some((m) => Array.isArray(m.override_quote_allocations))
+    );
+
+  if (!hasAnyAllocations && gasMatrixRows.length === 0 && matrix_rows.length > 0) {
+    const groupedLegacy = new Map<
+      string,
+      {
+        floor_name: string;
+        category: string;
+        code: string;
+        description: string;
+        height_m: number;
+        width_m: number;
+        formula: string;
+        unit_size: number;
+        unit_counts: Record<string, number>;
+        per_floor_qty: number;
+        floors: number;
+        total_qty: number;
+        total_measure: number;
+      }
+    >();
+    for (const r of matrix_rows) {
+      const key = `${r.floor_name}||${r.category}||${r.code}||${r.width}||${r.height}||${r.need_interior_caulk ? 1 : 0}`;
+      const entry = findScheduleEntry(state.schedule_dict, r.code)?.entry;
+      const singleMeasure =
+        r.total_qty > 0 ? roundTo(r.total_m / r.total_qty, 2) : roundTo(2 * (r.width + r.height), 2);
+      const existing = groupedLegacy.get(key);
+      if (!existing) {
+        groupedLegacy.set(key, {
+          floor_name: r.floor_name,
+          category: r.category,
+          code: r.code,
+          description:
+            entry?.label || `${r.category} ${Math.round(r.width * 100)}*${Math.round(r.height * 100)}`,
+          height_m: r.height,
+          width_m: r.width,
+          formula:
+            r.category === '落地窗、房間窗' ||
+            r.category === '工作陽台二次窗' ||
+            r.category === '廁所窗' ||
+            r.category === '梯廳排煙窗'
+              ? r.need_interior_caulk || r.category === '廁所窗'
+                ? '(H + W) * 2 * 2'
+                : '(H + W) * 2'
+              : r.category === '廁所木門' ||
+                  r.category === '房間木門' ||
+                  r.category === '廚房木門' ||
+                  r.category === '工作陽台三合一門'
+                ? '(H * 2 + W) * 2'
+                : r.need_interior_caulk
+                  ? '(H * 2 + W) * 2'
+                  : 'H * 2 + W',
+          unit_size: singleMeasure,
+          unit_counts: { [r.unit]: r.qty_per_floor },
+          per_floor_qty: r.qty_per_floor,
+          floors: r.floor_multiplier,
+          total_qty: r.total_qty,
+          total_measure: r.total_m,
+        });
+      } else {
+        existing.unit_counts[r.unit] = (existing.unit_counts[r.unit] || 0) + r.qty_per_floor;
+        existing.per_floor_qty += r.qty_per_floor;
+        existing.total_qty += r.total_qty;
+        existing.total_measure = roundTo(existing.total_measure + r.total_m, 2);
+      }
+    }
+    for (const m of groupedLegacy.values()) {
+      gasMatrixRows.push({
+        ...m,
+        unit_breakdown_text: Object.entries(m.unit_counts)
+          .map(([u, c]) => `${u}:${c}`)
+          .join(', '),
+      });
+    }
+  }
 
   // 4. Desktop v2.0 workspace_state
   const scheduleDictArray = Object.values(state.schedule_dict).map((d) => {

@@ -23,6 +23,7 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -72,6 +73,7 @@ interface EquipmentTabProps {
   unitsList?: string[];
   spaceBaseOverrides: SpaceBaseOverrides;
   customBlocks: BlockDefinition[];
+  enabledStdFloorsCount?: number;
   lastEditedEquipmentId?: string;
   onUpdateSpaceBaseOverrides: (overrides: SpaceBaseOverrides) => void;
   onUpdateBillingItem: (item: BillingItemConfig, saveCloudImmediately?: boolean) => void;
@@ -218,6 +220,7 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
   computed,
   spaceBaseOverrides,
   customBlocks,
+  enabledStdFloorsCount = 1,
   lastEditedEquipmentId,
   onUpdateSpaceBaseOverrides,
   onUpdateBillingItem,
@@ -971,6 +974,40 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
           </div>
         )}
 
+        {/* [Y7] Legacy Multi-Target Merge Warning Banner */}
+        {(computed.multi_target_merge_warnings?.length || 0) > 0 && (
+          <div className="rounded-xl bg-rose-950/50 border border-rose-500/60 px-3 py-2.5 text-xs text-rose-100 space-y-1">
+            <div className="font-extrabold flex items-center gap-1.5 text-rose-200">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              偵測到 {computed.multi_target_merge_warnings!.length} 項舊案設備原本「多選併入多個請款目標」
+            </div>
+            <p className="text-[11px] text-rose-200/90 leading-relaxed">
+              系統已自動僅計入「第一個有效目標」以防重複請款。請點選該設備的「併入目標」確認改為單一目標：
+              {' '}
+              {computed.multi_target_merge_warnings!
+                .map((w) => `「${w.equipmentName}」（原：${w.targetNames.map(formatBillingDisplayName).join('、')}）`)
+                .join('；')}
+            </p>
+          </div>
+        )}
+
+        {/* [Y5] Unmounted Merged Equipment Warning Banner */}
+        {(computed.unmounted_equipment_warnings?.length || 0) > 0 && (
+          <div className="rounded-xl bg-amber-950/45 border border-amber-500/55 px-3 py-2.5 text-xs text-amber-100 space-y-1">
+            <div className="font-extrabold flex items-center gap-1.5 text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              有 {computed.unmounted_equipment_warnings!.length} 項啟用設備尚未掛載請款目標（目前未計入總價）
+            </div>
+            <p className="text-[11px] text-amber-200/90 leading-relaxed">
+              切換建商報價單範本後請重新指定併入目標或改為獨立請款：
+              {' '}
+              {computed.unmounted_equipment_warnings!
+                .map((w) => `「${w.equipmentName}」(${w.qty.toLocaleString()} ${w.unit})`)
+                .join('、')}
+            </p>
+          </div>
+        )}
+
         {/* Collapsible Space Bases Strip */}
         <div className="rounded-xl bg-slate-950/75 border border-slate-800/90 overflow-hidden">
           <button
@@ -1056,39 +1093,68 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                   ] as const
                 ).map((field) => {
                   const overridden = spaceBaseOverrides[field.key] != null;
+                  const isMultiStdLocked =
+                    field.key === 'standard_floors' && enabledStdFloorsCount > 1;
                   return (
                     <div
                       key={field.key}
                       className={`rounded-xl p-2 border ${
                         overridden
                           ? 'bg-amber-500/10 border-amber-500/40'
-                          : 'bg-slate-900 border-slate-800'
+                          : isMultiStdLocked
+                            ? 'bg-slate-900/60 border-slate-800/80'
+                            : 'bg-slate-900 border-slate-800'
                       }`}
                     >
                       <div className="flex items-center justify-between text-[10.5px] text-slate-400 mb-1">
                         <span>{field.label}</span>
                         <span className="text-[10px] text-slate-500">自動:{field.auto}</span>
                       </div>
-                      <NumericInput
-                        allowEmpty
-                        integer
-                        min={0}
-                        value={overridden ? (spaceBaseOverrides[field.key] ?? null) : null}
-                        placeholder={String(field.cur)}
-                        onClear={() =>
-                          onUpdateSpaceBaseOverrides({
-                            ...spaceBaseOverrides,
-                            [field.key]: null,
-                          })
-                        }
-                        onValueChange={(v) =>
-                          onUpdateSpaceBaseOverrides({
-                            ...spaceBaseOverrides,
-                            [field.key]: v,
-                          })
-                        }
-                        className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1 text-xs font-mono font-bold text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
-                      />
+                      {isMultiStdLocked ? (
+                        <div className="space-y-1">
+                          <div className="w-full rounded-lg bg-slate-950/60 border border-slate-800 px-2.5 py-1 text-xs font-mono font-bold text-slate-400">
+                            {field.cur}（已鎖定）
+                          </div>
+                          <div className="text-[10px] text-sky-300/90 leading-tight">
+                            本案有多個標準層樣板，請至「步驟 1 樓層設定」個別調整倍率。
+                          </div>
+                          {overridden && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateSpaceBaseOverrides({
+                                  ...spaceBaseOverrides,
+                                  standard_floors: null,
+                                })
+                              }
+                              className="text-[10px] font-bold text-amber-300 hover:underline cursor-pointer"
+                            >
+                              清除舊覆寫 ({spaceBaseOverrides.standard_floors})
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <NumericInput
+                          allowEmpty
+                          integer
+                          min={0}
+                          value={overridden ? (spaceBaseOverrides[field.key] ?? null) : null}
+                          placeholder={String(field.cur)}
+                          onClear={() =>
+                            onUpdateSpaceBaseOverrides({
+                              ...spaceBaseOverrides,
+                              [field.key]: null,
+                            })
+                          }
+                          onValueChange={(v) =>
+                            onUpdateSpaceBaseOverrides({
+                              ...spaceBaseOverrides,
+                              [field.key]: v,
+                            })
+                          }
+                          className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1 text-xs font-mono font-bold text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                        />
+                      )}
                     </div>
                   );
                 })}
@@ -1501,9 +1567,9 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                             onClick={() =>
                               setNewTargetIds((prev) =>
                                 prev.includes(b.id)
-                                  ? prev.filter((x) => x !== b.id)
+                                  ? []
                                   : compatible
-                                    ? [...prev, b.id]
+                                    ? [b.id]
                                     : prev
                               )
                             }
@@ -1841,6 +1907,29 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
 
                     {modalIsMerged ? (
                       <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
+                        {(targetModalItem.target_billing_item_ids || []).length > 1 && (
+                          <div className="rounded-xl bg-rose-950/55 border border-rose-500/70 px-3 py-2 text-[11px] text-rose-100 mb-2">
+                            ⚠️ 此舊案設備原有多選併入目標（目前系統僅計入第一個有效目標以防重複請款），請點選下方單一目標確認！
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between text-[11px] text-slate-400 px-0.5 mb-1">
+                          <span>單選併入目標（每項設備僅能併入 1 個請款工項）</span>
+                          {(targetModalItem.target_billing_item_ids || []).length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateBillingItem({
+                                  ...targetModalItem,
+                                  equipment_mode: 'merge',
+                                  target_billing_item_ids: [],
+                                })
+                              }
+                              className="text-rose-300 hover:underline font-bold cursor-pointer"
+                            >
+                              取消併入
+                            </button>
+                          )}
+                        </div>
                         {targetBillingCandidates.some(
                           (b) =>
                             b.id !== targetModalItem.id &&
@@ -1899,23 +1988,19 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                               >
                                 <span className="flex items-center gap-2 min-w-0">
                                   <input
-                                    type="checkbox"
+                                    type="radio"
+                                    name={`eq_target_${targetModalItem.id}`}
                                     checked={checked}
                                     disabled={blocked}
                                     onChange={() => {
                                       if (blocked) return;
-                                      const cur = new Set(
-                                        targetModalItem.target_billing_item_ids || []
-                                      );
-                                      if (cur.has(b.id)) cur.delete(b.id);
-                                      else cur.add(b.id);
                                       onUpdateBillingItem({
                                         ...targetModalItem,
                                         equipment_mode: 'merge',
-                                        target_billing_item_ids: Array.from(cur),
+                                        target_billing_item_ids: [b.id],
                                       });
                                     }}
-                                    className="rounded border-slate-600 bg-slate-900 text-sky-400 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                                    className="border-slate-600 bg-slate-900 text-sky-400 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
                                   />
                                   <span className="min-w-0 flex flex-col">
                                     <span className="text-xs font-bold truncate">
