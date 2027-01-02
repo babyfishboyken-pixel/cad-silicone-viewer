@@ -616,11 +616,11 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     if (!item.enabled || !isMergedEquipmentItem(item)) {
       continue;
     }
-    const evalRow = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+    const evalRow = evaluateBillingItem(item, space_bases, formula_scope, metrics, matrix_rows);
     const mergedRow: MergedEquipmentRow = {
       id: item.id,
       name: item.name,
-      formulaLabel: describeEquipmentFormula(item, space_bases, formula_scope),
+      formulaLabel: describeEquipmentFormula(item, space_bases, formula_scope, matrix_rows),
       totalQty: evalRow.raw_qty,
       unit: item.unit,
     };
@@ -815,7 +815,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
 
       let evaluated: ComputedBillingRow;
       if (item.manual_qty_override != null && Number.isFinite(item.manual_qty_override)) {
-        evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+        evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics, matrix_rows);
       } else if (hasAnyAllocations || mergedEq.length > 0) {
         const lossFactor =
           Number.isFinite(item.loss_factor) && item.loss_factor > 0 ? item.loss_factor : 1;
@@ -838,7 +838,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
           note: item.note || '',
         };
       } else {
-        evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+        evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics, matrix_rows);
       }
 
       billing_items.push(evaluated);
@@ -858,7 +858,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
         amount: evaluated.amount,
       };
     } else {
-      let evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics);
+      let evaluated = evaluateBillingItem(item, space_bases, formula_scope, metrics, matrix_rows);
       const mergedEq = mergedEquipmentByTarget.get(item.id) || [];
       const mergedEqSum = roundTo(mergedEq.reduce((s, r) => s + r.totalQty, 0), 2);
       if (mergedEq.length > 0 && item.manual_qty_override == null) {
@@ -1072,10 +1072,53 @@ export function computeSanitaryQty(
   return Math.max(0, roundTo(qty, 2));
 }
 
+export function computeDoorLinkStats(
+  item: Pick<BillingItemConfig, 'link_mode' | 'link_door_code' | 'link_door_category'>,
+  matrixRows?: MatrixRow[]
+): {
+  totalQty: number;
+  sumWidth: number;
+  uniqueWidths: number[];
+  label: string;
+} {
+  const rows = matrixRows || [];
+  let matched: MatrixRow[] = [];
+  let label = '';
+
+  if (item.link_mode === 'by_door_code') {
+    const target = normalizeCode(item.link_door_code);
+    label = (item.link_door_code || '').trim() || '未選編號';
+    if (target) {
+      matched = rows.filter((r) => normalizeCode(r.code) === target);
+    }
+  } else if (item.link_mode === 'by_door_category') {
+    label = item.link_door_category || '未選分類';
+    if (item.link_door_category) {
+      matched = rows.filter((r) => r.category === item.link_door_category);
+    }
+  }
+
+  let totalQty = 0;
+  let sumWidth = 0;
+  const widthSet = new Set<number>();
+  for (const r of matched) {
+    totalQty += r.total_qty;
+    sumWidth += r.width * r.total_qty;
+    widthSet.add(roundTo(r.width, 2));
+  }
+  return {
+    totalQty: roundTo(totalQty, 2),
+    sumWidth: roundTo(sumWidth, 3),
+    uniqueWidths: Array.from(widthSet).sort((a, b) => a - b),
+    label,
+  };
+}
+
 export function describeEquipmentFormula(
   item: BillingItemConfig,
   bases: ComputedSpaceBases,
-  scope: Record<string, number>
+  scope: Record<string, number>,
+  matrixRows?: MatrixRow[]
 ): string {
   if (item.manual_qty_override != null && Number.isFinite(item.manual_qty_override)) {
     return `手動覆寫 ${item.manual_qty_override}`;
@@ -1106,6 +1149,29 @@ export function describeEquipmentFormula(
   }
   if (mode === 'formula') {
     return item.formula || '自訂公式';
+  }
+  if (mode === 'by_door_code' || mode === 'by_door_category') {
+    const stats = computeDoorLinkStats(item, matrixRows);
+    const mult = item.base_multiplier ?? 1;
+    if (item.link_door_metric === 'width') {
+      const depth = Number.isFinite(item.door_extra_depth) ? (item.door_extra_depth as number) : 0;
+      const widthText = stats.uniqueWidths.length === 1 ? `寬${stats.uniqueWidths[0]}` : '門寬';
+      const depthExpr =
+        depth !== 0
+          ? `(${widthText}${depth > 0 ? `+深${depth}` : `-深${Math.abs(depth)}`})`
+          : widthText;
+      return `${stats.label} ${stats.totalQty}樘 · ${depthExpr}${mult !== 1 ? `×${mult}` : ''}`;
+    }
+    const delta = Number.isFinite(item.base_delta) ? (item.base_delta as number) : 0;
+    if (delta !== 0) {
+      const signStr = delta > 0 ? `+ ${delta}` : `- ${Math.abs(delta)}`;
+      return mult !== 1
+        ? `(${stats.label} ${stats.totalQty}樘 ${signStr}) × ${mult}`
+        : `${stats.label} ${stats.totalQty}樘 ${signStr}`;
+    }
+    return mult !== 1
+      ? `${stats.label} ${stats.totalQty}樘 × ${mult}`
+      : `${stats.label} ${stats.totalQty}樘`;
   }
 
   let baseLabel = '總浴廁';
@@ -1139,7 +1205,8 @@ export function evaluateBillingItem(
   item: BillingItemConfig,
   bases: ComputedSpaceBases,
   scope: Record<string, number>,
-  cadMetrics?: ComputedCadMetrics
+  cadMetrics?: ComputedCadMetrics,
+  matrixRows?: MatrixRow[]
 ): ComputedBillingRow {
   let rawQty = 0;
   let formulaError: string | undefined;
@@ -1179,6 +1246,19 @@ export function evaluateBillingItem(
       case 'per_std_floors':
         rawQty = Math.max(0, bases.standard_floors + delta) * mult;
         break;
+      case 'by_door_code':
+      case 'by_door_category': {
+        const stats = computeDoorLinkStats(item, matrixRows);
+        if (item.link_door_metric === 'width') {
+          const depth = Number.isFinite(item.door_extra_depth)
+            ? (item.door_extra_depth as number)
+            : 0;
+          rawQty = Math.max(0, stats.sumWidth + depth * stats.totalQty) * mult;
+        } else {
+          rawQty = Math.max(0, stats.totalQty + delta) * mult;
+        }
+        break;
+      }
       case 'manual':
       default:
         rawQty = Math.max(0, item.manual_qty ?? 0);

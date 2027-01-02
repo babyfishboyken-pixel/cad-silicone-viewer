@@ -196,6 +196,7 @@ import { isPublicUnit } from './utils/geometry';
 import {
   buildBillingItemsFromQuoteTemplate,
   ensureActiveQuoteTemplateItems,
+  isQuoteTemplateBillingItem,
   mergeWithBuiltinQuoteTemplates,
 } from './utils/quoteTemplates';
 import {
@@ -6286,6 +6287,45 @@ export function App() {
     showToast('info', '已移除該積木工項');
   };
 
+  const handleReorderEquipmentItems = (orderedCustomIds: string[]) => {
+    mutateWorkspace((prev) => {
+      const isCustomEquipment = (b: BillingItemConfig) =>
+        !b.id.startsWith('cad_') &&
+        !b.kind.startsWith('cad_') &&
+        !isQuoteTemplateBillingItem(b);
+
+      const customById = new Map<string, BillingItemConfig>();
+      for (const b of prev.billing_items) {
+        if (isCustomEquipment(b)) customById.set(b.id, b);
+      }
+
+      const orderedCustom: BillingItemConfig[] = [];
+      const seen = new Set<string>();
+      for (const id of orderedCustomIds) {
+        const hit = customById.get(id);
+        if (hit && !seen.has(id)) {
+          orderedCustom.push(hit);
+          seen.add(id);
+        }
+      }
+      for (const b of prev.billing_items) {
+        if (isCustomEquipment(b) && !seen.has(b.id)) {
+          orderedCustom.push(b);
+          seen.add(b.id);
+        }
+      }
+
+      let cursor = 0;
+      const nextItems = prev.billing_items.map((b) =>
+        isCustomEquipment(b) ? orderedCustom[cursor++] : b
+      );
+      return {
+        ...prev,
+        billing_items: nextItems,
+      };
+    });
+  };
+
   const handleSaveQuoteTemplates = useCallback(
     async (nextQuoteTemplates: QuoteTemplate[], toastMsg?: string) => {
       setQuoteTemplates(nextQuoteTemplates);
@@ -7223,6 +7263,7 @@ export function App() {
             onUpdateBillingItem={handleUpdateBillingItem}
             onAddBillingItem={handleAddBillingItem}
             onDeleteBillingItem={handleDeleteBillingItem}
+            onReorderEquipmentItems={handleReorderEquipmentItems}
             onCreateCustomBlock={handleCreateCustomBlock}
           />
         )}

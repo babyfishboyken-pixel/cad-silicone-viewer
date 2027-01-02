@@ -254,6 +254,8 @@ export type BlockLinkMode =
   | 'per_floor'
   | 'per_all_floors'
   | 'per_std_floors'
+  | 'by_door_code'
+  | 'by_door_category'
   | 'formula';
 
 export interface BillingItemConfig {
@@ -278,6 +280,10 @@ export interface BillingItemConfig {
   base_delta?: number;
   base_multiplier?: number;
   manual_qty?: number;
+  link_door_code?: string;
+  link_door_category?: DoorCategory;
+  link_door_metric?: 'count' | 'width';
+  door_extra_depth?: number;
   reviewed?: boolean;
   edited_at?: string;
   // Custom category CAD billing linkage
