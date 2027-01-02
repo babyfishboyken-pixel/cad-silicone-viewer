@@ -4152,7 +4152,7 @@ export const FloorPlanTab: React.FC<FloorPlanTabProps> = ({
           <div
             ref={canvasContainerRef}
             onContextMenu={(e) => e.preventDefault()}
-            className={`no-select-touch relative rounded-2xl bg-[#070d19] border border-slate-800 overflow-hidden select-none ${
+            className={`no-select-touch relative isolate z-0 rounded-2xl bg-[#070d19] border border-slate-800 overflow-hidden select-none ${
               fullscreen
                 ? 'flex-1 min-h-0'
                 : previewOnly

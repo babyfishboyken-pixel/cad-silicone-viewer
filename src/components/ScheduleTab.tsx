@@ -2119,10 +2119,10 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           };
           const stickyBg =
             isJumpHighlight || isHot || isBatchChecked
-              ? 'bg-cyan-950'
+              ? 'bg-[#083344] group-hover:bg-[#0a3f54]'
               : row.reviewed
-                ? 'bg-emerald-950/40'
-                : 'bg-slate-950';
+                ? 'bg-[#04241b] group-hover:bg-[#073024]'
+                : 'bg-slate-950 group-hover:bg-slate-900';
           const showCai =
             category === '落地窗、房間窗' ||
             category === '工作陽台二次窗' ||
@@ -2135,7 +2135,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
             <tr
               key={row.rowId}
               data-row-id={row.rowId}
-              className={`transition-colors ${
+              className={`group transition-colors ${
                 isJumpHighlight
                   ? 'bg-cyan-500/20 ring-2 ring-inset ring-cyan-400'
                   : isHot
@@ -2145,12 +2145,12 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                       : row.reviewed
                         ? 'bg-emerald-950/20 hover:bg-emerald-950/30'
                         : 'hover:bg-slate-900/70'
-              } ${isZeroRow ? 'opacity-85' : ''}`}
+              } ${isZeroRow ? 'text-slate-400' : ''}`}
             >
               {batchMode && (
                 <td
                   style={{ left: 0, width: 36, minWidth: 36 }}
-                  className={`sticky z-10 px-1.5 py-1.5 text-center align-top border-r border-slate-800/70 ${stickyBg}`}
+                  className={`sticky z-[15] px-1.5 py-1.5 text-center align-top border-r border-slate-800/70 ${stickyBg}`}
                 >
                   <div className="h-6 flex items-center justify-center">
                     <input
@@ -2186,7 +2186,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
                       ...(group ? { floorIds: group.floorIds, groupLabel: group.label } : {}),
                     });
                   }}
-                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top cursor-pointer hover:bg-slate-900/75 transition-colors ${stickyBg} ${
+                  className={`sticky z-[15] px-1.5 py-1.5 whitespace-nowrap align-top cursor-pointer transition-colors ${stickyBg} ${
                     row.reviewed ? 'border-l-2 border-l-emerald-400/80' : ''
                   } ${
                     lastFrozenCol === 'code'
@@ -2305,7 +2305,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               {visibleCols.category && (
                 <td
                   style={{ left: frozenLeftMap.category }}
-                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${stickyBg} ${
+                  className={`sticky z-[15] px-1.5 py-1.5 whitespace-nowrap align-top ${stickyBg} ${
                     lastFrozenCol === 'category'
                       ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
                       : 'border-r border-slate-800/70'
@@ -2347,7 +2347,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
               {visibleCols.allocItems && (
                 <td
                   style={{ left: frozenLeftMap.allocItems }}
-                  className={`sticky z-10 px-1.5 py-1.5 whitespace-nowrap align-top ${stickyBg} ${
+                  className={`sticky z-[15] px-1.5 py-1.5 whitespace-nowrap align-top ${stickyBg} ${
                     lastFrozenCol === 'allocItems'
                       ? 'border-r border-slate-700/90 shadow-[4px_0_12px_-4px_rgba(2,6,23,0.9)]'
                       : 'border-r border-slate-800/70'

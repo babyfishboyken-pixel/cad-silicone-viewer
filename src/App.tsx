@@ -7725,7 +7725,7 @@ export function App() {
                 return Boolean(m && !m.ignored);
               });
               return (
-                <div className="sticky top-0 z-10 rounded-xl bg-indigo-950/95 backdrop-blur border border-cyan-500/45 px-3 py-2 flex flex-wrap items-center justify-between gap-2 shadow-lg">
+                <div className="sticky top-0 z-30 rounded-xl bg-indigo-950/95 backdrop-blur border border-cyan-500/45 px-3 py-2 flex flex-wrap items-center justify-between gap-2 shadow-lg">
                   <div className="flex items-center gap-2 min-w-0">
                     <button
                       type="button"
