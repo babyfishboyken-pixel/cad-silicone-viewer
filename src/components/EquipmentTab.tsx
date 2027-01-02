@@ -48,6 +48,7 @@ import type {
 } from '../types/project';
 import { formatBillingDisplayName } from '../utils/billingSources';
 import {
+  areBillingUnitsCompatible,
   computeDoorLinkStats,
   describeEquipmentFormula,
   evaluateBillingItem,
@@ -755,12 +756,28 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
               ) : (
                 targetIds.map((tid) => {
                   const target = billingById.get(tid);
+                  const isUnitMismatch = Boolean(
+                    target && !areBillingUnitsCompatible(item.unit, target.unit)
+                  );
                   return (
                     <span
                       key={tid}
-                      className="px-1.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/40 text-[10px] font-semibold text-sky-200 group-hover:border-sky-300 max-w-[140px] sm:max-w-[180px] truncate"
+                      className={`px-1.5 py-0.5 rounded-full border text-[10px] font-semibold max-w-[165px] sm:max-w-[205px] truncate ${
+                        isUnitMismatch
+                          ? 'bg-rose-500/20 border-rose-400/70 text-rose-200 font-bold'
+                          : 'bg-sky-500/15 border-sky-500/40 text-sky-200 group-hover:border-sky-300'
+                      }`}
+                      title={
+                        isUnitMismatch && target
+                          ? `跨單位混加警告：設備「${item.unit}」直接併入「${target.name}（${target.unit}）」`
+                          : undefined
+                      }
                     >
-                      {target ? formatBillingDisplayName(target.name) : tid}
+                      {isUnitMismatch && target
+                        ? `⚠️ 跨單位(${item.unit}→${target.unit}) ${formatBillingDisplayName(target.name)}`
+                        : target
+                          ? formatBillingDisplayName(target.name)
+                          : tid}
                     </span>
                   );
                 })
@@ -1465,35 +1482,77 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
               </div>
 
               {newMode === 'merge' ? (
-                <div className="flex flex-wrap gap-1.5">
-                  {targetBillingCandidates.length === 0 ? (
-                    <span className="text-[11px] text-slate-500">
-                      目前步驟 6 沒有可用的請款品項，可切換為「獨立請款項」。
-                    </span>
-                  ) : (
-                    targetBillingCandidates.map((b) => {
-                      const selected = newTargetIds.includes(b.id);
-                      return (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {targetBillingCandidates.length === 0 ? (
+                      <span className="text-[11px] text-slate-500">
+                        目前步驟 6 沒有可用的請款品項，可切換為「獨立請款項」。
+                      </span>
+                    ) : (
+                      targetBillingCandidates.map((b) => {
+                        const selected = newTargetIds.includes(b.id);
+                        const compatible = areBillingUnitsCompatible(newUnit, b.unit);
+                        const blocked = !selected && !compatible;
+                        return (
+                          <button
+                            key={b.id}
+                            type="button"
+                            disabled={blocked}
+                            onClick={() =>
+                              setNewTargetIds((prev) =>
+                                prev.includes(b.id)
+                                  ? prev.filter((x) => x !== b.id)
+                                  : compatible
+                                    ? [...prev, b.id]
+                                    : prev
+                              )
+                            }
+                            title={
+                              blocked
+                                ? `單位不符（設備：${newUnit || '未填'} ≠ 工項：${b.unit}），禁止直接混加`
+                                : undefined
+                            }
+                            className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold transition ${
+                              selected
+                                ? compatible
+                                  ? 'bg-sky-500/20 border-sky-400 text-sky-100 font-bold cursor-pointer'
+                                  : 'bg-rose-500/20 border-rose-400 text-rose-200 font-bold cursor-pointer'
+                                : blocked
+                                  ? 'bg-slate-950/60 border-rose-500/35 text-rose-300/65 cursor-not-allowed'
+                                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer'
+                            }`}
+                          >
+                            {formatBillingDisplayName(b.name)}（{b.unit}）
+                            {blocked ? ` · 需為 ${b.unit}` : selected && !compatible ? ' ⚠️跨單位' : ''}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                  {targetBillingCandidates.some(
+                    (b) => !areBillingUnitsCompatible(newUnit, b.unit)
+                  ) && (
+                    <div className="rounded-lg bg-rose-950/40 border border-rose-500/40 px-2.5 py-2 text-[11px] text-rose-200 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        ⚠️ 單位不同（目前為「{newUnit || '未填'}」）不可直接併入「M／才」工項，以免把數量當公尺算錯錢。
+                      </span>
+                      {targetBillingCandidates.some((b) =>
+                        areBillingUnitsCompatible('M', b.unit)
+                      ) && (
                         <button
-                          key={b.id}
                           type="button"
-                          onClick={() =>
-                            setNewTargetIds((prev) =>
-                              prev.includes(b.id)
-                                ? prev.filter((x) => x !== b.id)
-                                : [...prev, b.id]
-                            )
-                          }
-                          className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer transition ${
-                            selected
-                              ? 'bg-sky-500/20 border-sky-400 text-sky-100 font-bold'
-                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                          }`}
+                          onClick={() => {
+                            setNewUnit('M');
+                            setNewNote((prev) =>
+                              prev.trim() ? prev : '請在倍率欄輸入每座折算米數'
+                            );
+                          }}
+                          className="shrink-0 px-2 py-1 rounded-md bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/50 text-rose-100 font-bold cursor-pointer"
                         >
-                          {formatBillingDisplayName(b.name)}（{b.unit}）
+                          切為 M（改填每座折算米數）
                         </button>
-                      );
-                    })
+                      )}
+                    </div>
                   )}
                 </div>
               ) : (
@@ -1782,26 +1841,69 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
 
                     {modalIsMerged ? (
                       <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
+                        {targetBillingCandidates.some(
+                          (b) =>
+                            b.id !== targetModalItem.id &&
+                            !areBillingUnitsCompatible(targetModalItem.unit, b.unit)
+                        ) && (
+                          <div className="rounded-xl bg-rose-950/40 border border-rose-500/45 px-3 py-2 text-[11px] text-rose-200 space-y-1.5 mb-2">
+                            <div>
+                              ⚠️ 跨單位防呆：此設備單位為「<strong>{targetModalItem.unit}</strong>」，單位不相容的工項已禁止新勾選（舊案已勾選項目仍可取消）。
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const firstMismatch = targetBillingCandidates.find(
+                                  (b) =>
+                                    b.id !== targetModalItem.id &&
+                                    !areBillingUnitsCompatible(targetModalItem.unit, b.unit)
+                                );
+                                const nextUnit = firstMismatch?.unit || 'M';
+                                onUpdateBillingItem({
+                                  ...targetModalItem,
+                                  unit: nextUnit,
+                                });
+                                const editId = targetModalItem.id;
+                                setTargetModalItemId(null);
+                                setQtyModalItemId(editId);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/50 text-rose-100 font-bold cursor-pointer"
+                            >
+                              一鍵切換設備單位為 M 並調整每座折算米數
+                            </button>
+                          </div>
+                        )}
                         {targetBillingCandidates
                           .filter((b) => b.id !== targetModalItem.id)
                           .map((b) => {
                             const checked = (targetModalItem.target_billing_item_ids || []).includes(
                               b.id
                             );
+                            const compatible = areBillingUnitsCompatible(
+                              targetModalItem.unit,
+                              b.unit
+                            );
+                            const blocked = !checked && !compatible;
                             return (
                               <label
                                 key={b.id}
-                                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border cursor-pointer transition ${
+                                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border transition ${
                                   checked
-                                    ? 'bg-sky-500/15 border-sky-400/70 text-sky-100'
-                                    : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                                    ? compatible
+                                      ? 'bg-sky-500/15 border-sky-400/70 text-sky-100 cursor-pointer'
+                                      : 'bg-rose-500/15 border-rose-400/70 text-rose-100 cursor-pointer'
+                                    : blocked
+                                      ? 'bg-slate-950/60 border-rose-500/30 text-slate-500 cursor-not-allowed'
+                                      : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700 cursor-pointer'
                                 }`}
                               >
                                 <span className="flex items-center gap-2 min-w-0">
                                   <input
                                     type="checkbox"
                                     checked={checked}
+                                    disabled={blocked}
                                     onChange={() => {
+                                      if (blocked) return;
                                       const cur = new Set(
                                         targetModalItem.target_billing_item_ids || []
                                       );
@@ -1813,10 +1915,19 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                                         target_billing_item_ids: Array.from(cur),
                                       });
                                     }}
-                                    className="rounded border-slate-600 bg-slate-900 text-sky-400 cursor-pointer"
+                                    className="rounded border-slate-600 bg-slate-900 text-sky-400 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
                                   />
-                                  <span className="text-xs font-bold truncate">
-                                    {formatBillingDisplayName(b.name)}
+                                  <span className="min-w-0 flex flex-col">
+                                    <span className="text-xs font-bold truncate">
+                                      {formatBillingDisplayName(b.name)}
+                                    </span>
+                                    {!compatible && (
+                                      <span className="text-[10px] text-rose-300 font-semibold">
+                                        {checked
+                                          ? `⚠️ 舊案跨單位混加（${targetModalItem.unit} → ${b.unit}），建議取消或改單位`
+                                          : `單位不符（設備：${targetModalItem.unit} ≠ 工項：${b.unit}），請先改單位或改為獨立請款項`}
+                                      </span>
+                                    )}
                                   </span>
                                 </span>
                                 <span className="text-[10.5px] font-mono text-slate-400 shrink-0">

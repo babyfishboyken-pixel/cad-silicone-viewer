@@ -34,6 +34,43 @@ import { isMergedEquipmentItem } from './quoteTemplates';
 
 const SQM_TO_CAI = 10.89; // 1 m² = 10.89 才 (台灣工程標準換算)
 
+export type UnitDimension = 'length' | 'area_cai' | 'count' | 'labor' | 'other';
+
+export function normalizeUnitDimension(unit?: string): UnitDimension {
+  const clean = String(unit || '').trim().toLowerCase();
+  if (!clean) return 'other';
+  if (clean === 'm' || clean === '米' || clean === '公尺') return 'length';
+  if (clean === '才') return 'area_cai';
+  if (
+    clean === '座' ||
+    clean === '個' ||
+    clean === '只' ||
+    clean === '樘' ||
+    clean === '處' ||
+    clean === '組' ||
+    clean === '套' ||
+    clean === '扇' ||
+    clean === '間' ||
+    clean === '戶' ||
+    clean === '式'
+  ) {
+    return 'count';
+  }
+  if (clean === '工' || clean === '天' || clean === '日') return 'labor';
+  return 'other';
+}
+
+export function areBillingUnitsCompatible(eqUnit?: string, targetUnit?: string): boolean {
+  const dimA = normalizeUnitDimension(eqUnit);
+  const dimB = normalizeUnitDimension(targetUnit);
+  if (dimA !== 'other' && dimB !== 'other') {
+    return dimA === dimB;
+  }
+  const cleanA = String(eqUnit || '').trim().toLowerCase();
+  const cleanB = String(targetUnit || '').trim().toLowerCase();
+  return cleanA !== '' && cleanA === cleanB;
+}
+
 export function roundTo(value: number, decimals = 2): number {
   const factor = Math.pow(10, decimals);
   return Math.round((value + Number.EPSILON) * factor) / factor;
@@ -611,6 +648,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
   const billing_items: ComputedBillingRow[] = [];
 
   // Pre-collect enabled equipment items in merge mode (custom Step 5 equipment defaults to merge)
+  const billingByIdMap = new Map(state.billing_items.map((b) => [b.id, b]));
   const mergedEquipmentByTarget = new Map<string, MergedEquipmentRow[]>();
   for (const item of state.billing_items) {
     if (!item.enabled || !isMergedEquipmentItem(item)) {
@@ -618,18 +656,26 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
     }
     const evalRow = evaluateBillingItem(item, space_bases, formula_scope, metrics, matrix_rows);
     const customNote = getCustomEquipmentNote(item.note);
-    const mergedRow: MergedEquipmentRow = {
-      id: item.id,
-      name: item.name,
-      formulaLabel:
-        customNote || describeEquipmentFormula(item, space_bases, formula_scope, matrix_rows),
-      totalQty: evalRow.raw_qty,
-      unit: item.unit,
-    };
+    const baseFormulaLabel =
+      customNote || describeEquipmentFormula(item, space_bases, formula_scope, matrix_rows);
     const uniqueTargets = new Set(
       (item.target_billing_item_ids || []).map((id) => String(id || '').trim()).filter(Boolean)
     );
     for (const targetId of uniqueTargets) {
+      const targetItem = billingByIdMap.get(targetId);
+      const mismatch = Boolean(
+        targetItem && !areBillingUnitsCompatible(item.unit, targetItem.unit)
+      );
+      const mergedRow: MergedEquipmentRow = {
+        id: item.id,
+        name: item.name,
+        formulaLabel: baseFormulaLabel,
+        totalQty: evalRow.raw_qty,
+        unit: item.unit,
+        ...(mismatch && targetItem
+          ? { unitMismatch: true, targetUnit: targetItem.unit }
+          : {}),
+      };
       const list = mergedEquipmentByTarget.get(targetId) || [];
       list.push(mergedRow);
       mergedEquipmentByTarget.set(targetId, list);
@@ -764,7 +810,7 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
                     publicCount: 0,
                     nonStandardCount: 0,
                     perFloorCount: 0,
-                    floors: isMultiStd ? 0 : standard_floors,
+                    floors: 0,
                     totalQty: 0,
                     totalMeasure: 0,
                     isPerMarkerOverride: isOverride,

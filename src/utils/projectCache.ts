@@ -1,9 +1,15 @@
 import type { ProjectListItem, WorkspaceState } from '../types/project';
+import { detectMobileOrTablet } from '../services/localEngineApi';
 
 const DB_NAME = 'cad_silicone_viewer_cache_v1';
 const DB_VERSION = 1;
 const STORE_PROJECTS = 'projects';
-const MAX_CACHED_PROJECTS = 20;
+const MAX_CACHED_PROJECTS_MOBILE = 5;
+const MAX_CACHED_PROJECTS_DESKTOP = 12;
+
+export function getMaxCachedProjects(): number {
+  return detectMobileOrTablet() ? MAX_CACHED_PROJECTS_MOBILE : MAX_CACHED_PROJECTS_DESKTOP;
+}
 
 const STORAGE_LAST_ACTIVE_PROJECT_ID = 'cad_silicone_last_active_project_id';
 const STORAGE_PROJECT_LIST_META = 'cad_silicone_project_list_meta';
@@ -69,17 +75,19 @@ function openCacheDb(): Promise<IDBDatabase | null> {
 }
 
 function evictMemoryLru(): void {
-  if (memoryFallback.size <= MAX_CACHED_PROJECTS) return;
+  const maxCached = getMaxCachedProjects();
+  if (memoryFallback.size <= maxCached) return;
   const entries = Array.from(memoryFallback.values()).sort(
     (a, b) => a.lastAccessedAt - b.lastAccessedAt
   );
-  const toDrop = entries.length - MAX_CACHED_PROJECTS;
+  const toDrop = entries.length - maxCached;
   for (let i = 0; i < toDrop; i++) {
     memoryFallback.delete(entries[i].projectId);
   }
 }
 
 async function evictIndexedDbLru(db: IDBDatabase): Promise<void> {
+  const maxCached = getMaxCachedProjects();
   return new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(STORE_PROJECTS, 'readwrite');
@@ -87,9 +95,9 @@ async function evictIndexedDbLru(db: IDBDatabase): Promise<void> {
       const getAllReq = store.getAll();
       getAllReq.onsuccess = () => {
         const items = (getAllReq.result as CachedProjectRecord[]) || [];
-        if (items.length > MAX_CACHED_PROJECTS) {
+        if (items.length > maxCached) {
           items.sort((a, b) => (a.lastAccessedAt || 0) - (b.lastAccessedAt || 0));
-          const excess = items.length - MAX_CACHED_PROJECTS;
+          const excess = items.length - maxCached;
           for (let i = 0; i < excess; i++) {
             store.delete(items[i].projectId);
           }

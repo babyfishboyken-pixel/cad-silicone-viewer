@@ -479,6 +479,17 @@ export function simulateCandidateCategoryDelta(
       isWetZone: isScheduleEntryWetZone(found.entry),
       codePrefix: `sim_${found.key}`,
     });
+    const nextFloorGroups =
+      Array.isArray(found.entry.floorGroups) && found.entry.floorGroups.length >= 2
+        ? found.entry.floorGroups.map((g) => ({
+            ...g,
+            category: nextCat,
+            quoteAllocations: buildDefaultAllocationsForCategory(nextCat, ws.billing_items, {
+              isWetZone: isScheduleEntryWetZone({ ...found.entry, category: nextCat }),
+              codePrefix: `sim_${found.key}_${g.id}`,
+            }),
+          }))
+        : found.entry.floorGroups;
     const clearOv = (fl: FloorPlanData): FloorPlanData => ({
       ...fl,
       markers: fl.markers.map((m) => {
@@ -501,6 +512,7 @@ export function simulateCandidateCategoryDelta(
             ...found.entry,
             category: nextCat,
             quoteAllocations: rebuilt,
+            ...(nextFloorGroups ? { floorGroups: nextFloorGroups } : {}),
           },
         },
       },

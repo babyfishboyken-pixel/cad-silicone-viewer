@@ -761,24 +761,44 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [aiAuditPopover]);
 
-  // Unique filter option lists derived from scheduleDict
+  // Unique filter option lists derived from scheduleDict (including split floorGroups)
   const { codeOptions, categoryOptions, allocItemOptions } = useMemo(() => {
     const allEntries = Object.values(scheduleDict);
     const codes = Array.from(new Set(allEntries.map((e) => e.code))).sort((a, b) =>
       a.localeCompare(b, 'zh-Hant', { numeric: true })
     );
-    const cats = Array.from(new Set(allEntries.map((e) => e.category))).sort((a, b) =>
-      a.localeCompare(b, 'zh-Hant')
-    );
+    const catSet = new Set<string>();
     const itemSet = new Set<string>();
     let hasEmpty = false;
     for (const e of allEntries) {
-      const allocs = e.quoteAllocations ?? [];
-      if (allocs.length === 0) hasEmpty = true;
-      for (const a of allocs) {
-        itemSet.add(a.quoteItemName);
+      const hasGroups = Array.isArray(e.floorGroups) && e.floorGroups.length >= 2;
+      if (hasGroups) {
+        let groupHasAny = false;
+        for (const fg of e.floorGroups!) {
+          catSet.add(fg.category);
+          const fgAllocs = fg.quoteAllocations ?? [];
+          if (fgAllocs.length > 0) groupHasAny = true;
+          for (const a of fgAllocs) {
+            itemSet.add(a.quoteItemName);
+          }
+        }
+        const baseAllocs = e.quoteAllocations ?? [];
+        for (const a of baseAllocs) {
+          itemSet.add(a.quoteItemName);
+        }
+        if (!groupHasAny && baseAllocs.length === 0) {
+          hasEmpty = true;
+        }
+      } else {
+        catSet.add(e.category);
+        const allocs = e.quoteAllocations ?? [];
+        if (allocs.length === 0) hasEmpty = true;
+        for (const a of allocs) {
+          itemSet.add(a.quoteItemName);
+        }
       }
     }
+    const cats = Array.from(catSet).sort((a, b) => a.localeCompare(b, 'zh-Hant'));
     const items = Array.from(itemSet).sort((a, b) => a.localeCompare(b, 'zh-Hant'));
     if (hasEmpty) items.push('(未掛載)');
     return { codeOptions: codes, categoryOptions: cats, allocItemOptions: items };
@@ -824,14 +844,25 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
       if (selectedCodes !== null && !selectedCodes.has(entry.code)) {
         return false;
       }
-      if (selectedCategories !== null && !selectedCategories.has(entry.category)) {
-        return false;
+      if (selectedCategories !== null) {
+        const hasGroups = Array.isArray(entry.floorGroups) && entry.floorGroups.length >= 2;
+        const matchedCat = hasGroups
+          ? entry.floorGroups!.some((fg) => selectedCategories.has(fg.category)) ||
+            selectedCategories.has(entry.category)
+          : selectedCategories.has(entry.category);
+        if (!matchedCat) return false;
       }
       if (selectedAllocItems !== null) {
-        const allocs = entry.quoteAllocations ?? [];
-        if (allocs.length === 0) {
+        const hasGroups = Array.isArray(entry.floorGroups) && entry.floorGroups.length >= 2;
+        const allAllocs = hasGroups
+          ? [
+              ...entry.floorGroups!.flatMap((fg) => fg.quoteAllocations ?? []),
+              ...(entry.quoteAllocations ?? []),
+            ]
+          : entry.quoteAllocations ?? [];
+        if (allAllocs.length === 0) {
           if (!selectedAllocItems.has('(未掛載)')) return false;
-        } else if (!allocs.some((a) => selectedAllocItems.has(a.quoteItemName))) {
+        } else if (!allAllocs.some((a) => selectedAllocItems.has(a.quoteItemName))) {
           return false;
         }
       }
@@ -845,13 +876,52 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     });
 
     const getPrimarySingle = (e: ScheduleEntry) => {
-      const first = (e.quoteAllocations ?? [])[0];
-      return first
-        ? computeSingleAllocationMeasure(e.width, e.height, first.perimeterMode)
+      const firstAlloc =
+        Array.isArray(e.floorGroups) && e.floorGroups.length >= 2
+          ? e.floorGroups.find((fg) => fg.quoteAllocations?.length)?.quoteAllocations?.[0] ??
+            (e.quoteAllocations ?? [])[0]
+          : (e.quoteAllocations ?? [])[0];
+      return firstAlloc
+        ? computeSingleAllocationMeasure(e.width, e.height, firstAlloc.perimeterMode)
         : roundTo(2 * (e.width + e.height), 2);
     };
 
     const getRowTotalSum = (e: ScheduleEntry, activeQty: number) => {
+      if (Array.isArray(e.floorGroups) && e.floorGroups.length >= 2) {
+        const norm = normalizeCode(e.code) || e.code;
+        const occs = occurrencesByCode[norm] || [];
+        let sumTotal = 0;
+        const covered = new Set<string>();
+        for (const fg of e.floorGroups) {
+          const fgSet = new Set(fg.floorIds);
+          fg.floorIds.forEach((fid) => covered.add(fid));
+          const fgQty = occs
+            .filter((o) => !o.ignored && fgSet.has(o.floorId))
+            .reduce((s, o) => s + o.multiplier, 0);
+          sumTotal += (fg.quoteAllocations ?? []).reduce(
+            (s, a) =>
+              s +
+              computeSingleAllocationMeasure(e.width, e.height, a.perimeterMode) *
+                a.multiplier *
+                fgQty,
+            0
+          );
+        }
+        const unassignedQty = occs
+          .filter((o) => !o.ignored && !covered.has(o.floorId))
+          .reduce((s, o) => s + o.multiplier, 0);
+        if (unassignedQty > 0) {
+          sumTotal += (e.quoteAllocations ?? []).reduce(
+            (s, a) =>
+              s +
+              computeSingleAllocationMeasure(e.width, e.height, a.perimeterMode) *
+                a.multiplier *
+                unassignedQty,
+            0
+          );
+        }
+        return sumTotal;
+      }
       const allocs = e.quoteAllocations ?? [];
       if (allocs.length === 0) {
         return usageByCode[normalizeCode(e.code) || e.code]?.totalM ?? 0;
@@ -876,8 +946,20 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           cmp = a.category.localeCompare(b.category, 'zh-Hant');
           break;
         case 'allocItems': {
-          const aa = a.quoteAllocations?.[0]?.quoteItemName ?? '';
-          const bb = b.quoteAllocations?.[0]?.quoteItemName ?? '';
+          const aa =
+            (Array.isArray(a.floorGroups) && a.floorGroups.length >= 2
+              ? a.floorGroups.find((fg) => fg.quoteAllocations?.length)?.quoteAllocations?.[0]
+                  ?.quoteItemName
+              : undefined) ??
+            a.quoteAllocations?.[0]?.quoteItemName ??
+            '';
+          const bb =
+            (Array.isArray(b.floorGroups) && b.floorGroups.length >= 2
+              ? b.floorGroups.find((fg) => fg.quoteAllocations?.length)?.quoteAllocations?.[0]
+                  ?.quoteItemName
+              : undefined) ??
+            b.quoteAllocations?.[0]?.quoteItemName ??
+            '';
           cmp = aa.localeCompare(bb, 'zh-Hant');
           break;
         }
@@ -919,6 +1001,7 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
     selectedAllocItems,
     sortConfig,
     usageByCode,
+    occurrencesByCode,
     aiAuditByCode,
     hiddenCodeSet,
   ]);
@@ -1700,7 +1783,23 @@ export const ScheduleTab: React.FC<ScheduleTabProps> = ({
           return true;
         };
 
-        const filteredDisplayRows = displayRows.filter(matchesReviewFilter);
+        const matchesColumnFiltersOnRow = (r: DisplayRow): boolean => {
+          if (selectedCategories !== null && !selectedCategories.has(r.category)) {
+            return false;
+          }
+          if (selectedAllocItems !== null) {
+            if (r.allocs.length === 0) {
+              if (!selectedAllocItems.has('(未掛載)')) return false;
+            } else if (!r.allocs.some((a) => selectedAllocItems.has(a.quoteItemName))) {
+              return false;
+            }
+          }
+          return true;
+        };
+
+        const filteredDisplayRows = displayRows.filter(
+          (r) => matchesReviewFilter(r) && matchesColumnFiltersOnRow(r)
+        );
         const activeRows = filteredDisplayRows.filter((r) => r.usage.activeQty > 0);
         const zeroRows = filteredDisplayRows.filter((r) => r.usage.activeQty === 0);
         const selectableRows = zeroSectionOpen ? filteredDisplayRows : activeRows;

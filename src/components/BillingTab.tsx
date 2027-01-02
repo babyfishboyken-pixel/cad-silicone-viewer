@@ -727,6 +727,14 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                                       +{sheet.mergedEquipmentRows.length} 設備
                                     </span>
                                   )}
+                                {sheet?.mergedEquipmentRows?.some((e) => e.unitMismatch) && (
+                                  <span
+                                    className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-200 border border-rose-400/60 whitespace-nowrap"
+                                    title="併入的設備單位與此請款品項單位不同，請前往步驟 5 確認換算"
+                                  >
+                                    ⚠️ 含跨單位設備
+                                  </span>
+                                )}
                                 {item.manual_qty_override != null && (
                                   <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 whitespace-nowrap">
                                     手動
@@ -1392,22 +1400,44 @@ export const BillingTab: React.FC<BillingTabProps> = ({
                           </thead>
                           <tbody className="divide-y divide-slate-800/70">
                             {activeDetailSheet.mergedEquipmentRows.map((eq) => (
-                              <tr key={eq.id} className="hover:bg-slate-900/60">
+                              <tr
+                                key={eq.id}
+                                className={
+                                  eq.unitMismatch
+                                    ? 'bg-rose-950/40 border-l-4 border-l-rose-500 hover:bg-rose-950/55'
+                                    : 'hover:bg-slate-900/60'
+                                }
+                              >
                                 <td className="py-2 px-3 font-bold text-white">
-                                  <span className="inline-flex items-center gap-1.5">
-                                    <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/35">
-                                      設備
+                                  <div className="flex flex-col gap-0.5">
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/35">
+                                        設備
+                                      </span>
+                                      <span>{eq.name}</span>
                                     </span>
-                                    <span>{eq.name}</span>
-                                  </span>
+                                    {eq.unitMismatch && (
+                                      <span className="text-[10.5px] font-bold text-rose-300">
+                                        ⚠️ 單位不符（設備「{eq.unit}」直接併入「{activeDetailSheet.unit}」），請前往步驟 5 確認換算
+                                      </span>
+                                    )}
+                                  </div>
                                 </td>
                                 <td className="py-2 px-3 font-mono text-[11px] text-slate-300">
                                   {eq.formulaLabel}
                                 </td>
-                                <td className="py-2 px-3 text-right font-mono font-extrabold text-emerald-300">
+                                <td
+                                  className={`py-2 px-3 text-right font-mono font-extrabold ${
+                                    eq.unitMismatch ? 'text-rose-300' : 'text-emerald-300'
+                                  }`}
+                                >
                                   {eq.totalQty.toLocaleString()}
                                 </td>
-                                <td className="py-2 px-3 text-center text-slate-300">
+                                <td
+                                  className={`py-2 px-3 text-center font-bold ${
+                                    eq.unitMismatch ? 'text-rose-300' : 'text-slate-300'
+                                  }`}
+                                >
                                   {eq.unit}
                                 </td>
                               </tr>

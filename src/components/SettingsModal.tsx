@@ -7,6 +7,7 @@ import {
   KeyRound,
   Link2,
   PlayCircle,
+  RefreshCw,
   Server,
   ShieldCheck,
   Trash2,
@@ -26,6 +27,7 @@ interface SettingsModalProps {
   onSwitchDemo: () => void;
   onClearConfig: () => void;
   onDeleteCurrentProject: () => Promise<void>;
+  onForceRefreshApp?: () => Promise<void> | void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -39,6 +41,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSwitchDemo,
   onClearConfig,
   onDeleteCurrentProject,
+  onForceRefreshApp,
 }) => {
   const [url, setUrl] = useState(config.url);
   const [secret, setSecret] = useState(config.secret);
@@ -47,6 +50,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [pinging, setPinging] = useState(false);
   const [pingSuccess, setPingSuccess] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [refreshingApp, setRefreshingApp] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
@@ -277,6 +281,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <PlayCircle className="w-4 h-4 text-emerald-400" />
             切換至內建範例案場 (Demo)
           </button>
+
+          {onForceRefreshApp && (
+            <div className="pt-2 border-t border-slate-800 space-y-1.5">
+              <button
+                type="button"
+                disabled={refreshingApp}
+                onClick={async () => {
+                  setRefreshingApp(true);
+                  setError(null);
+                  try {
+                    await onForceRefreshApp();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : '強制更新與清快取失敗');
+                    setRefreshingApp(false);
+                  }
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-50 text-sky-300 border border-sky-500/30 text-xs font-semibold flex items-center justify-center gap-2 transition"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingApp ? 'animate-spin' : ''}`} />
+                {refreshingApp
+                  ? '正在更新並清理快取...'
+                  : '強制更新程式與清理圖面快取（保留連線設定與密鑰）'}
+              </button>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                僅重新載入最新前端程式並清除瀏覽器內的舊案場／PDF 底圖快取（瘦身儲存空間），
+                <strong>絕對不會清除</strong> LocalStorage 中的 GAS 網址、API Secret 與電腦轉檔網址。
+              </p>
+            </div>
+          )}
 
           {showDeleteCurrent && !isDemoMode && config.url && (
             <div className="pt-2 border-t border-slate-800">

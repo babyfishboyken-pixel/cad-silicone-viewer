@@ -23,7 +23,28 @@ export default defineConfig({
     __BUILD_TIME__: JSON.stringify(buildTime),
     __APP_FULL_VERSION__: JSON.stringify(fullVersionLabel),
   },
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: 'emit-version-json',
+      generateBundle() {
+        this.emitFile({
+          type: 'asset',
+          fileName: 'version.json',
+          source: JSON.stringify(
+            {
+              version: appVersion,
+              buildTime,
+              fullVersion: fullVersionLabel,
+            },
+            null,
+            2
+          ),
+        });
+      },
+    },
+  ],
   build: {
     target: 'es2020',
     rollupOptions: {

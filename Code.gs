@@ -317,7 +317,14 @@ function doGet(e) {
         quoteTemplates: getSheet(ss, 'quoteTemplates')
       };
       const quoteTemplates = loadQuoteTemplatesFromSheetOrChunk(tplSheets) || [];
-      return jsonOut({ ok: true, quote_templates: quoteTemplates });
+      const meta = findSysRowMeta(tplSheets.templates, 'QUOTE_TEMPLATES_V1');
+      const updatedAt = (meta && meta.updatedAt) ? meta.updatedAt : '';
+      return jsonOut({
+        ok: true,
+        quote_templates: quoteTemplates,
+        updatedAt: updatedAt,
+        updated_at: updatedAt
+      });
     }
 
     // 動作：從 Google Drive project_assets 讀取指定樓層 PDF 底圖（或向量圖層 JSON）
@@ -495,6 +502,31 @@ function doPost(e) {
       }
 
       const sysSheet = getSheet(ss, 'sys');
+      const expectedTs = normalizeTimestamp(body.expected_updated_at || body.expectedUpdatedAt);
+      const forceFlag = body.force_overwrite === true || body.forceOverwrite === true;
+      if (expectedTs && !forceFlag) {
+        const existingMeta = findSysRowMeta(sysSheet, projectName);
+        if (existingMeta && existingMeta.updatedAt) {
+          const existingMs = parseTimestampMs(existingMeta.updatedAt);
+          const expectedMs = parseTimestampMs(expectedTs);
+          const isDiff = (existingMs !== null && expectedMs !== null)
+            ? Math.abs(existingMs - expectedMs) > 1000
+            : (existingMeta.updatedAt !== expectedTs);
+          if (isDiff) {
+            return jsonOut({
+              ok: false,
+              code: 'CONFLICT',
+              gas_version: GAS_VERSION,
+              capabilities: GAS_CAPABILITIES,
+              message: '雲端案場已有較新版本，請重新整理後再更新工項狀態',
+              cloud_updated_at: existingMeta.updatedAt,
+              cloudUpdatedAt: existingMeta.updatedAt,
+              cloud_source: '其他裝置'
+            });
+          }
+        }
+      }
+
       const existingRec = loadProjectSnapshotWithMeta(sysSheet, projectName, false);
       const payload = existingRec ? existingRec.payload : null;
       if (!payload) return jsonOut({ ok: false, error: '找不到案場：' + projectName });
@@ -547,10 +579,36 @@ function doPost(e) {
 
     // 動作 4：儲存「建商報價單範本庫」
     if (action === 'save_quote_templates') {
+      const tplSheet = getSheet(ss, 'templates');
+      const expectedTs = normalizeTimestamp(body.expected_updated_at || body.expectedUpdatedAt);
+      const forceFlag = body.force_overwrite === true || body.forceOverwrite === true;
+      if (expectedTs && !forceFlag) {
+        const existingMeta = findSysRowMeta(tplSheet, 'QUOTE_TEMPLATES_V1');
+        if (existingMeta && existingMeta.updatedAt) {
+          const existingMs = parseTimestampMs(existingMeta.updatedAt);
+          const expectedMs = parseTimestampMs(expectedTs);
+          const isDiff = (existingMs !== null && expectedMs !== null)
+            ? Math.abs(existingMs - expectedMs) > 1000
+            : (existingMeta.updatedAt !== expectedTs);
+          if (isDiff) {
+            return jsonOut({
+              ok: false,
+              code: 'CONFLICT',
+              gas_version: GAS_VERSION,
+              capabilities: GAS_CAPABILITIES,
+              message: '雲端報價單範本庫已有較新版本，請重新整理後再儲存',
+              cloud_updated_at: existingMeta.updatedAt,
+              cloudUpdatedAt: existingMeta.updatedAt,
+              cloud_source: '其他裝置'
+            });
+          }
+        }
+      }
+
       const ts = nowIso();
       const quoteTemplates = Array.isArray(body.quote_templates) ? body.quote_templates : [];
       saveQuoteTemplatesToSheetAndChunk(
-        { templates: getSheet(ss, 'templates'), quoteTemplates: getSheet(ss, 'quoteTemplates') },
+        { templates: tplSheet, quoteTemplates: getSheet(ss, 'quoteTemplates') },
         quoteTemplates,
         ts
       );

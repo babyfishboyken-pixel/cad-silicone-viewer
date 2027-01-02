@@ -148,10 +148,17 @@ import {
   type AppModalKey,
 } from './utils/navHistory';
 import {
+  clearAllFloorPdfBasemaps,
   getFloorPdfBasemap,
   makeBasemapKey,
   saveFloorPdfBasemap,
 } from './utils/floorPdfBasemapCache';
+import {
+  checkForNewAppVersion,
+  forceRefreshAppPreservingCredentials,
+  stripVersionQueryParam,
+  type AppVersionInfo,
+} from './utils/appUpdater';
 import {
   clearMarkerLocalOverrides,
   findScheduleEntry,
@@ -302,6 +309,19 @@ export function App() {
   const conflictActiveRef = useRef(false);
   const [forcingOverwrite, setForcingOverwrite] = useState(false);
   const [autoSavePausedByConflict, setAutoSavePausedByConflict] = useState(false);
+  const [availableAppUpdate, setAvailableAppUpdate] = useState<AppVersionInfo | null>(null);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const lastVersionCheckAtRef = useRef<number>(0);
+
+  const runVersionCheck = useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastVersionCheckAtRef.current < 60_000) return;
+    lastVersionCheckAtRef.current = now;
+    const next = await checkForNewAppVersion();
+    if (next) {
+      setAvailableAppUpdate(next);
+    }
+  }, []);
 
   const clearAutoSaveTimer = useCallback(() => {
     if (autoSaveTimerRef.current !== null) {
@@ -1117,9 +1137,11 @@ export function App() {
     let cancelled = false;
 
     const boot = async () => {
+      stripVersionQueryParam();
       const { bound, config } = absorbUrlCredentials();
       initNavHistory();
       setGasConfig(config);
+      void runVersionCheck(true);
       if (bound) {
         showToast('success', '已透過網址參數完成一鍵綁定並自動清除敏感參數');
       }
@@ -1139,8 +1161,15 @@ export function App() {
     };
 
     void boot();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void runVersionCheck(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -3041,6 +3070,16 @@ export function App() {
     const targetNorm = normalizeCode(code);
     if (!targetNorm) return;
 
+    const existingBefore = findScheduleEntry(workspaceRef.current.schedule_dict, code)?.entry;
+    const willSyncFloorGroupsCount =
+      patch.category !== undefined &&
+      patch.quoteAllocations === undefined &&
+      patch.floorGroups === undefined &&
+      Array.isArray(existingBefore?.floorGroups) &&
+      existingBefore.floorGroups.length >= 2
+        ? existingBefore.floorGroups.length
+        : 0;
+
     mutateWorkspace((prev) => {
       const found = findScheduleEntry(prev.schedule_dict, code);
       const entryKey = found?.key || targetNorm;
@@ -3080,6 +3119,7 @@ export function App() {
       };
 
       // When category changes without explicit quoteAllocations, auto-rebuild allocations from current quote template
+      // AND keep existing split floorGroups intact while syncing all groups to the new category
       if (patch.category !== undefined && patch.quoteAllocations === undefined) {
         nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
           nextEntry.category,
@@ -3089,6 +3129,25 @@ export function App() {
             codePrefix: `alloc_${entryKey}`,
           }
         );
+        if (
+          patch.floorGroups === undefined &&
+          Array.isArray(nextEntry.floorGroups) &&
+          nextEntry.floorGroups.length >= 2
+        ) {
+          nextEntry.floorGroups = nextEntry.floorGroups.map((g) => ({
+            ...g,
+            category: nextEntry.category,
+            edited_at: nowIso,
+            quoteAllocations: buildDefaultAllocationsForCategory(
+              nextEntry.category,
+              prev.billing_items,
+              {
+                isWetZone: isScheduleEntryWetZone({ ...nextEntry, category: nextEntry.category }),
+                codePrefix: `alloc_${entryKey}_${g.id}`,
+              }
+            ),
+          }));
+        }
       }
 
       const shouldClearCategoryOv = patch.category !== undefined;
@@ -3154,6 +3213,13 @@ export function App() {
         prev.non_standard_floors.map(syncFloorMarkers)
       );
     });
+
+    if (willSyncFloorGroupsCount >= 2) {
+      showToast(
+        'info',
+        `已將「${existingBefore?.code || code}」分類同步套用至全部 ${willSyncFloorGroupsCount} 個樓層分組（可按復原退回）`
+      );
+    }
   };
 
   const handleApplyAiDimension = (
@@ -4486,22 +4552,55 @@ export function App() {
         const prevAllocs = foundPrev?.entry.quoteAllocations
           ? [...foundPrev.entry.quoteAllocations]
           : undefined;
+        const prevFloorGroups =
+          Array.isArray(foundPrev?.entry.floorGroups) && foundPrev.entry.floorGroups.length >= 2
+            ? structuredClone(foundPrev.entry.floorGroups)
+            : undefined;
+        const nextCat = foundNext.entry.category;
         const rebuilt = buildDefaultAllocationsForCategory(
-          foundNext.entry.category,
+          nextCat,
           adapted.billing_items,
           {
             isWetZone: isScheduleEntryWetZone(foundNext.entry),
             codePrefix: `alloc_${foundNext.key}`,
           }
         );
+        const nextFloorGroups =
+          Array.isArray(foundNext.entry.floorGroups) && foundNext.entry.floorGroups.length >= 2
+            ? foundNext.entry.floorGroups.map((g) => ({
+                ...g,
+                category: nextCat,
+                edited_at: new Date().toISOString(),
+                quoteAllocations: buildDefaultAllocationsForCategory(
+                  nextCat,
+                  adapted.billing_items,
+                  {
+                    isWetZone: isScheduleEntryWetZone({ ...foundNext.entry, category: nextCat }),
+                    codePrefix: `alloc_${foundNext.key}_${g.id}`,
+                  }
+                ),
+              }))
+            : foundNext.entry.floorGroups;
         nextSchedule = {
           ...nextSchedule,
-          [foundNext.key]: { ...foundNext.entry, quoteAllocations: rebuilt },
+          [foundNext.key]: {
+            ...foundNext.entry,
+            quoteAllocations: rebuilt,
+            ...(nextFloorGroups ? { floorGroups: nextFloorGroups } : {}),
+          },
         };
         return {
           ...chg,
           needs_allocation_resync: true,
           ...(prevAllocs ? { previous_quote_allocations: prevAllocs } : {}),
+          ...(prevFloorGroups
+            ? {
+                extra_meta: {
+                  ...(chg.extra_meta || {}),
+                  previous_floor_groups: prevFloorGroups,
+                },
+              }
+            : {}),
         };
       }
       if (chg.scope === 'marker' && chg.field === 'override_category' && chg.floor_id && chg.target_id) {
@@ -4694,12 +4793,27 @@ export function App() {
               { isWetZone: isScheduleEntryWetZone(nextEntry), codePrefix: `alloc_${found.key}` }
             );
           }
+          const prevFgs = options.extraMeta?.previous_floor_groups;
+          if (Array.isArray(prevFgs)) {
+            nextEntry.floorGroups = structuredClone(prevFgs) as ScheduleFloorGroup[];
+          }
         } else {
           nextEntry.quoteAllocations = buildDefaultAllocationsForCategory(
             nextCat,
             prev.billing_items,
             { isWetZone: isScheduleEntryWetZone(nextEntry), codePrefix: `alloc_${found.key}` }
           );
+          if (Array.isArray(nextEntry.floorGroups) && nextEntry.floorGroups.length >= 2) {
+            nextEntry.floorGroups = nextEntry.floorGroups.map((g) => ({
+              ...g,
+              category: nextCat,
+              edited_at: new Date().toISOString(),
+              quoteAllocations: buildDefaultAllocationsForCategory(nextCat, prev.billing_items, {
+                isWetZone: isScheduleEntryWetZone({ ...nextEntry, category: nextCat }),
+                codePrefix: `alloc_${found.key}_${g.id}`,
+              }),
+            }));
+          }
         }
       } else if (field === 'dimensions' && value && typeof value === 'object') {
         const dv = value as Record<string, unknown>;
@@ -5287,11 +5401,26 @@ export function App() {
         const prevAllocs = found.entry.quoteAllocations
           ? [...found.entry.quoteAllocations]
           : undefined;
+        const prevFloorGroups =
+          Array.isArray(found.entry.floorGroups) && found.entry.floorGroups.length >= 2
+            ? structuredClone(found.entry.floorGroups)
+            : undefined;
         const nextCat = String(option.value) as DoorCategory;
         const rebuiltAllocs = buildDefaultAllocationsForCategory(nextCat, prev.billing_items, {
           isWetZone: isScheduleEntryWetZone(found.entry),
           codePrefix: `alloc_${found.key}`,
         });
+        const nextFloorGroups = prevFloorGroups
+          ? prevFloorGroups.map((g) => ({
+              ...g,
+              category: nextCat,
+              edited_at: new Date().toISOString(),
+              quoteAllocations: buildDefaultAllocationsForCategory(nextCat, prev.billing_items, {
+                isWetZone: isScheduleEntryWetZone({ ...found.entry, category: nextCat }),
+                codePrefix: `alloc_${found.key}_${g.id}`,
+              }),
+            }))
+          : found.entry.floorGroups;
 
         const prevMarkerOverrides: Array<{
           floor_id: string;
@@ -5334,6 +5463,7 @@ export function App() {
                 ...found.entry,
                 category: nextCat,
                 quoteAllocations: rebuiltAllocs,
+                ...(nextFloorGroups ? { floorGroups: nextFloorGroups } : {}),
               },
             },
           },
@@ -5350,6 +5480,10 @@ export function App() {
           previous_value: prevCat,
           new_value: option.value,
           reason: `使用者於預審確認頁統一拍板為「${option.label}」${
+            prevFloorGroups
+              ? `（同步套用至全部 ${prevFloorGroups.length} 個樓層分組）`
+              : ''
+          }${
             prevMarkerOverrides.length > 0
               ? `（同步統一 ${prevMarkerOverrides.length} 處跨層覆寫）`
               : ''
@@ -5362,6 +5496,7 @@ export function App() {
           previous_quote_allocations: prevAllocs,
           extra_meta: {
             previous_marker_overrides: prevMarkerOverrides,
+            ...(prevFloorGroups ? { previous_floor_groups: prevFloorGroups } : {}),
             from_pending_id: item.id,
           },
         };
@@ -6643,6 +6778,37 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col overflow-x-clip">
+      {availableAppUpdate && (
+        <div
+          role="status"
+          className="sticky top-0 z-[70] bg-gradient-to-r from-sky-600 via-cyan-600 to-emerald-600 text-white px-3 py-2 flex flex-wrap items-center justify-center gap-2 shadow-lg border-b border-white/20"
+        >
+          <span className="text-xs sm:text-sm font-bold flex items-center gap-1.5">
+            <Sparkles className="w-4 h-4 shrink-0" />
+            發現新版本 {availableAppUpdate.fullVersion}（目前 {__APP_FULL_VERSION__}）
+          </span>
+          <button
+            type="button"
+            disabled={updatingApp}
+            onClick={async () => {
+              setUpdatingApp(true);
+              await forceRefreshAppPreservingCredentials({ clearVisualCaches: true });
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white text-slate-950 hover:bg-sky-50 disabled:opacity-60 text-xs font-extrabold shadow transition cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${updatingApp ? 'animate-spin' : ''}`} />
+            {updatingApp ? '更新中...' : '點此立即更新（保留連線設定）'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setAvailableAppUpdate(null)}
+            aria-label="稍後再更新"
+            className="p-1 rounded-full hover:bg-white/20 transition cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       {appView === 'lobby' ? (
         <ProjectLobby
           cards={lobbyCards}
@@ -7879,6 +8045,7 @@ export function App() {
           clearProjectMetaCache();
           clearAllUncertainSelfSaves();
           void clearAllCachedProjects();
+          void clearAllFloorPdfBasemaps();
           setGasConfig({ url: '', secret: '', engineUrl: '' });
           setProjects([]);
           setProjectOrder([]);
@@ -7894,6 +8061,10 @@ export function App() {
           rewindToLobbyHistory();
           void runSingleEngineProbe('', false);
           showToast('info', '已清除本機憑證與快取並切回 Demo 模式');
+        }}
+        onForceRefreshApp={async () => {
+          showToast('info', '正在強制更新前端程式並清理圖面快取（保留連線設定）...');
+          await forceRefreshAppPreservingCredentials({ clearVisualCaches: true });
         }}
         onDeleteCurrentProject={handleDeleteCurrentProject}
       />

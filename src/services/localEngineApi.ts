@@ -1069,12 +1069,23 @@ export interface ReviewMemoryResponse {
   template_rules: Record<string, ReviewMemoryRule[]>;
 }
 
+export interface PreReviewGenerateJobStatus {
+  job_id: string;
+  status: 'running' | 'completed' | 'failed';
+  progress_pct: number;
+  current_stage: string;
+  elapsed_s: number;
+  error?: string | null;
+  result?: { ok: boolean; bundle: PreReviewBundleMeta } | null;
+}
+
 export async function generatePreReviewBundleViaEngine(
   engineBaseUrl: string,
   apiSecret: string,
   projectId: string,
   workspaceData: unknown,
-  floorIds?: string[]
+  floorIds?: string[],
+  onProgress?: (status: PreReviewGenerateJobStatus) => void
 ): Promise<{ ok: boolean; bundle: PreReviewBundleMeta }> {
   const baseUrl = normalizeBaseUrl(engineBaseUrl);
   if (!baseUrl) {
@@ -1083,29 +1094,117 @@ export async function generatePreReviewBundleViaEngine(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (apiSecret.trim()) headers['X-API-Secret'] = apiSecret.trim();
 
-  const targetUrl = `${baseUrl}/api/pre-review/generate`;
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 120000);
-  let res: Response;
+  const bodyJson = JSON.stringify({
+    project_id: projectId,
+    workspace_data: workspaceData,
+    ...(floorIds && floorIds.length > 0 ? { floor_ids: floorIds } : {}),
+  });
+
+  // 1. Try async job starter first (/api/pre-review/generate/start) to avoid 120s timeout on large projects
+  const startUrl = `${baseUrl}/api/pre-review/generate/start`;
+  const startController = new AbortController();
+  const startTimer = window.setTimeout(() => startController.abort(), 60000);
+  let startRes: Response;
   try {
-    res = await fetch(targetUrl, {
+    startRes = await fetch(startUrl, {
       method: 'POST',
       mode: 'cors',
       cache: 'no-store',
       headers,
-      body: JSON.stringify({
-        project_id: projectId,
-        workspace_data: workspaceData,
-        ...(floorIds && floorIds.length > 0 ? { floor_ids: floorIds } : {}),
-      }),
-      signal: controller.signal,
+      body: bodyJson,
+      signal: startController.signal,
     });
   } catch (err) {
-    throw formatEngineNetworkError('產生 AI 預審包', targetUrl, err, 120);
+    throw formatEngineNetworkError('啟動 AI 預審包背景任務', startUrl, err, 60);
   } finally {
-    window.clearTimeout(timer);
+    window.clearTimeout(startTimer);
   }
-  return handleEngineJsonResponse(res, '產生 AI 預審包失敗', targetUrl);
+
+  if (startRes.status === 401) {
+    throw new Error(
+      `API Secret 驗證失敗 (HTTP 401)｜網址：${maskUrlForDiagnostic(startUrl)}`
+    );
+  }
+
+  // Backward-compatible fallback if talking to an older backend without /generate/start
+  if (startRes.status === 404) {
+    const targetUrl = `${baseUrl}/api/pre-review/generate`;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 120000);
+    let res: Response;
+    try {
+      res = await fetch(targetUrl, {
+        method: 'POST',
+        mode: 'cors',
+        cache: 'no-store',
+        headers,
+        body: bodyJson,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw formatEngineNetworkError('產生 AI 預審包', targetUrl, err, 120);
+    } finally {
+      window.clearTimeout(timer);
+    }
+    return handleEngineJsonResponse(res, '產生 AI 預審包失敗', targetUrl);
+  }
+
+  const startData = await handleEngineJsonResponse<PreReviewGenerateJobStatus>(
+    startRes,
+    '啟動 AI 預審包失敗',
+    startUrl
+  );
+  onProgress?.(startData);
+  if (startData.status === 'completed' && startData.result) {
+    return startData.result;
+  }
+  if (startData.status === 'failed') {
+    throw new Error(startData.error || '產生 AI 預審包失敗');
+  }
+
+  // 2. Poll job status every 1.5s until completed/failed (no 120s timeout ceiling)
+  const pollUrl = `${baseUrl}/api/pre-review/generate/jobs/${encodeURIComponent(startData.job_id)}`;
+  let consecutiveErrors = 0;
+  while (true) {
+    await new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 1500);
+    });
+
+    const pollController = new AbortController();
+    const pollTimer = window.setTimeout(() => pollController.abort(), 20000);
+    let pollRes: Response;
+    try {
+      pollRes = await fetch(pollUrl, {
+        method: 'GET',
+        mode: 'cors',
+        cache: 'no-store',
+        headers,
+        signal: pollController.signal,
+      });
+      consecutiveErrors = 0;
+    } catch (err) {
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 10) {
+        throw formatEngineNetworkError('查詢 AI 預審包進度', pollUrl, err, 20);
+      }
+      continue;
+    } finally {
+      window.clearTimeout(pollTimer);
+    }
+
+    const job = await handleEngineJsonResponse<PreReviewGenerateJobStatus>(
+      pollRes,
+      '查詢 AI 預審包進度失敗',
+      pollUrl
+    );
+    onProgress?.(job);
+    if (job.status === 'completed' && job.result) {
+      return job.result;
+    }
+    if (job.status === 'failed') {
+      throw new Error(job.error || '產生 AI 預審包失敗');
+    }
+  }
 }
 
 export async function getPreReviewStatusViaEngine(

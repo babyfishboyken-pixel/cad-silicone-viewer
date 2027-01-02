@@ -1,4 +1,12 @@
 import type { CadLayer, CadLineTuple } from '../types/project';
+import { detectMobileOrTablet } from '../services/localEngineApi';
+
+const MAX_CACHED_BASEMAPS_MOBILE = 12;
+const MAX_CACHED_BASEMAPS_DESKTOP = 24;
+
+export function getMaxCachedBasemaps(): number {
+  return detectMobileOrTablet() ? MAX_CACHED_BASEMAPS_MOBILE : MAX_CACHED_BASEMAPS_DESKTOP;
+}
 
 export interface PdfOverlayMatrix {
   a: number;
@@ -129,15 +137,73 @@ export async function getFloorPdfBasemap(
   });
 }
 
+function evictMemoryBasemapLru(): void {
+  const maxCached = getMaxCachedBasemaps();
+  if (memoryFallback.size <= maxCached) return;
+  const entries = Array.from(memoryFallback.values()).sort(
+    (a, b) => (a.updatedAt || 0) - (b.updatedAt || 0)
+  );
+  const toDrop = entries.length - maxCached;
+  for (let i = 0; i < toDrop; i++) {
+    memoryFallback.delete(entries[i].key);
+  }
+}
+
+async function evictBasemapLru(db: IDBDatabase): Promise<void> {
+  const maxCached = getMaxCachedBasemaps();
+  return new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_BASEMAPS, 'readwrite');
+      const store = tx.objectStore(STORE_BASEMAPS);
+      const getAllReq = store.getAll();
+      getAllReq.onsuccess = () => {
+        const items = (getAllReq.result as FloorPdfBasemapRecord[]) || [];
+        if (items.length > maxCached) {
+          items.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+          const excess = items.length - maxCached;
+          for (let i = 0; i < excess; i++) {
+            store.delete(items[i].key);
+            memoryFallback.delete(items[i].key);
+          }
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 export async function saveFloorPdfBasemap(record: FloorPdfBasemapRecord): Promise<void> {
   memoryFallback.set(record.key, record);
+  evictMemoryBasemapLru();
+  const db = await openBasemapDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_BASEMAPS, 'readwrite');
+      const store = tx.objectStore(STORE_BASEMAPS);
+      store.put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+  await evictBasemapLru(db);
+}
+
+export async function clearAllFloorPdfBasemaps(): Promise<void> {
+  memoryFallback.clear();
   const db = await openBasemapDb();
   if (!db) return;
   return new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(STORE_BASEMAPS, 'readwrite');
-      const store = tx.objectStore(STORE_BASEMAPS);
-      store.put(record);
+      tx.objectStore(STORE_BASEMAPS).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
       tx.onabort = () => resolve();

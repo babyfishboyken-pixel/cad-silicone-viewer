@@ -733,6 +733,8 @@ export async function updateItemStatusInCloud(
     item_id: string;
     status: ResponsibilityStatus;
     remark: string;
+    expected_updated_at?: string;
+    force_overwrite?: boolean;
   }
 ): Promise<{
   ok: boolean;
@@ -746,6 +748,11 @@ export async function updateItemStatusInCloud(
     item_id: params.item_id,
     status: params.status,
     remark: params.remark,
+    ...(params.force_overwrite
+      ? { force_overwrite: true, forceOverwrite: true }
+      : params.expected_updated_at
+        ? { expected_updated_at: params.expected_updated_at }
+        : {}),
   });
 }
 
@@ -775,12 +782,21 @@ export async function saveCloudQuoteTemplates(
   legacyFallback?: {
     templates: BuilderTemplate[];
     customBlocks: BlockDefinition[];
+  },
+  options?: {
+    expected_updated_at?: string;
+    force_overwrite?: boolean;
   }
-): Promise<{ ok: boolean; updated_at?: string; message?: string }> {
+): Promise<{ ok: boolean; updatedAt?: string; updated_at?: string; message?: string }> {
   try {
     return await gasPost(config, {
       action: 'save_quote_templates',
       quote_templates: quoteTemplates,
+      ...(options?.force_overwrite
+        ? { force_overwrite: true, forceOverwrite: true }
+        : options?.expected_updated_at
+          ? { expected_updated_at: options.expected_updated_at }
+          : {}),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';

@@ -1738,12 +1738,21 @@ export function buildGasSavePayload(
         height_m: r.height,
         width_m: r.width,
         formula:
-      r.category === '落地窗、房間窗' ||
-      r.category === '工作陽台二次窗' ||
-      r.category === '廁所窗' ||
-      r.category === '梯廳排煙窗'
-        ? '(H + W) * 2'
-        : 'H * 2 + W',
+          r.category === '落地窗、房間窗' ||
+          r.category === '工作陽台二次窗' ||
+          r.category === '廁所窗' ||
+          r.category === '梯廳排煙窗'
+            ? r.need_interior_caulk || r.category === '廁所窗'
+              ? '(H + W) * 2 * 2'
+              : '(H + W) * 2'
+            : r.category === '廁所木門' ||
+                r.category === '房間木門' ||
+                r.category === '廚房木門' ||
+                r.category === '工作陽台三合一門'
+              ? '(H * 2 + W) * 2'
+              : r.need_interior_caulk
+                ? '(H * 2 + W) * 2'
+                : 'H * 2 + W',
         unit_size: singleMeasure,
         unit_counts: { [r.unit]: r.qty_per_floor },
         per_floor_qty: r.qty_per_floor,

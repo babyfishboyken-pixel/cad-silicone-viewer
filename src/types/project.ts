@@ -617,6 +617,8 @@ export interface MergedEquipmentRow {
   formulaLabel: string;
   totalQty: number;
   unit: string;
+  unitMismatch?: boolean;
+  targetUnit?: string;
 }
 
 export interface BillingItemSheetData {
