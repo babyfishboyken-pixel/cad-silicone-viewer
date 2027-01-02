@@ -191,6 +191,7 @@ import {
   getEffectiveMarkerAllocations,
   isMarkerInWetSpace,
   isScheduleEntryWetZone,
+  stripAutoWetSpaceOverrides,
   syncAllocationsAfterBillingItemsUpdate,
 } from './utils/quoteAllocations';
 import { isPublicUnit } from './utils/geometry';
@@ -971,15 +972,28 @@ export function App() {
             (!targetMeta.updated_at ||
               areTimestampsEquivalent(existingCache.updatedAt, targetMeta.updated_at))
           ) {
-            setWorkspace(existingCache.workspace);
+            const { workspace: cleanedWs, removedCount } = stripAutoWetSpaceOverrides(
+              existingCache.workspace
+            );
+            workspaceRef.current = cleanedWs;
+            setWorkspace(cleanedWs);
             setBaseUpdatedAt(existingCache.updatedAt);
             setIsDemoMode(false);
-            setHasUnsavedChanges(false);
+            if (removedCount > 0) {
+              await putCachedProject(targetId, cleanedWs, existingCache.updatedAt);
+              setHasUnsavedChanges(true);
+              showToast(
+                'info',
+                `已自動清除 ${removedCount} 筆系統先前誤判的局部客製，請點儲存同步回雲端`
+              );
+            } else {
+              setHasUnsavedChanges(false);
+            }
             setCloudNewerNotice(null);
             saveLastActiveProjectId(targetId);
             setSyncStatus('synced');
-            if (!options?.silentToast) {
-              showToast('success', `⚡ 已載入案場：${existingCache.workspace.project_name}`);
+            if (!options?.silentToast && removedCount === 0) {
+              showToast('success', `⚡ 已載入案場：${cleanedWs.project_name}`);
             }
             void syncTemplatesFromCloud(cfg, true);
             return;
@@ -1418,17 +1432,34 @@ export function App() {
     // 1. Check IndexedDB cache first -> 0-second switch with ZERO network traffic when up-to-date!
     const cached = forceFetchFromCloud ? null : await getCachedProject(projectName);
     if (cached && (!cloudTs || areTimestampsEquivalent(cached.updatedAt, cloudTs))) {
-      workspaceRef.current = cached.workspace;
-      setWorkspace(cached.workspace);
+      const { workspace: cleanedWs, removedCount } = stripAutoWetSpaceOverrides(
+        cached.workspace
+      );
+      workspaceRef.current = cleanedWs;
+      setWorkspace(cleanedWs);
       setBaseUpdatedAt(cached.updatedAt || cloudTs);
       setIsDemoMode(false);
-      setHasUnsavedChanges(false);
-      setSyncStatus('synced');
-      setAutoSaveState('synced');
-      const wfCnt = countCompletedWorkflowSteps(cached.workspace.workflowProgress);
-      saveProjectWorkflowCount(cached.workspace.project_name, wfCnt);
-      setWorkflowProgressMeta((prev) => ({ ...prev, [cached.workspace.project_name]: wfCnt }));
-      showToast('success', `⚡ 本機快取秒開：${cached.workspace.project_name}`);
+      if (removedCount > 0) {
+        await putCachedProject(projectName, cleanedWs, cached.updatedAt || cloudTs);
+        setHasUnsavedChanges(true);
+        setSyncStatus('synced');
+        setAutoSaveState('idle');
+      } else {
+        setHasUnsavedChanges(false);
+        setSyncStatus('synced');
+        setAutoSaveState('synced');
+      }
+      const wfCnt = countCompletedWorkflowSteps(cleanedWs.workflowProgress);
+      saveProjectWorkflowCount(cleanedWs.project_name, wfCnt);
+      setWorkflowProgressMeta((prev) => ({ ...prev, [cleanedWs.project_name]: wfCnt }));
+      if (removedCount > 0) {
+        showToast(
+          'info',
+          `已自動清除 ${removedCount} 筆系統先前誤判的局部客製，請點儲存同步回雲端`
+        );
+      } else {
+        showToast('success', `⚡ 本機快取秒開：${cleanedWs.project_name}`);
+      }
       return true;
     }
 
@@ -1470,14 +1501,24 @@ export function App() {
     } catch (err) {
       // If offline but stale cache exists (and not forcing fresh reload), still let user open the cached copy safely!
       if (cached) {
-        workspaceRef.current = cached.workspace;
-        setWorkspace(cached.workspace);
+        const { workspace: cleanedWs, removedCount } = stripAutoWetSpaceOverrides(
+          cached.workspace
+        );
+        workspaceRef.current = cleanedWs;
+        setWorkspace(cleanedWs);
         setBaseUpdatedAt(cached.updatedAt);
         setIsDemoMode(false);
-        setHasUnsavedChanges(false);
+        setHasUnsavedChanges(removedCount > 0);
         setSyncStatus('offline');
         setAutoSaveState('idle');
-        showToast('info', `雲端無法連線，已開啟本機快取版本：${cached.workspace.project_name}`);
+        if (removedCount > 0) {
+          showToast(
+            'info',
+            `已自動清除 ${removedCount} 筆系統先前誤判的局部客製，請連線後點儲存同步回雲端`
+          );
+        } else {
+          showToast('info', `雲端無法連線，已開啟本機快取版本：${cleanedWs.project_name}`);
+        }
         return true;
       } else {
         setSyncStatus('offline');

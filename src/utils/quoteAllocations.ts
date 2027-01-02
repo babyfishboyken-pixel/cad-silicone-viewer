@@ -362,6 +362,42 @@ export function isAutoWetSpaceOverride(allocs?: QuoteAllocation[]): boolean {
 }
 
 /**
+ * Strips any previously auto-generated wet-space `override_quote_allocations` (IDs prefixed `wet_`)
+ * while preserving all user-manual overrides (whose IDs never start with `wet_`).
+ */
+export function stripAutoWetSpaceOverrides(
+  state: WorkspaceState
+): { workspace: WorkspaceState; removedCount: number } {
+  let removedCount = 0;
+
+  const cleanFloor = (fl: FloorPlanData): FloorPlanData => {
+    let changed = false;
+    const nextMarkers = fl.markers.map((m) => {
+      if (isAutoWetSpaceOverride(m.override_quote_allocations)) {
+        changed = true;
+        removedCount += 1;
+        const copy = { ...m };
+        delete copy.override_quote_allocations;
+        return copy;
+      }
+      return m;
+    });
+    return changed ? { ...fl, markers: nextMarkers } : fl;
+  };
+
+  const nextStdFloors = getStandardFloors(state).map(cleanFloor);
+  const nextNonStdFloors = state.non_standard_floors.map(cleanFloor);
+
+  if (removedCount === 0) {
+    return { workspace: state, removedCount: 0 };
+  }
+  return {
+    workspace: withSyncedFloors(state, nextStdFloors, nextNonStdFloors),
+    removedCount,
+  };
+}
+
+/**
  * Builds `quoteAllocations[]` driven directly by each enabled CAD billing item's `source_keys`
  * (Single Source of Truth across Baojia, Hsingfufa dry/wet split, and custom PDF templates).
  * Falls back to legacy Baojia role matching ONLY when no billing item defines `source_keys`.
