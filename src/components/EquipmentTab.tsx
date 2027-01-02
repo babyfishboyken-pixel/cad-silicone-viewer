@@ -51,6 +51,8 @@ import {
   computeDoorLinkStats,
   describeEquipmentFormula,
   evaluateBillingItem,
+  evaluateManualFormula,
+  getCustomEquipmentNote,
   roundTo,
 } from '../utils/calcEngine';
 import { normalizeCode } from '../utils/codeUtils';
@@ -255,7 +257,8 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
   const [newLinkMode, setNewLinkMode] = useState<EditableLinkMode>('per_bath');
   const [newDelta, setNewDelta] = useState(0);
   const [newMult, setNewMult] = useState(1);
-  const [newManualQty, setNewManualQty] = useState(0);
+  const [newManualFormula, setNewManualFormula] = useState('');
+  const [newNote, setNewNote] = useState('');
   const [newDoorCode, setNewDoorCode] = useState('');
   const [newDoorCat, setNewDoorCat] = useState<DoorCategory>('玄關門');
   const [newDoorMetric, setNewDoorMetric] = useState<'width' | 'count'>('width');
@@ -268,6 +271,7 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
   const [nameDraft, setNameDraft] = useState('');
   const [targetModalItemId, setTargetModalItemId] = useState<string | null>(null);
   const [qtyModalItemId, setQtyModalItemId] = useState<string | null>(null);
+  const [qtyFormulaDraft, setQtyFormulaDraft] = useState('');
   const [unitModalItemId, setUnitModalItemId] = useState<string | null>(null);
   const [customUnitDraft, setCustomUnitDraft] = useState('');
   const [pendingDeleteItem, setPendingDeleteItem] = useState<{
@@ -465,8 +469,13 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
     );
   }, [newLinkMode, newDoorCode, newDoorCat, doorCodeOptions, doorCategoryOptions, matrix_rows]);
 
+  const newManualEval = useMemo(
+    () => evaluateManualFormula(newManualFormula),
+    [newManualFormula]
+  );
+
   const newPreviewQty = useMemo(() => {
-    if (newLinkMode === 'manual') return Math.max(0, roundTo(newManualQty, 2));
+    if (newLinkMode === 'manual') return newManualEval.value ?? 0;
     if (isDoorLinkMode(newLinkMode) && draftDoorStats) {
       if (newDoorMetric === 'width') {
         return roundTo(
@@ -481,7 +490,7 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
     return roundTo(Math.max(0, base + newDelta) * newMult, 2);
   }, [
     newLinkMode,
-    newManualQty,
+    newManualEval.value,
     newDelta,
     newMult,
     newDoorMetric,
@@ -512,17 +521,21 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
     setNewLinkMode(lm);
     setNewDelta(0);
     setNewMult(blk.base_multiplier ?? 1);
-    setNewManualQty(blk.manual_qty ?? 0);
+    setNewManualFormula(blk.manual_qty ? String(blk.manual_qty) : '');
   };
 
   const handleCreateEquipment = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = newName.trim();
     if (!cleanName) return;
+    if (newLinkMode === 'manual' && newManualFormula.trim() && newManualEval.value == null) {
+      return;
+    }
 
     const nowIso = new Date().toISOString();
     const effDoorCode = newDoorCode || doorCodeOptions[0]?.code || '';
     const effDoorCat = (newDoorCat || doorCategoryOptions[0]?.category || '玄關門') as DoorCategory;
+    const cleanFormula = newLinkMode === 'manual' ? newManualFormula.trim() : '';
 
     const newItem: BillingItemConfig = {
       id: `equip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -534,14 +547,15 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
       unit_price: 0,
       loss_factor: 1.0,
       responsibility: 'self',
-      note: '',
+      note: newNote.trim(),
       enabled: true,
       equipment_mode: newMode,
       ...(newMode === 'merge' ? { target_billing_item_ids: newTargetIds } : {}),
       link_mode: newLinkMode,
       base_delta: newLinkMode === 'manual' ? 0 : newDelta,
       base_multiplier: newLinkMode === 'manual' ? 1 : newMult,
-      manual_qty: newLinkMode === 'manual' ? Math.max(0, newManualQty) : 0,
+      manual_qty: newLinkMode === 'manual' ? (newManualEval.value ?? 0) : 0,
+      ...(cleanFormula ? { manual_formula: cleanFormula } : {}),
       ...(newLinkMode === 'by_door_code' ? { link_door_code: effDoorCode } : {}),
       ...(newLinkMode === 'by_door_category' ? { link_door_category: effDoorCat } : {}),
       ...(isDoorLinkMode(newLinkMode)
@@ -557,7 +571,8 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
     setNewName('');
     setNewDelta(0);
     setNewMult(1);
-    setNewManualQty(0);
+    setNewManualFormula('');
+    setNewNote('');
     setNewTargetIds([]);
     setShowAddForm(false);
   };
@@ -571,6 +586,25 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
   const unitModalItem = unitModalItemId
     ? allEquipmentItems.find((i) => i.id === unitModalItemId) ?? null
     : null;
+
+  useEffect(() => {
+    if (!qtyModalItemId) {
+      setQtyFormulaDraft('');
+      return;
+    }
+    const target = allEquipmentItems.find((i) => i.id === qtyModalItemId);
+    if (!target) return;
+    const effManualVal = target.manual_qty_override ?? target.manual_qty ?? 0;
+    setQtyFormulaDraft(
+      target.manual_formula?.trim()
+        ? target.manual_formula
+        : effManualVal
+          ? String(effManualVal)
+          : ''
+    );
+    // Sync draft only when opening or switching modal target item
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qtyModalItemId]);
 
   const renderEquipmentRow = (item: BillingItemConfig, isTemplateRow = false) => {
     const preview = evaluateBillingItem(
@@ -586,6 +620,7 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
       formula_scope,
       matrix_rows
     );
+    const customNote = getCustomEquipmentNote(item.note);
     const isMerged = isMergedEquipmentItem(item);
     const targetIds = item.target_billing_item_ids || [];
     const isLastEdited = item.id === lastEditedEquipmentId;
@@ -744,13 +779,21 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
             type="button"
             onClick={() => setQtyModalItemId(item.id)}
             className="inline-flex flex-col items-end hover:bg-slate-800/70 px-1.5 py-0.5 rounded-lg transition cursor-pointer"
-            title="點擊調整連動對象（空間基數／門窗編號／門窗分類）、深度與倍數"
+            title={
+              customNote
+                ? `${customNote}（算式：${formulaDesc}）— 點擊調整連動對象、公式與備註`
+                : '點擊調整連動對象（空間基數／門窗編號／門窗分類）、公式與備註'
+            }
           >
             <span className="font-mono text-xs sm:text-sm font-extrabold text-emerald-300 tabular-nums leading-tight">
               {preview.raw_qty.toLocaleString()}
             </span>
-            <span className="text-[9.5px] font-mono text-slate-400 leading-tight max-w-[175px] truncate">
-              {formulaDesc}
+            <span
+              className={`text-[9.5px] leading-tight max-w-[175px] truncate ${
+                customNote ? 'font-sans text-sky-200/85' : 'font-mono text-slate-400'
+              }`}
+            >
+              {customNote || formulaDesc}
             </span>
           </button>
         </td>
@@ -1276,16 +1319,24 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
             {/* Linked Adjustment & Multiplier / Manual Qty */}
             <div className="flex flex-wrap items-end gap-3 rounded-xl bg-slate-900/70 border border-slate-800 p-2.5">
               {newLinkMode === 'manual' ? (
-                <div className="space-y-1">
+                <div className="flex-1 min-w-[210px] space-y-1">
                   <label className="text-[11px] font-semibold text-slate-400">
-                    固定數量
+                    手動公式／固定數量（支援數字、括號 ( ) 及 + - * /）
                   </label>
-                  <NumericInput
-                    min={0}
-                    value={newManualQty}
-                    onValueChange={setNewManualQty}
-                    className="w-28 rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs font-mono font-bold text-white focus:border-sky-400 focus:outline-none"
+                  <input
+                    type="text"
+                    value={newManualFormula}
+                    onChange={(e) => setNewManualFormula(e.target.value)}
+                    placeholder="例：120 或 (1.2+0.8)*2*34"
+                    className={`w-full rounded-lg bg-slate-950 border px-2.5 py-1.5 text-xs font-mono font-bold text-white placeholder:text-slate-500 focus:outline-none ${
+                      newManualEval.error
+                        ? 'border-amber-500/70 focus:border-amber-400'
+                        : 'border-slate-700 focus:border-sky-400'
+                    }`}
                   />
+                  {newManualEval.error && (
+                    <p className="text-[10.5px] text-amber-300">{newManualEval.error}</p>
+                  )}
                 </div>
               ) : isDoorLinkMode(newLinkMode) && newDoorMetric === 'width' ? (
                 <>
@@ -1365,6 +1416,20 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                   {newPreviewQty.toLocaleString()} {newUnit || 'M'}
                 </strong>
               </div>
+            </div>
+
+            {/* Universal Note Field (replaces subtext under qty when filled) */}
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold text-slate-400">
+                備註（選填）
+              </label>
+              <input
+                type="text"
+                value={newNote}
+                onChange={(e) => setNewNote(e.target.value)}
+                placeholder="填寫後會取代數量下方小字，留空則維持系統算式"
+                className="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+              />
             </div>
 
             {/* Target Billing Item Selection */}
@@ -1448,7 +1513,12 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={!newName.trim()}
+                disabled={
+                  !newName.trim() ||
+                  (newLinkMode === 'manual' &&
+                    newManualFormula.trim() !== '' &&
+                    newManualEval.value == null)
+                }
                 className="px-4 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 text-xs font-extrabold cursor-pointer"
               >
                 加入清單
@@ -1535,6 +1605,7 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                   formula_scope,
                   matrix_rows
                 );
+                const ovNote = getCustomEquipmentNote(activeDragItem.note);
                 const ovMerged = isMergedEquipmentItem(activeDragItem);
                 const ovTargetIds = activeDragItem.target_billing_item_ids || [];
                 return (
@@ -1580,8 +1651,12 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                           {activeDragItem.unit}
                         </span>
                       </span>
-                      <span className="text-[9.5px] font-mono text-slate-400 leading-tight max-w-[160px] truncate">
-                        {ovFormula}
+                      <span
+                        className={`text-[9.5px] leading-tight max-w-[160px] truncate ${
+                          ovNote ? 'font-sans text-sky-200/85' : 'font-mono text-slate-400'
+                        }`}
+                      >
+                        {ovNote || ovFormula}
                       </span>
                     </div>
                   </div>
@@ -1808,10 +1883,10 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                 const effMode = normalizeLinkMode(qtyModalItem);
                 const effDelta = qtyModalItem.base_delta ?? 0;
                 const effMult = qtyModalItem.base_multiplier ?? 1;
-                const effManual =
-                  qtyModalItem.manual_qty_override ?? qtyModalItem.manual_qty ?? 0;
                 const effDoorMetric = qtyModalItem.link_door_metric ?? 'width';
                 const effDoorDepth = qtyModalItem.door_extra_depth ?? 0;
+                const manualEval = evaluateManualFormula(qtyFormulaDraft);
+                const modalCustomNote = getCustomEquipmentNote(qtyModalItem.note);
                 const doorStats = isDoorLinkMode(effMode)
                   ? computeDoorLinkStats(qtyModalItem, matrix_rows)
                   : null;
@@ -1964,24 +2039,79 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                     )}
 
                     {effMode === 'manual' ? (
-                      <div className="space-y-1">
-                        <label className="text-[11px] font-semibold text-slate-400">
-                          固定數量（{qtyModalItem.unit}）
-                        </label>
-                        <NumericInput
-                          min={0}
-                          value={effManual}
-                          onValueChange={(v) =>
-                            onUpdateBillingItem({
-                              ...qtyModalItem,
-                              kind: 'block',
-                              link_mode: 'manual',
-                              manual_qty_override: null,
-                              manual_qty: v,
-                            })
-                          }
-                          className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-sm font-mono font-bold text-white focus:border-emerald-400 focus:outline-none"
-                        />
+                      <div className="space-y-3">
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-slate-400">
+                            手動公式／固定數量（支援括號 ( ) 與 + - * /）
+                          </label>
+                          <input
+                            type="text"
+                            value={qtyFormulaDraft}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setQtyFormulaDraft(val);
+                              const parsed = evaluateManualFormula(val);
+                              if (parsed.value != null) {
+                                onUpdateBillingItem({
+                                  ...qtyModalItem,
+                                  kind: 'block',
+                                  link_mode: 'manual',
+                                  manual_qty_override: null,
+                                  manual_formula: val.trim() || undefined,
+                                  manual_qty: parsed.value,
+                                });
+                              }
+                            }}
+                            placeholder="例：120 或 (1.2+0.8)*2*34"
+                            className={`w-full rounded-xl bg-slate-950 border px-3 py-2 text-sm font-mono font-bold text-white placeholder:text-slate-500 focus:outline-none ${
+                              manualEval.error
+                                ? 'border-amber-500/70 focus:border-amber-400'
+                                : 'border-slate-700 focus:border-emerald-400'
+                            }`}
+                          />
+                          {manualEval.error ? (
+                            <p className="text-[11px] text-amber-300">{manualEval.error}</p>
+                          ) : qtyFormulaDraft.trim() ? (
+                            <p className="text-[10.5px] font-mono text-slate-400">
+                              計算式：{manualEval.normalized} ＝ {manualEval.value?.toLocaleString()}{' '}
+                              {qtyModalItem.unit}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label className="text-[11px] font-semibold text-slate-400">
+                            計價單位
+                          </label>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={qtyModalItem.unit}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                onUpdateBillingItem({ ...qtyModalItem, unit: v });
+                              }}
+                              placeholder="M"
+                              className="w-16 rounded-lg bg-slate-950 border border-slate-700 px-2 py-1.5 text-xs font-mono font-bold text-center text-white focus:border-emerald-400 focus:outline-none"
+                            />
+                            {UNIT_PRESETS.map((u) => (
+                              <button
+                                key={u}
+                                type="button"
+                                onClick={() =>
+                                  onUpdateBillingItem({ ...qtyModalItem, unit: u })
+                                }
+                                className={`px-2 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition ${
+                                  qtyModalItem.unit === u
+                                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {u}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                       </div>
                     ) : isDoorLinkMode(effMode) && effDoorMetric === 'width' ? (
                       <div className="grid grid-cols-3 gap-2.5">
@@ -2089,14 +2219,57 @@ export const EquipmentTab: React.FC<EquipmentTabProps> = ({
                       </div>
                     )}
 
-                    <div className="rounded-xl bg-emerald-950/25 border border-emerald-500/30 px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
-                      <span className="text-slate-300 font-mono truncate">
-                        {describeEquipmentFormula(
-                          qtyModalItem,
-                          space_bases,
-                          formula_scope,
-                          matrix_rows
+                    {/* Universal Note Field (all link modes) */}
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-semibold text-slate-400">
+                        備註（選填）
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="text"
+                          value={qtyModalItem.note === '自訂設備品項' ? '' : qtyModalItem.note || ''}
+                          onChange={(e) =>
+                            onUpdateBillingItem({
+                              ...qtyModalItem,
+                              note: e.target.value,
+                            })
+                          }
+                          placeholder="留空則顯示系統算式；填寫後取代列表數量下方小字"
+                          className="w-full rounded-xl bg-slate-950 border border-slate-700 pl-3 pr-8 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                        />
+                        {modalCustomNote && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateBillingItem({
+                                ...qtyModalItem,
+                                note: '',
+                              })
+                            }
+                            aria-label="清除備註"
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
                         )}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl bg-emerald-950/25 border border-emerald-500/30 px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
+                      <span
+                        className={`truncate ${
+                          modalCustomNote
+                            ? 'text-sky-200 font-sans'
+                            : 'text-slate-300 font-mono'
+                        }`}
+                      >
+                        {modalCustomNote ||
+                          describeEquipmentFormula(
+                            qtyModalItem,
+                            space_bases,
+                            formula_scope,
+                            matrix_rows
+                          )}
                       </span>
                       <strong className="font-mono text-base font-extrabold text-emerald-300 shrink-0">
                         = {previewRes.raw_qty.toLocaleString()} {qtyModalItem.unit}

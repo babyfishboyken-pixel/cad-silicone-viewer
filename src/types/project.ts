@@ -280,6 +280,7 @@ export interface BillingItemConfig {
   base_delta?: number;
   base_multiplier?: number;
   manual_qty?: number;
+  manual_formula?: string;
   link_door_code?: string;
   link_door_category?: DoorCategory;
   link_door_metric?: 'count' | 'width';

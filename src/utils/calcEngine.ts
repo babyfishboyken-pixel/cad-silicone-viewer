@@ -617,10 +617,12 @@ export function calculateProject(state: WorkspaceState): ComputedProjectResult {
       continue;
     }
     const evalRow = evaluateBillingItem(item, space_bases, formula_scope, metrics, matrix_rows);
+    const customNote = getCustomEquipmentNote(item.note);
     const mergedRow: MergedEquipmentRow = {
       id: item.id,
       name: item.name,
-      formulaLabel: describeEquipmentFormula(item, space_bases, formula_scope, matrix_rows),
+      formulaLabel:
+        customNote || describeEquipmentFormula(item, space_bases, formula_scope, matrix_rows),
       totalQty: evalRow.raw_qty,
       unit: item.unit,
     };
@@ -1189,6 +1191,55 @@ export function computeDoorLinkStats(
   };
 }
 
+/** Returns trimmed custom note for Step 5 equipment, ignoring empty/legacy placeholder text. */
+export function getCustomEquipmentNote(note?: string): string {
+  const trimmed = (note ?? '').trim();
+  if (!trimmed || trimmed === '自訂設備品項') return '';
+  return trimmed;
+}
+
+/** Evaluates a pure arithmetic expression supporting digits, parentheses, and + - * / (incl. full-width symbols). */
+export function evaluateManualFormula(expr: string): {
+  value: number | null;
+  error?: string;
+  normalized: string;
+} {
+  const raw = (expr ?? '').trim();
+  if (!raw) return { value: 0, normalized: '' };
+
+  const normalized = raw
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/＋/g, '+')
+    .replace(/[－—–]/g, '-')
+    .replace(/[×✕✖＊xX]/g, '*')
+    .replace(/[÷／]/g, '/')
+    .replace(/[．。]/g, '.')
+    .replace(/,/g, '')
+    .trim();
+
+  if (!normalized) return { value: 0, normalized: '' };
+
+  if (!/^[0-9+\-*/().\s]+$/.test(normalized)) {
+    return {
+      value: null,
+      error: '僅支援數字、括號 ( ) 與 + - * /',
+      normalized,
+    };
+  }
+
+  try {
+    const val = evaluate(normalized);
+    const num = typeof val === 'number' ? val : Number(val);
+    if (!Number.isFinite(num)) {
+      return { value: null, error: '公式結果非有效數值', normalized };
+    }
+    return { value: Math.max(0, roundTo(num, 2)), normalized };
+  } catch {
+    return { value: null, error: '公式語法尚未完成或有誤', normalized };
+  }
+}
+
 export function describeEquipmentFormula(
   item: BillingItemConfig,
   bases: ComputedSpaceBases,
@@ -1220,7 +1271,8 @@ export function describeEquipmentFormula(
   }
   const mode = item.link_mode || 'manual';
   if (mode === 'manual') {
-    return `手動固定 ${item.manual_qty ?? 0}`;
+    const f = item.manual_formula?.trim();
+    return f ? f : `手動固定 ${item.manual_qty ?? 0}`;
   }
   if (mode === 'formula') {
     return item.formula || '自訂公式';
@@ -1335,9 +1387,20 @@ export function evaluateBillingItem(
         break;
       }
       case 'manual':
-      default:
-        rawQty = Math.max(0, item.manual_qty ?? 0);
+      default: {
+        if (item.manual_formula && item.manual_formula.trim()) {
+          const parsed = evaluateManualFormula(item.manual_formula);
+          if (parsed.value != null) {
+            rawQty = parsed.value;
+          } else {
+            formulaError = parsed.error;
+            rawQty = Math.max(0, item.manual_qty ?? 0);
+          }
+        } else {
+          rawQty = Math.max(0, item.manual_qty ?? 0);
+        }
         break;
+      }
     }
   } else {
     try {
